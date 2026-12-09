@@ -104,8 +104,7 @@ struct Family {
   void (*validate)(const Options& opts) = nullptr;
   std::filesystem::path (*find_default_ckpt)(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4) = nullptr;
   std::unique_ptr<Pipeline> (*create)() = nullptr;
-  void (*quantize)(const Options& opts, const std::filesystem::path& out, cudaStream_t stream,
-                   h3_progress_fn fn, void* ctx) = nullptr;
+  void (*quantize)(const Options& opts, const std::filesystem::path& out, h3_progress_fn fn, void* ctx) = nullptr;
 };
 
 std::span<const Family> families();

@@ -1,0 +1,1408 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>tela · Vidu-S3 Live</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' shape-rendering='crispEdges'%3E%3Crect width='16' height='16' fill='%230d0b09'/%3E%3Cpath fill='%23f4efe7' d='M8 0h1v16H8zM10 0h1v16h-1zM12 0h4v16h-4z'/%3E%3Cpath stroke='%23f4efe7' stroke-dasharray='1 1' d='M4.5 0v16M6.5 0v16M1.5 1v15M3.5 1v15M5.5 1v15M7.5 1v15M9.5 1v15M11.5 1v15'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Martian+Mono:wdth,wght@87.5,400;87.5,500;87.5,600;100,400;100,500&family=Host+Grotesk:wght@400;500;600&display=swap">
+<style>
+:root{
+  --font-sans:"Host Grotesk",ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  --font-mono:"Martian Mono",ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+  --lamp-950:oklch(15% .006 60);--lamp-900:oklch(18.5% .007 60);--lamp-850:oklch(22.5% .008 60);
+  --smoke-700:oklch(33% .009 65);--smoke-600:oklch(45% .01 65);--smoke-500:oklch(60% .01 70);
+  --smoke-400:oklch(70% .01 70);--smoke-300:oklch(82% .01 75);
+  --bone-200:oklch(90% .012 80);--bone-100:oklch(95.5% .012 80);--bone-50:oklch(98.2% .008 80);
+  --cinnabar-400:oklch(70% .175 35);--cinnabar-500:oklch(64% .205 33);--cinnabar-600:oklch(56% .19 32);
+  --bg:var(--lamp-950);--surface:var(--lamp-900);--raised:var(--lamp-850);
+  --line:var(--smoke-700);--line-strong:var(--smoke-600);
+  --text:var(--bone-100);--text-muted:var(--smoke-400);--text-faint:var(--smoke-500);
+  --accent:var(--cinnabar-500);--accent-ink:var(--lamp-950);--accent-text:var(--cinnabar-400);--focus:var(--cinnabar-400);
+  --bayer:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 4' shape-rendering='crispEdges'%3E%3Cpath fill='%23000' d='M1 0h1v4H1zM3 0h1v4H3z'/%3E%3Cpath stroke='%23000' stroke-dasharray='1 1' d='M.5 0v4M2.5 0v4M4.5 0v4M6.5 0v4M8.5 0v4M10.5 0v4M5.5 1v3M7.5 1v3'/%3E%3C/svg%3E");
+  color-scheme:dark;
+}
+:root[data-theme=light]{
+  --bg:var(--bone-50);--surface:var(--bone-100);--raised:#fff;--line:var(--bone-200);--line-strong:var(--smoke-300);
+  --text:var(--lamp-950);--text-muted:var(--smoke-600);--text-faint:oklch(54% .01 70);
+  --accent-text:var(--cinnabar-600);--focus:var(--cinnabar-600);
+  color-scheme:light;
+}
+
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;border:0 solid var(--line)}
+html,body{height:100%;background:var(--bg);color:var(--text);font-family:var(--font-sans);line-height:1.5;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;text-rendering:optimizelegibility}
+body{height:100dvh;width:100vw;overflow:hidden}
+button,input,select,textarea{font:inherit;color:inherit;background:none}
+button,select{cursor:pointer}
+button:disabled,textarea:disabled{cursor:default;opacity:.4}
+::placeholder{color:var(--text-faint);opacity:1}
+svg,img,video,canvas{display:block;flex:none}
+[hidden],.hidden{display:none!important}
+*{scrollbar-width:thin;scrollbar-color:var(--line-strong) transparent}
+:is(button,select,input,textarea):focus-visible{outline:1.5px solid var(--focus);outline-offset:1px}
+
+.mono{font-family:var(--font-mono)}
+.mono-num{font-family:var(--font-mono);font-variant-numeric:tabular-nums;font-stretch:87.5%}
+.sf-label{font-family:var(--font-mono);font-size:10.5px;font-weight:500;letter-spacing:.12em;text-transform:uppercase;color:var(--text-faint)}
+.trunc{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.faint{color:var(--text-faint)}.muted{color:var(--text-muted)}
+.row{display:flex;align-items:center}.between{justify-content:space-between}.grow{flex:1;min-width:0}
+.col{display:flex;flex-direction:column}
+
+/* App shell */
+.app{display:flex;flex-direction:column;height:100dvh;width:100vw;overflow:hidden;background:var(--bg)}
+
+/* Topbar (1:1 Seppia height & hairlines) */
+.topbar{position:relative;z-index:20;display:flex;height:48px;flex:none;align-items:center;justify-content:space-between;gap:12px;border-bottom-width:1px;background:var(--bg);padding:0 16px}
+.brand{display:flex;align-items:center;gap:10px;min-width:0}
+.brand-name{font-size:13px;font-weight:500;letter-spacing:-.02em;color:var(--text)}
+.brand-sub{font-size:11.5px;color:var(--text-muted)}
+.brand-sep{font-size:12px;color:var(--line-strong)}
+
+.status-dot{width:7px;height:7px;flex:none;border-radius:9999px;background:var(--text-faint)}
+.status-dot[data-state=ready]{background:var(--accent)}
+.status-dot[data-state=busy]{background:var(--accent);animation:.96s steps(2,end) infinite sf-blink}
+.status-dot[data-state=error]{background:none;box-shadow:inset 0 0 0 1.5px var(--accent-text)}
+@keyframes sf-blink{0%,49%{opacity:1}50%,to{opacity:.22}}
+
+.telemetry-pills{display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden}
+.live-pill{display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 9px;border-radius:9999px;border-width:1px;background:var(--surface);font-family:var(--font-mono);font-variant-numeric:tabular-nums;font-stretch:87.5%;font-size:11px;line-height:1;color:var(--text-muted);white-space:nowrap}
+.live-pill strong{color:var(--text);font-weight:500}
+.live-pill.on{border-color:var(--line-strong);background:var(--raised);color:var(--text)}
+
+/* Buttons & chips (1:1 Seppia tokens) */
+.btn,.chip,.tab{display:inline-flex;align-items:center;justify-content:center;font-family:var(--font-mono);transition:border-color .15s,background-color .15s,color .15s}
+.btn{height:32px;gap:6px;border-radius:6px;border-width:1px;background:var(--surface);padding:0 10px;font-size:11.5px;color:var(--text-muted);white-space:nowrap}
+.btn:hover:not(:disabled),.chip:hover:not(:disabled),.tab:hover:not(:disabled){border-color:var(--line-strong);color:var(--text)}
+.btn-icon{width:32px;padding:0}
+.btn-accent{border:0;background:var(--accent);padding:0 12px;font-size:12px;font-weight:500;color:var(--accent-ink)}
+.btn-accent:hover:not(:disabled){background:var(--cinnabar-400);color:var(--accent-ink)}
+.btn-stop{border-color:var(--accent);background:var(--bg);padding:0 12px;font-size:12px;font-weight:500;color:var(--accent-text)}
+.btn-stop:hover:not(:disabled){background:var(--raised);border-color:var(--accent);color:var(--accent-text)}
+.btn-sm{height:26px;padding:0 8px;font-size:10.5px}
+
+.chip,.tab{height:28px;gap:5px;border-radius:6px;border-width:1px;background:var(--bg);padding:0 8px;font-size:11px;color:var(--text-muted);white-space:nowrap}
+.chip.on,.tab.active{border-color:var(--line-strong);background:var(--raised);color:var(--text);font-weight:500}
+
+.card{border-radius:10px;border-width:1px;background:var(--surface)}
+
+/* Workspace: 50/50 Stage + Controls Rail */
+.workspace{display:flex;flex:1;min-height:0;overflow:hidden}
+.stage-col{position:relative;display:flex;flex:1;min-width:0;min-height:0;flex-direction:column;padding:14px;gap:12px}
+.stage-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;flex:1;min-height:0}
+
+.viewport{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}
+.vp-head{display:flex;height:36px;flex:none;align-items:center;justify-content:space-between;gap:8px;border-bottom-width:1px;padding:0 12px;background:var(--surface)}
+.vp-body{position:relative;flex:1;min-height:0;display:flex;align-items:center;justify-content:center;background:var(--bg);overflow:hidden}
+.vp-media{max-width:100%;max-height:100%;width:100%;height:100%;object-fit:contain;background:var(--bg)}
+.vp-media.mirrored{transform:scaleX(-1)}
+
+.vp-overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:24px;text-align:center;background:color-mix(in oklab,var(--bg) 88%,transparent);pointer-events:none;transition:opacity .2s}
+.vp-overlay.warmup{background:color-mix(in oklab,var(--bg) 82%,transparent);backdrop-filter:blur(4px)}
+.vp-overlay-title{font-family:var(--font-mono);font-size:12.5px;font-weight:500;color:var(--text);letter-spacing:-.01em}
+.vp-overlay-sub{font-family:var(--font-mono);font-size:11px;color:var(--text-faint);max-width:280px}
+
+.vp-badge{position:absolute;bottom:10px;left:10px;display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:6px;border-width:1px;background:color-mix(in oklab,var(--surface) 88%,transparent);backdrop-filter:blur(6px);font-family:var(--font-mono);font-size:10.5px;color:var(--text-muted);pointer-events:none}
+
+/* Sfumato Bayer ramp bar (1:1 Seppia) */
+.ramp-bar{position:relative;height:6px;width:180px;overflow:hidden;border-radius:1px;background:var(--raised)}
+.ramp-fill{position:absolute;inset:0 auto 0 0;background:var(--text);transition:width .24s cubic-bezier(.22,1,.36,1)}
+.ramp-fill::after{content:"";position:absolute;top:0;left:100%;width:18px;height:6px;background:var(--text);-webkit-mask:var(--bayer) 0 0/18px 6px no-repeat;mask:var(--bayer) 0 0/18px 6px no-repeat}
+.ramp-fill.indet{width:42%;animation:sf-ramp 1.35s cubic-bezier(.4,0,.2,1) infinite}
+@keyframes sf-ramp{0%{left:-45%}100%{left:105%}}
+
+.err-banner{display:flex;align-items:center;justify-content:space-between;gap:10px;border-radius:6px;border-width:1px;border-color:var(--accent);background:var(--surface);padding:8px 12px;font-family:var(--font-mono);font-size:11.5px;color:var(--accent-text)}
+
+/* Controls Rail Sidebar */
+.rail{display:flex;width:348px;flex:none;flex-direction:column;gap:10px;border-left-width:1px;background:var(--bg);padding:14px;overflow-y:auto}
+.rail-card{padding:12px}
+.rail-sec-hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+
+/* Dropzones */
+.dropzone{position:relative;display:flex;align-items:center;gap:10px;padding:8px;border-radius:8px;border:1px dashed var(--line-strong);background:var(--bg);cursor:pointer;transition:border-color .15s,background-color .15s}
+.dropzone:hover{border-color:var(--text-muted);background:var(--raised)}
+.dropzone.dragover{border-style:solid;border-color:var(--accent);background:color-mix(in oklab,var(--accent) 9%,var(--surface))}
+.dz-thumb{width:52px;height:52px;flex:none;border-radius:6px;border-width:1px;border-color:var(--line-strong);background:var(--surface);overflow:hidden;display:flex;align-items:center;justify-content:center;color:var(--text-faint)}
+.dz-thumb img{width:100%;height:100%;object-fit:cover}
+.dz-meta{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.dz-title{font-size:12.5px;font-weight:500;color:var(--text);line-height:1.25}
+.dz-sub{font-family:var(--font-mono);font-size:10.5px;color:var(--text-faint)}
+
+/* Segmented control & resolution grid */
+.seg{display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:3px;border-radius:8px;border-width:1px;background:var(--bg)}
+.seg .tab{height:30px;border-color:transparent;background:transparent;width:100%;font-size:11px;padding:0 6px}
+.seg .tab.active{border-color:var(--line-strong);background:var(--raised);color:var(--text)}
+
+.res-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.res-btn{display:flex;flex-direction:column;align-items:flex-start;gap:1px;padding:7px 9px;border-radius:6px;border-width:1px;background:var(--bg);text-align:left;transition:border-color .15s,background-color .15s,color .15s}
+.res-btn:hover{border-color:var(--line-strong)}
+.res-btn.active{border-color:var(--accent);background:var(--raised)}
+.res-dims{font-family:var(--font-mono);font-variant-numeric:tabular-nums;font-stretch:87.5%;font-size:11.5px;font-weight:500;color:var(--text)}
+.res-tag{font-family:var(--font-mono);font-size:10px;color:var(--text-faint)}
+.res-btn.active .res-tag{color:var(--accent-text)}
+
+/* Prompt field */
+.field{width:100%;border-radius:6px;border-width:1px;background:var(--bg);padding:8px 10px;font-size:12.5px;line-height:1.45;color:var(--text);resize:vertical}
+.field:focus{border-color:var(--line-strong);outline:none}
+.prompt-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px}
+
+/* Telemetry HUD Card (1:1 Seppia .hw-card) */
+.hw-card{padding:11px}
+.hw-sec{margin-top:9px;border-top-width:1px;padding-top:9px}
+.hw-hero-row{display:flex;align-items:baseline;margin-top:4px}
+.hw-hero{font-size:28px;font-weight:600;line-height:1;letter-spacing:-.03em;color:var(--text)}
+.hw-unit{margin-left:5px;font-size:11px;font-weight:500;color:var(--text-faint)}
+.hw-spark-wrap{width:100%;height:42px;margin:7px 0}
+.hw-spark{display:block;width:100%;height:100%;overflow:visible}
+.hw-meta{display:flex;align-items:baseline;justify-content:space-between;gap:4px;font-size:10px}
+.hw-stat{display:inline-flex;align-items:baseline;gap:3px;white-space:nowrap}
+.hw-stat-v{color:var(--text);font-weight:500}
+.hw-bars{display:flex;flex-direction:column;gap:5px}
+.hw-bar-row{display:grid;grid-template-columns:34px minmax(0,1fr) 56px;align-items:center;gap:6px;font-size:10.5px}
+.hw-track{height:5px;width:100%;overflow:hidden;border-radius:9999px;background:var(--raised)}
+.hw-fill{height:100%;width:0%;border-radius:9999px;background:var(--text);transition:width .25s cubic-bezier(.22,1,.36,1)}
+.hw-fill.accent{background:var(--accent)}
+.hw-bar-val{text-align:right;color:var(--text-muted);white-space:nowrap}
+
+/* Logs popover (1:1 Seppia) */
+.popover{position:absolute;top:52px;right:16px;z-index:30;width:min(540px,calc(100vw - 32px));max-height:360px;display:flex;flex-direction:column;border-color:var(--line-strong);padding:14px;box-shadow:0 10px 15px -3px #00000024,0 4px 6px -4px #0000001a}
+.logs-body{margin-top:8px;overflow:auto;font-size:11px;line-height:1.5;max-height:280px}
+.log-row{display:flex;gap:8px;padding:2px 0;border-bottom:1px solid var(--line);word-break:break-word}
+.log-row:last-child{border-bottom:0}
+.log-lvl-warn{color:#d97706}
+.log-lvl-error{color:var(--accent-text);font-weight:600}
+
+.hide-md{display:inline-flex}
+@media(max-width:1180px){.hide-md{display:none}}
+@media(max-width:1024px){
+  body{overflow:auto;height:auto}
+  .app{height:auto;min-height:100dvh;overflow:visible}
+  .workspace{flex-direction:column;overflow:visible}
+  .stage-grid{min-height:420px}
+  .rail{width:100%;border-left-width:0;border-top-width:1px;overflow:visible}
+}
+@media(max-width:720px){
+  .stage-grid{grid-template-columns:1fr}
+  .viewport{min-height:320px}
+  .telemetry-pills{display:none}
+}
+</style>
+<script>try{const t=localStorage.getItem('tela.vidu_live.theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(_){}</script>
+</head>
+<body>
+<svg class="hidden" aria-hidden="true">
+  <symbol id="sfumato-mark" viewBox="0 0 16 16" shape-rendering="crispEdges">
+    <path fill="currentColor" d="M8 0h1v16H8zM10 0h1v16h-1zM12 0h4v16h-4z"/>
+    <path stroke="currentColor" stroke-dasharray="1 1" d="M4.5 0v16M6.5 0v16M1.5 1v15M3.5 1v15M5.5 1v15M7.5 1v15M9.5 1v15M11.5 1v15"/>
+  </symbol>
+</svg>
+
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <svg width="16" height="16" aria-hidden="true"><use href="#sfumato-mark"/></svg>
+      <span class="mono-num brand-name">tela</span>
+      <span class="mono-num brand-sep" aria-hidden="true">·</span>
+      <span class="mono-num brand-sub trunc">Vidu-S3 Live</span>
+      <span class="mono-num brand-sep" aria-hidden="true">/</span>
+      <span class="row" style="gap:6px;flex:none">
+        <span id="conn-dot" class="status-dot" data-state="idle"></span>
+        <span id="conn-label" class="mono-num muted" style="font-size:11.5px">ready</span>
+      </span>
+    </div>
+
+    <div class="row" style="gap:8px;min-width:0">
+      <div class="telemetry-pills" aria-label="Live telemetry">
+        <span class="live-pill"><strong id="pill-fps">—</strong> fps</span>
+        <span class="live-pill">GPU <strong id="pill-chunk">—</strong> ms</span>
+        <span class="live-pill">E2E <strong id="pill-e2e">—</strong> ms</span>
+        <span class="live-pill">ping <strong id="pill-ping">—</strong> ms</span>
+        <span class="live-pill hide-md">DiT <strong id="pill-dit">—</strong> ms</span>
+        <span id="pill-graph-wrap" class="live-pill hide-md">
+          <span id="pill-graph-dot" class="status-dot"></span>
+          <span id="pill-graph">CUDA Graph</span>
+        </span>
+        <span class="live-pill hide-md"><strong id="pill-vram">—/—</strong> VRAM</span>
+      </div>
+
+      <button id="logs-btn" type="button" aria-expanded="false" aria-controls="logs-drawer" class="btn">Logs</button>
+      <button id="theme-btn" type="button" aria-label="Toggle theme" title="Toggle dark/light theme" class="btn btn-icon">
+        <span id="icon-sun" data-ico="sun:16"></span>
+        <span id="icon-moon" class="hidden" data-ico="moon:16"></span>
+      </button>
+    </div>
+
+    <div id="logs-drawer" class="card popover hidden">
+      <div class="row between" style="border-bottom-width:1px;padding-bottom:8px">
+        <span class="sf-label">Worker logs</span>
+        <span id="logs-meta" class="mono-num faint" style="font-size:11px">idle</span>
+      </div>
+      <div id="logs-body" class="mono logs-body"></div>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <main class="stage-col">
+      <div class="stage-grid">
+        <!-- Left Viewport: Source -->
+        <section class="card viewport" aria-label="Source viewport">
+          <div class="vp-head">
+            <div class="row" style="gap:8px;min-width:0">
+              <span class="sf-label">Source</span>
+              <span id="source-mode-tag" class="mono-num faint trunc" style="font-size:10.5px">idle</span>
+            </div>
+            <div class="row" style="gap:6px;flex:none">
+              <button id="btn-mirror" type="button" class="chip on hidden" title="Toggle horizontal mirror" style="height:22px;font-size:10px;padding:0 7px">Mirror</button>
+              <span id="source-res-tag" class="mono-num faint" style="font-size:10.5px">512×384</span>
+            </div>
+          </div>
+          <div class="vp-body">
+            <video id="webcam-video" class="vp-media mirrored hidden" autoplay playsinline muted></video>
+            <video id="demo-video" class="vp-media hidden" loop muted playsinline crossorigin="anonymous"></video>
+            <div id="source-empty" class="vp-overlay">
+              <svg width="26" height="26" aria-hidden="true" style="opacity:.85"><use href="#sfumato-mark"/></svg>
+              <div class="vp-overlay-title">Live Mirror Source</div>
+              <div class="vp-overlay-sub">Click Start Camera for your webcam or Use Demo Video to stream immediately.</div>
+            </div>
+            <div id="source-badge" class="vp-badge hidden">
+              <span class="status-dot" data-state="busy"></span>
+              <span id="source-badge-txt">capturing 24 fps</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Right Viewport: Live Character Output -->
+        <section class="card viewport" aria-label="Live character output">
+          <div class="vp-head">
+            <div class="row" style="gap:8px;min-width:0">
+              <span class="sf-label">Live Character Output</span>
+              <span id="out-mode-tag" class="mono-num faint trunc" style="font-size:10.5px">Stage-1</span>
+            </div>
+            <div class="row" style="gap:6px;flex:none">
+              <span id="out-res-tag" class="mono-num faint" style="font-size:10.5px">512×384</span>
+            </div>
+          </div>
+          <div class="vp-body">
+            <canvas id="output-canvas" class="vp-media hidden"></canvas>
+            <div id="output-empty" class="vp-overlay">
+              <svg width="26" height="26" aria-hidden="true" style="opacity:.4"><use href="#sfumato-mark"/></svg>
+              <div class="vp-overlay-title">Awaiting Stream</div>
+              <div class="vp-overlay-sub">Drop a character sheet on the right and start the stream.</div>
+            </div>
+            <div id="output-warmup" class="vp-overlay warmup hidden">
+              <div id="warmup-title" class="vp-overlay-title">Prefilling references…</div>
+              <div class="ramp-bar"><div class="ramp-fill indet"></div></div>
+              <div id="warmup-sub" class="vp-overlay-sub">Initializing Vidu-S3 worker &amp; CUDA graph</div>
+            </div>
+            <div id="output-badge" class="vp-badge hidden">
+              <span id="output-badge-txt">0 frames</span>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div id="err-banner" class="err-banner hidden" role="alert">
+        <span id="err-text" class="trunc"></span>
+        <button id="err-close" type="button" class="btn btn-sm" style="border-color:var(--accent);color:var(--accent-text)">Dismiss</button>
+      </div>
+    </main>
+
+    <!-- Controls Rail -->
+    <aside class="rail" aria-label="Live controls">
+      <!-- Primary Actions -->
+      <div class="row" style="gap:8px">
+        <button id="btn-camera" type="button" class="btn btn-accent grow" style="height:36px">
+          <span id="btn-camera-ico" data-ico="cam:15"></span>
+          <span id="btn-camera-lbl">Start Camera</span>
+        </button>
+        <button id="btn-demo" type="button" class="btn hidden" style="height:36px;padding:0 11px">
+          <span data-ico="play:14"></span>
+          <span id="btn-demo-lbl">Use Demo Video</span>
+        </button>
+      </div>
+
+      <!-- References -->
+      <section class="card rail-card">
+        <div class="rail-sec-hdr">
+          <span class="sf-label">Character Sheet</span>
+          <button id="btn-subj-reset" type="button" class="mono faint hidden" style="font-size:10.5px">use sample</button>
+        </div>
+        <div id="dz-subject" class="dropzone" tabindex="0" role="button" aria-label="Drop character sheet image">
+          <div class="dz-thumb">
+            <img id="subj-preview" class="hidden" alt="Subject reference">
+            <span id="subj-empty-ico" data-ico="img:18"></span>
+          </div>
+          <div class="dz-meta">
+            <span class="dz-title trunc">Subject Reference</span>
+            <span id="subj-meta" class="dz-sub trunc">click or drop image</span>
+          </div>
+          <input id="input-subject" type="file" accept="image/*" class="hidden">
+        </div>
+
+        <div class="rail-sec-hdr" style="margin-top:12px">
+          <span class="sf-label">Background (Optional)</span>
+          <div class="row" style="gap:8px">
+            <button id="btn-bg-sample" type="button" class="mono faint hidden" style="font-size:10.5px">sample bg</button>
+            <button id="btn-bg-clear" type="button" class="mono faint" style="font-size:10.5px">my room</button>
+          </div>
+        </div>
+        <div id="dz-bg" class="dropzone" tabindex="0" role="button" aria-label="Drop background image">
+          <div class="dz-thumb">
+            <img id="bg-preview" class="hidden" alt="Background preview">
+            <span id="bg-empty-ico" data-ico="img:18"></span>
+          </div>
+          <div class="dz-meta">
+            <span id="bg-title" class="dz-title trunc">Keep Original Background</span>
+            <span id="bg-meta" class="dz-sub trunc">no background override · click or drop</span>
+          </div>
+          <input id="input-bg" type="file" accept="image/*" class="hidden">
+        </div>
+      </section>
+
+      <!-- Mode & Resolution -->
+      <section class="card rail-card">
+        <div class="rail-sec-hdr">
+          <span class="sf-label">Pipeline Mode</span>
+          <span id="mode-hint" class="mono-num faint" style="font-size:10px">1× native</span>
+        </div>
+        <div class="seg" role="tablist" aria-label="Inference mode">
+          <button id="mode-fast" type="button" role="tab" aria-selected="true" class="tab active">
+            <span data-ico="bolt:13"></span><span>Real-Time</span>
+          </button>
+          <button id="mode-hd" type="button" role="tab" aria-selected="false" class="tab">
+            <span data-ico="spark:13"></span><span>HD 2× Refiner</span>
+          </button>
+        </div>
+
+        <div class="rail-sec-hdr" style="margin-top:12px">
+          <span class="sf-label">Resolution</span>
+          <span class="mono-num faint" style="font-size:10px">÷16 aligned</span>
+        </div>
+        <div class="res-grid" id="res-grid">
+          <button type="button" class="res-btn" data-w="384" data-h="256">
+            <span class="res-dims">384×256</span>
+            <span class="res-tag">Landscape Fast</span>
+          </button>
+          <button type="button" class="res-btn" data-w="256" data-h="384">
+            <span class="res-dims">256×384</span>
+            <span class="res-tag">Portrait Fast</span>
+          </button>
+          <button type="button" class="res-btn" data-w="384" data-h="512">
+            <span class="res-dims">384×512</span>
+            <span class="res-tag">Portrait Crisp</span>
+          </button>
+          <button type="button" class="res-btn active" data-w="512" data-h="384">
+            <span class="res-dims">512×384</span>
+            <span class="res-tag">Landscape Crisp</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- Live Prompt -->
+      <section class="card rail-card">
+        <div class="rail-sec-hdr">
+          <span class="sf-label">Live Prompt</span>
+          <span id="prompt-status" class="mono-num faint" style="font-size:10px">ready</span>
+        </div>
+        <textarea id="prompt-input" rows="5" class="field" placeholder="Describe target character, style &amp; scene…"></textarea>
+        <div class="prompt-foot">
+          <span class="mono-num faint" style="font-size:10.5px">⌘↵ apply live</span>
+          <button id="btn-apply-prompt" type="button" class="btn">
+            <span data-ico="check:13"></span><span>Apply Live</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- Sfumato Telemetry HUD Card (1:1 Seppia) -->
+      <section class="card hw-card" aria-label="Engine telemetry">
+        <div class="row between" style="gap:8px">
+          <span class="sf-label">Throughput</span>
+          <span id="hud-seq" class="mono-num faint" style="font-size:10.5px">chunk —</span>
+        </div>
+        <div class="hw-hero-row mono-num">
+          <span id="hud-fps" class="hw-hero">—</span><span class="hw-unit">fps</span>
+        </div>
+        <div class="hw-spark-wrap">
+          <svg class="hw-spark" viewBox="0 0 228 42" preserveAspectRatio="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="hud-spark-grad" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="var(--accent-text)" stop-opacity="0.24"/>
+                <stop offset="100%" stop-color="var(--accent-text)" stop-opacity="0"/>
+              </linearGradient>
+            </defs>
+            <path id="hud-spark-area" fill="url(#hud-spark-grad)" d=""/>
+            <path id="hud-spark-line" fill="none" stroke="var(--accent-text)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" d=""/>
+          </svg>
+        </div>
+        <div class="hw-meta mono-num">
+          <span class="hw-stat"><span class="faint">prefill</span><span id="hud-prefill" class="hw-stat-v">—</span></span>
+          <span class="hw-stat"><span class="faint">chunk</span><span id="hud-total" class="hw-stat-v">—</span></span>
+          <span class="hw-stat"><span class="faint">drop</span><span id="hud-drop" class="hw-stat-v">0</span></span>
+        </div>
+
+        <div class="hw-sec">
+          <div class="hw-bars mono-num">
+            <div class="hw-bar-row">
+              <span class="faint">enc</span>
+              <div class="hw-track"><div id="bar-enc" class="hw-fill"></div></div>
+              <span id="val-enc" class="hw-bar-val">—</span>
+            </div>
+            <div class="hw-bar-row">
+              <span class="faint">dit</span>
+              <div class="hw-track"><div id="bar-dit" class="hw-fill accent"></div></div>
+              <span id="val-dit" class="hw-bar-val">—</span>
+            </div>
+            <div class="hw-bar-row">
+              <span class="faint">ref</span>
+              <div class="hw-track"><div id="bar-ref" class="hw-fill"></div></div>
+              <span id="val-ref" class="hw-bar-val">—</span>
+            </div>
+            <div class="hw-bar-row">
+              <span class="faint">dec</span>
+              <div class="hw-track"><div id="bar-dec" class="hw-fill"></div></div>
+              <span id="val-dec" class="hw-bar-val">—</span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </aside>
+  </div>
+</div>
+
+<canvas id="capture-canvas" class="hidden"></canvas>
+
+<script>
+(() => {
+  const K_THEME = 'tela.vidu_live.theme';
+  const ICONS = {
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>',
+    moon: '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z"/>',
+    cam: '<path d="M23 7l-7 5 7 5V7Z"/><rect x="1" y="5" width="15" height="14" rx="2"/>',
+    stop: '<rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" stroke="none"/>',
+    play: '<polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none"/>',
+    img: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21"/>',
+    bolt: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+    spark: '<path d="M12 3v3M12 18v3M5.64 5.64l2.12 2.12M16.24 16.24l2.12 2.12M3 12h3M18 12h3"/><circle cx="12" cy="12" r="3"/>',
+    check: '<path d="M20 6 9 17l-5-5"/>',
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const txt = (id, v) => { const el = $(id); if (el) el.textContent = v; };
+  const ico = (name, size = 14) =>
+    `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${name === 'check' ? 1.85 : 1.55}" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ''}</svg>`;
+
+  document.querySelectorAll('[data-ico]').forEach((el) => {
+    const [name, sz] = el.dataset.ico.split(':');
+    el.innerHTML = ico(name, sz ? Number(sz) : 14);
+  });
+
+  // Theme toggle (1:1 Seppia)
+  function syncThemeIcons() {
+    const isLight = document.documentElement.dataset.theme === 'light';
+    $('icon-sun').classList.toggle('hidden', isLight);
+    $('icon-moon').classList.toggle('hidden', !isLight);
+  }
+  syncThemeIcons();
+  $('theme-btn').addEventListener('click', () => {
+    const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem(K_THEME, next); } catch (_) {}
+    syncThemeIcons();
+  });
+
+  // App state
+  const state = {
+    sourceMode: null,        // null | 'webcam' | 'demo'
+    running: false,
+    ready: false,
+    mirrored: true,
+    width: 512,
+    height: 384,
+    hdRefiner: false,
+    seed: 42,
+    subjectRef: null,        // null => server sample; else { mode: 'jpeg', jpeg_b64 }
+    bgMode: 'none',          // 'sample' | 'custom' | 'none'
+    bgRef: null,
+    hasSampleSubject: false,
+    hasSampleBg: false,
+    sampleSubjectName: 'sample subject',
+    sampleBgName: 'sample background',
+    ws: null,
+    mediaStream: null,
+    sessionGen: 0,
+    sentFirstChunk: false,
+    inFlight: false,
+    chunkSentAt: 0,
+    pingTimer: null,
+    captureTimer: null,
+    capturingBlob: false,
+    captureRing: [],         // latest <= 4 JPEG ArrayBuffers (~10 KB each)
+    freshCaptured: 0,
+    playQueue: [],           // ImageBitmap frames ready for rAF playback
+    rafId: null,
+    lastPaintMs: 0,
+    frameIntervalMs: 1000 / 24,
+    currentBitmap: null,
+    totalFramesOut: 0,
+    fpsHistory: [],
+    logsOpen: false,
+    logsTimer: null,
+    warmupTimer: null,
+    warmupT0: 0,
+  };
+
+  function setStatus(dotState, label) {
+    $('conn-dot').dataset.state = dotState;
+    txt('conn-label', label);
+  }
+
+  function showError(msg) {
+    txt('err-text', String(msg || 'Unknown error'));
+    $('err-banner').classList.remove('hidden');
+  }
+  function clearError() {
+    $('err-banner').classList.add('hidden');
+  }
+  $('err-close').addEventListener('click', clearError);
+
+  // Sparkline & telemetry HUD (1:1 Seppia)
+  function drawSpark(vals) {
+    const line = $('hud-spark-line'), area = $('hud-spark-area');
+    if (!vals.length) { line.setAttribute('d', ''); area.setAttribute('d', ''); return; }
+    const pts = vals.length === 1 ? [vals[0], vals[0]] : vals;
+    const W = 228, H = 42, padTop = 3, padBot = 2;
+    const maxV = Math.max(24, ...pts) * 1.12;
+    const coords = pts.map((v, i) => [
+      (i / (pts.length - 1)) * W,
+      H - padBot - (Math.max(0, v) / maxV) * (H - padTop - padBot),
+    ]);
+    const dLine = coords.map(([x, y], i) => `${i ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+    line.setAttribute('d', dLine);
+    area.setAttribute('d', `${dLine} L${W},${H} L0,${H} Z`);
+  }
+
+  function setTimingBar(barId, valId, ms, total) {
+    const v = Number(ms);
+    if (!Number.isFinite(v)) { $(barId).style.width = '0%'; txt(valId, '—'); return; }
+    const pct = total > 0 ? Math.max(2, Math.min(100, (v / total) * 100)) : 0;
+    $(barId).style.width = pct.toFixed(1) + '%';
+    txt(valId, v.toFixed(1) + ' ms');
+  }
+
+  function updateVramPill(s) {
+    const freeMb = Number(s.vram_free_mb);
+    const totalMb = Number(s.vram_total_mb);
+    if (Number.isFinite(totalMb) && totalMb > 0 && Number.isFinite(freeMb) && freeMb >= 0) {
+      const usedGb = Math.max(0, (totalMb - freeMb) / 1024);
+      const totalGb = totalMb / 1024;
+      txt('pill-vram', `${usedGb.toFixed(1)}/${totalGb.toFixed(1)} GiB`);
+    } else if (s.resident != null && s.layers != null) {
+      txt('pill-vram', `DiT ${s.resident}/${s.layers}`);
+    }
+  }
+
+  function updateTelemetry(s) {
+    const fps = Number(s.fps);
+    const total = Number(s.total_ms);
+    const dit = Number(s.dit_ms);
+    if (Number.isFinite(fps) && fps > 0) {
+      txt('pill-fps', fps.toFixed(1));
+      txt('hud-fps', fps.toFixed(1));
+      state.fpsHistory.push(fps);
+      if (state.fpsHistory.length > 64) state.fpsHistory.shift();
+      drawSpark(state.fpsHistory);
+    }
+    if (Number.isFinite(total)) {
+      txt('pill-chunk', Math.round(total));
+      txt('hud-total', Math.round(total) + ' ms');
+      const nFrames = Math.max(1, Number(s.n_frames) || 4);
+      // Smoothly pace playback between 24 fps floor and actual chunk duration.
+      const targetInterval = Math.max(1000 / 26, Math.min(1000 / 8, total / nFrames));
+      state.frameIntervalMs = 0.35 * targetInterval + 0.65 * state.frameIntervalMs;
+    }
+    if (Number.isFinite(dit)) txt('pill-dit', Math.round(dit));
+    if (typeof s.cuda_graph === 'boolean') {
+      $('pill-graph-dot').dataset.state = s.cuda_graph ? 'ready' : 'idle';
+      txt('pill-graph', s.cuda_graph ? 'CUDA Graph' : 'Eager');
+      $('pill-graph-wrap').classList.toggle('on', s.cuda_graph);
+    }
+    updateVramPill(s);
+    if (s.seq != null) txt('hud-seq', `chunk #${s.seq}`);
+    if (s.dropped != null) txt('hud-drop', String(s.dropped));
+    setTimingBar('bar-enc', 'val-enc', s.enc_ms, total);
+    setTimingBar('bar-dit', 'val-dit', s.dit_ms, total);
+    setTimingBar('bar-ref', 'val-ref', s.refiner_ms, total);
+    setTimingBar('bar-dec', 'val-dec', s.dec_ms, total);
+  }
+
+  // Warmup overlay helper
+  function showWarmup(title, sub) {
+    state.warmupT0 = performance.now();
+    txt('warmup-title', title);
+    txt('warmup-sub', sub);
+    $('output-empty').classList.add('hidden');
+    $('output-warmup').classList.remove('hidden');
+    clearInterval(state.warmupTimer);
+    state.warmupTimer = setInterval(() => {
+      const sec = ((performance.now() - state.warmupT0) / 1000).toFixed(1);
+      txt('warmup-sub', `${sub} · ${sec}s`);
+    }, 100);
+  }
+  function hideWarmup() {
+    clearInterval(state.warmupTimer);
+    state.warmupTimer = null;
+    $('output-warmup').classList.add('hidden');
+  }
+
+  // UI sync for buttons & tags
+  function updateActionButtons() {
+    const camBtn = $('btn-camera');
+    const demoBtn = $('btn-demo');
+    if (state.running) {
+      camBtn.classList.remove('btn-accent');
+      camBtn.classList.add('btn-stop');
+      $('btn-camera-ico').innerHTML = ico('stop', 13);
+      txt('btn-camera-lbl', 'Stop');
+      txt('btn-demo-lbl', state.sourceMode === 'demo' ? 'Switch to Camera' : 'Use Demo Video');
+    } else {
+      camBtn.classList.remove('btn-stop');
+      camBtn.classList.add('btn-accent');
+      $('btn-camera-ico').innerHTML = ico('cam', 15);
+      txt('btn-camera-lbl', 'Start Camera');
+      txt('btn-demo-lbl', 'Use Demo Video');
+    }
+    $('btn-mirror').classList.toggle('hidden', state.sourceMode !== 'webcam');
+    txt('source-res-tag', `${state.width}×${state.height}`);
+    const outW = state.hdRefiner ? state.width * 2 : state.width;
+    const outH = state.hdRefiner ? state.height * 2 : state.height;
+    txt('out-res-tag', `${outW}×${outH}`);
+    txt('out-mode-tag', state.hdRefiner ? 'HD 2× Refiner' : 'Stage-1');
+    txt('mode-hint', state.hdRefiner ? '2× upscaled' : '1× native');
+  }
+
+  function align16(v, lo = 128, hi = 768) {
+    const c = Math.max(lo, Math.min(hi, Math.round(v)));
+    return Math.max(lo, Math.min(hi, Math.round(c / 16) * 16));
+  }
+
+  function coverCropRect(srcW, srcH, dstW, dstH) {
+    const srcRatio = srcW / srcH;
+    const dstRatio = dstW / dstH;
+    let sx = 0, sy = 0, sw = srcW, sh = srcH;
+    if (srcRatio > dstRatio) {
+      sw = srcH * dstRatio;
+      sx = (srcW - sw) * 0.5;
+    } else {
+      sh = srcW / dstRatio;
+      sy = (srcH - sh) * 0.5;
+    }
+    return { sx, sy, sw, sh };
+  }
+
+  function readImageFile(file, preserveAspect, onDone) {
+    if (!file || !file.type.startsWith('image/')) {
+      showError('Please drop a valid image file (PNG, JPG, WebP).');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const rawUrl = String(reader.result || '');
+      const img = new Image();
+      img.onload = () => {
+        const nw = img.naturalWidth || 0;
+        const nh = img.naturalHeight || 0;
+        if (!nw || !nh) { showError('Decoded image has zero dimensions.'); return; }
+        let rw, rh;
+        if (preserveAspect) {
+          const area = Math.max(state.width, 512) * Math.max(state.height, 384);
+          const sc = Math.sqrt(area / Math.max(1, nw * nh));
+          rw = align16(nw * sc, 128, 768);
+          rh = align16(nh * sc, 128, 768);
+        } else {
+          rw = align16(state.width, 128, 1024);
+          rh = align16(state.height, 128, 1024);
+        }
+        const c = document.createElement('canvas');
+        c.width = rw;
+        c.height = rh;
+        const ctx = c.getContext('2d', { alpha: false });
+        ctx.fillStyle = preserveAspect ? '#ffffff' : '#121110';
+        ctx.fillRect(0, 0, rw, rh);
+        if (preserveAspect) {
+          ctx.drawImage(img, 0, 0, rw, rh);
+        } else {
+          const { sx, sy, sw, sh } = coverCropRect(nw, nh, rw, rh);
+          ctx.drawImage(img, sx, sy, sw, sh, 0, 0, rw, rh);
+        }
+        const jpegUrl = c.toDataURL('image/jpeg', 0.88);
+        const refSpec = { mode: 'jpeg', jpeg_b64: jpegUrl };
+        onDone(refSpec, jpegUrl, file.name, nw, nh);
+      };
+      img.onerror = () => showError('Failed to decode dropped image.');
+      img.src = rawUrl;
+    };
+    reader.onerror = () => showError('Failed to read dropped image file.');
+    reader.readAsDataURL(file);
+  }
+
+  function wireDropzone(dzEl, inputEl, onFile) {
+    dzEl.addEventListener('click', () => inputEl.click());
+    dzEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); inputEl.click(); }
+    });
+    inputEl.addEventListener('change', () => {
+      if (inputEl.files?.[0]) onFile(inputEl.files[0]);
+      inputEl.value = '';
+    });
+    ['dragenter', 'dragover'].forEach((ev) => dzEl.addEventListener(ev, (e) => {
+      e.preventDefault(); e.stopPropagation(); dzEl.classList.add('dragover');
+    }));
+    ['dragleave', 'drop'].forEach((ev) => dzEl.addEventListener(ev, (e) => {
+      e.preventDefault(); e.stopPropagation(); dzEl.classList.remove('dragover');
+    }));
+    dzEl.addEventListener('drop', (e) => {
+      const file = e.dataTransfer?.files?.[0];
+      if (file) onFile(file);
+    });
+  }
+
+  wireDropzone($('dz-subject'), $('input-subject'), (file) => {
+    readImageFile(file, true, (refSpec, previewUrl, name, w, h) => {
+      state.subjectRef = refSpec;
+      $('subj-preview').src = previewUrl;
+      $('subj-preview').classList.remove('hidden');
+      $('subj-empty-ico').classList.add('hidden');
+      txt('subj-meta', `${name}${w ? ` · ${w}×${h}` : ''}`);
+      $('btn-subj-reset').classList.toggle('hidden', !state.hasSampleSubject);
+      if (state.running) sendStart();
+    });
+  });
+
+  $('btn-subj-reset').addEventListener('click', () => {
+    if (!state.hasSampleSubject) return;
+    state.subjectRef = null;
+    $('subj-preview').src = '/api/sample/subject';
+    $('subj-preview').classList.remove('hidden');
+    $('subj-empty-ico').classList.add('hidden');
+    txt('subj-meta', `${state.sampleSubjectName} · click or drop`);
+    $('btn-subj-reset').classList.add('hidden');
+    if (state.running) sendStart();
+  });
+
+  function setBgState(mode, refSpec, previewUrl, label, sub) {
+    state.bgMode = mode;
+    state.bgRef = mode === 'custom' ? refSpec : null;
+    if (mode === 'none') {
+      $('bg-preview').classList.add('hidden');
+      $('bg-empty-ico').classList.remove('hidden');
+      txt('bg-title', 'Keep Original Background');
+      txt('bg-meta', 'no background override · click or drop');
+    } else if (mode === 'sample') {
+      $('bg-preview').src = '/api/sample/bg';
+      $('bg-preview').classList.remove('hidden');
+      $('bg-empty-ico').classList.add('hidden');
+      txt('bg-title', 'Sample Background');
+      txt('bg-meta', `${state.sampleBgName} · click my room to keep yours`);
+    } else {
+      $('bg-preview').src = previewUrl;
+      $('bg-preview').classList.remove('hidden');
+      $('bg-empty-ico').classList.add('hidden');
+      txt('bg-title', label || 'Custom Background');
+      txt('bg-meta', sub || 'custom image · click my room to remove');
+    }
+    if (state.running) sendStart();
+  }
+
+  wireDropzone($('dz-bg'), $('input-bg'), (file) => {
+    readImageFile(file, false, (refSpec, previewUrl, name, w, h) => {
+      setBgState('custom', refSpec, previewUrl, name, w ? `${w}×${h} · click my room to remove` : 'custom image');
+    });
+  });
+  $('btn-bg-sample').addEventListener('click', () => { if (state.hasSampleBg) setBgState('sample'); });
+  $('btn-bg-clear').addEventListener('click', () => setBgState('none'));
+
+  // Mode segmented control
+  function setMode(hd) {
+    if (state.hdRefiner === hd) return;
+    state.hdRefiner = hd;
+    $('mode-fast').classList.toggle('active', !hd);
+    $('mode-fast').setAttribute('aria-selected', String(!hd));
+    $('mode-hd').classList.toggle('active', hd);
+    $('mode-hd').setAttribute('aria-selected', String(hd));
+    updateActionButtons();
+    if (state.running) sendStart();
+  }
+  $('mode-fast').addEventListener('click', () => setMode(false));
+  $('mode-hd').addEventListener('click', () => setMode(true));
+
+  // Resolution selector
+  $('res-grid').addEventListener('click', (e) => {
+    const btn = e.target.closest('.res-btn');
+    if (!btn) return;
+    const w = Number(btn.dataset.w), h = Number(btn.dataset.h);
+    if (w === state.width && h === state.height) return;
+    state.width = w;
+    state.height = h;
+    $('res-grid').querySelectorAll('.res-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    updateActionButtons();
+    if (state.running) sendStart();
+  });
+
+  // Mirror toggle
+  $('btn-mirror').addEventListener('click', () => {
+    state.mirrored = !state.mirrored;
+    $('btn-mirror').classList.toggle('on', state.mirrored);
+    $('webcam-video').classList.toggle('mirrored', state.mirrored);
+  });
+
+  // Live prompt update
+  function applyPromptLive() {
+    const prompt = $('prompt-input').value.trim();
+    if (!prompt) return;
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN || !state.running) {
+      txt('prompt-status', 'saved for next start');
+      return;
+    }
+    txt('prompt-status', 'updating…');
+    state.ws.send(JSON.stringify({ type: 'update_prompt', prompt }));
+  }
+  $('btn-apply-prompt').addEventListener('click', applyPromptLive);
+  $('prompt-input').addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      applyPromptLive();
+    }
+  });
+
+  // WebSocket lifecycle
+  function ensureWs() {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      return Promise.resolve(state.ws);
+    }
+    if (state.ws && state.ws.readyState === WebSocket.CONNECTING) {
+      return new Promise((resolve, reject) => {
+        state.ws.addEventListener('open', () => resolve(state.ws), { once: true });
+        state.ws.addEventListener('error', () => reject(new Error('WebSocket connection failed')), { once: true });
+      });
+    }
+    return new Promise((resolve, reject) => {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${location.host}/ws`);
+      ws.binaryType = 'arraybuffer';
+      state.ws = ws;
+      setStatus('busy', 'connecting');
+
+      ws.addEventListener('open', () => {
+        setStatus('ready', 'connected');
+        clearInterval(state.pingTimer);
+        const sendPing = () => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'ping', ts: performance.now() }));
+          }
+        };
+        sendPing();
+        state.pingTimer = setInterval(sendPing, 1500);
+        resolve(ws);
+      }, { once: true });
+
+      ws.addEventListener('error', () => {
+        setStatus('error', 'ws error');
+        reject(new Error('WebSocket error'));
+      }, { once: true });
+
+      ws.addEventListener('close', () => {
+        clearInterval(state.pingTimer);
+        state.pingTimer = null;
+        if (state.ws === ws) state.ws = null;
+        stopPlaybackLoop();
+        stopWebcamTracks();
+        if (state.running) {
+          stopCaptureLoop();
+          $('webcam-video').classList.add('hidden');
+          const demoVid = $('demo-video');
+          demoVid.pause();
+          demoVid.classList.add('hidden');
+          $('source-empty').classList.remove('hidden');
+          txt('source-mode-tag', 'idle');
+          state.running = false;
+          state.ready = false;
+          state.inFlight = false;
+          state.sourceMode = null;
+          hideWarmup();
+          updateActionButtons();
+          setStatus('error', 'disconnected');
+        } else {
+          setStatus('idle', 'disconnected');
+        }
+      });
+
+      ws.addEventListener('message', handleWsMessage);
+    });
+  }
+
+  async function handleWsMessage(ev) {
+    if (ev.data instanceof ArrayBuffer) {
+      await handleBinaryChunk(ev.data);
+      return;
+    }
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch (_) { return; }
+
+    if (msg.type === 'ready') {
+      state.ready = true;
+      state.sentFirstChunk = false;
+      state.inFlight = false;
+      state.captureRing = [];
+      state.freshCaptured = 0;
+      clearError();
+      const prefillMs = Number(msg.prefill_ms);
+      if (Number.isFinite(prefillMs)) txt('hud-prefill', Math.round(prefillMs) + ' ms');
+      if (msg.out_w && msg.out_h) txt('out-res-tag', `${msg.out_w}×${msg.out_h}`);
+      updateVramPill(msg);
+      setStatus('busy', 'streaming');
+      showWarmup(
+        'Rendering first chunk…',
+        `${msg.out_w || state.width}×${msg.out_h || state.height} · waiting for GPU`
+      );
+      startCaptureLoop();
+      startPlaybackLoop();
+    } else if (msg.type === 'stats') {
+      updateTelemetry(msg);
+    } else if (msg.type === 'pong') {
+      const sent = Number(msg.ts);
+      if (Number.isFinite(sent)) {
+        const rtt = Math.max(0, performance.now() - sent);
+        txt('pill-ping', rtt < 10 ? rtt.toFixed(1) : String(Math.round(rtt)));
+      }
+    } else if (msg.type === 'prompt_updated') {
+      const ms = Number(msg.prompt_ms);
+      txt('prompt-status', Number.isFinite(ms) ? `updated · ${Math.round(ms)} ms` : 'updated');
+    } else if (msg.type === 'stopped') {
+      state.ready = false;
+      state.inFlight = false;
+      setStatus('ready', 'ready');
+    } else if (msg.type === 'error') {
+      state.inFlight = false;
+      hideWarmup();
+      setStatus('error', 'error');
+      const errObj = (msg.error && typeof msg.error === 'object') ? msg.error : null;
+      const errMsg = errObj ? `${errObj.code ? `[${errObj.code}] ` : ''}${errObj.message || 'Server error'}` : (msg.error || 'Worker reported an error');
+      showError(errMsg);
+      if (!state.ready || (errObj && (errObj.code === 'cuda_oom' || errObj.code === 'cuda_fatal' || errObj.retryable === false))) {
+        stopCaptureLoop();
+        stopPlaybackLoop();
+        state.running = false;
+        state.ready = false;
+        updateActionButtons();
+      }
+    }
+  }
+
+  async function handleBinaryChunk(buf) {
+    const gen = state.sessionGen;
+    try {
+      if (!state.running || !state.ready || buf.byteLength < 12) return;
+      const dv = new DataView(buf);
+      const n = dv.getUint32(0, true);
+      const outW = dv.getUint32(4, true);
+      const outH = dv.getUint32(8, true);
+      let off = 12 + n * 4;
+      if (n === 0 || !outW || !outH || buf.byteLength < off) return;
+
+      const blobs = [];
+      for (let i = 0; i < n; i++) {
+        const len = dv.getUint32(12 + i * 4, true);
+        if (off + len > buf.byteLength) return;
+        blobs.push(new Blob([buf.slice(off, off + len)], { type: 'image/jpeg' }));
+        off += len;
+      }
+
+      if (state.chunkSentAt > 0) {
+        txt('pill-e2e', String(Math.round(performance.now() - state.chunkSentAt)));
+      }
+      state.inFlight = false;
+      maybeSendChunk();
+
+      const bitmaps = await Promise.all(blobs.map((b) => createImageBitmap(b)));
+      if (gen !== state.sessionGen || !state.running) {
+        bitmaps.forEach((b) => { try { b.close(); } catch (_) {} });
+        return;
+      }
+
+      while (state.playQueue.length > n * 2) {
+        const dropped = state.playQueue.shift();
+        try { dropped.close(); } catch (_) {}
+      }
+      state.playQueue.push(...bitmaps);
+      hideWarmup();
+      $('output-canvas').classList.remove('hidden');
+      $('output-badge').classList.remove('hidden');
+    } catch (err) {
+      state.inFlight = false;
+      console.error('decode chunk failed', err);
+    }
+  }
+
+  // Smooth rAF playback pacer
+  function startPlaybackLoop() {
+    if (state.rafId != null) return;
+    state.lastPaintMs = 0;
+    const canvas = $('output-canvas');
+    const ctx = canvas.getContext('2d', { alpha: false });
+
+    const tick = (now) => {
+      state.rafId = requestAnimationFrame(tick);
+      if (!state.playQueue.length) return;
+      const pace = state.playQueue.length > 4 ? state.frameIntervalMs * 0.8 : state.frameIntervalMs;
+      if (state.lastPaintMs && (now - state.lastPaintMs) < pace) return;
+      const bmp = state.playQueue.shift();
+      if (!bmp) return;
+      if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+        canvas.width = bmp.width;
+        canvas.height = bmp.height;
+      }
+      ctx.drawImage(bmp, 0, 0);
+      if (state.currentBitmap) {
+        try { state.currentBitmap.close(); } catch (_) {}
+      }
+      state.currentBitmap = bmp;
+      state.lastPaintMs = now;
+      state.totalFramesOut += 1;
+      txt('output-badge-txt', `${state.totalFramesOut} frames`);
+    };
+    state.rafId = requestAnimationFrame(tick);
+  }
+
+  function clearPlaybackQueue() {
+    while (state.playQueue.length) {
+      const b = state.playQueue.shift();
+      try { b.close(); } catch (_) {}
+    }
+    if (state.currentBitmap) {
+      try { state.currentBitmap.close(); } catch (_) {}
+      state.currentBitmap = null;
+    }
+  }
+
+  function stopPlaybackLoop() {
+    if (state.rafId != null) {
+      cancelAnimationFrame(state.rafId);
+      state.rafId = null;
+    }
+    clearPlaybackQueue();
+  }
+
+  // Capture engine: 24 fps -> 4-frame JPEG packets, strict 1-in-flight
+  function activeVideoEl() {
+    return state.sourceMode === 'demo' ? $('demo-video') : $('webcam-video');
+  }
+
+  function drawCoverToCaptureCanvas(video, canvas, mirror) {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    if (!vw || !vh) return false;
+    const cw = canvas.width, ch = canvas.height;
+    const ctx = canvas.getContext('2d', { alpha: false });
+    const { sx, sy, sw, sh } = coverCropRect(vw, vh, cw, ch);
+    ctx.save();
+    if (mirror) {
+      ctx.translate(cw, 0);
+      ctx.scale(-1, 1);
+    }
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, cw, ch);
+    ctx.restore();
+    return true;
+  }
+
+  function maybeSendChunk() {
+    if (!state.running || !state.ready || state.inFlight) return;
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+    const need = state.sentFirstChunk ? 4 : 1;
+    if (state.captureRing.length < need || state.freshCaptured < need) return;
+
+    const frames = state.captureRing.slice(-need);
+    state.freshCaptured = 0;
+    state.sentFirstChunk = true;
+
+    let total = 12 + need * 4;
+    for (let i = 0; i < need; i++) total += frames[i].byteLength;
+    const out = new ArrayBuffer(total);
+    const dv = new DataView(out);
+    const u8 = new Uint8Array(out);
+    dv.setUint32(0, need, true);
+    dv.setUint32(4, state.width, true);
+    dv.setUint32(8, state.height, true);
+    let off = 12 + need * 4;
+    for (let i = 0; i < need; i++) {
+      dv.setUint32(12 + i * 4, frames[i].byteLength, true);
+      u8.set(new Uint8Array(frames[i]), off);
+      off += frames[i].byteLength;
+    }
+    state.inFlight = true;
+    state.chunkSentAt = performance.now();
+    state.ws.send(out);
+  }
+
+  function startCaptureLoop() {
+    stopCaptureLoop();
+    const capCanvas = $('capture-canvas');
+    capCanvas.width = state.width;
+    capCanvas.height = state.height;
+    $('source-badge').classList.remove('hidden');
+
+    state.captureTimer = setInterval(() => {
+      if (!state.running || !state.ready || state.capturingBlob) return;
+      const vid = activeVideoEl();
+      if (!vid || vid.readyState < 2) return;
+      if (capCanvas.width !== state.width || capCanvas.height !== state.height) {
+        capCanvas.width = state.width;
+        capCanvas.height = state.height;
+      }
+      const mirror = state.sourceMode === 'webcam' && state.mirrored;
+      if (!drawCoverToCaptureCanvas(vid, capCanvas, mirror)) return;
+
+      const gen = state.sessionGen;
+      state.capturingBlob = true;
+      capCanvas.toBlob(async (blob) => {
+        try {
+          if (gen !== state.sessionGen || !blob || !state.running || !state.ready) return;
+          const ab = await blob.arrayBuffer();
+          if (gen !== state.sessionGen || !state.running || !state.ready) return;
+          state.captureRing.push(ab);
+          if (state.captureRing.length > 4) state.captureRing.shift();
+          state.freshCaptured += 1;
+          maybeSendChunk();
+        } finally {
+          if (gen === state.sessionGen) state.capturingBlob = false;
+        }
+      }, 'image/jpeg', 0.72);
+    }, 41);
+  }
+
+  function stopCaptureLoop() {
+    if (state.captureTimer != null) {
+      clearInterval(state.captureTimer);
+      state.captureTimer = null;
+    }
+    state.capturingBlob = false;
+    state.captureRing = [];
+    state.freshCaptured = 0;
+    $('source-badge').classList.add('hidden');
+  }
+
+  async function sendStart() {
+    clearError();
+    state.sessionGen += 1;
+    state.sentFirstChunk = false;
+    state.ready = false;
+    state.inFlight = false;
+    state.totalFramesOut = 0;
+    clearPlaybackQueue();
+    stopCaptureLoop();
+
+    let ws;
+    try {
+      ws = await ensureWs();
+    } catch (err) {
+      showError(err.message);
+      state.running = false;
+      updateActionButtons();
+      return;
+    }
+
+    setStatus('busy', 'warming up');
+    showWarmup(
+      'Prefilling references…',
+      `${state.width}×${state.height}${state.hdRefiner ? ' · HD 2×' : ' · Stage-1'}`
+    );
+
+    const payload = {
+      type: 'start',
+      width: state.width,
+      height: state.height,
+      hd_refiner: state.hdRefiner,
+      seed: state.seed,
+      prompt: $('prompt-input').value.trim(),
+      subject: state.subjectRef ? state.subjectRef : { mode: 'sample' },
+      bg: state.bgMode === 'custom' && state.bgRef
+        ? state.bgRef
+        : (state.bgMode === 'sample' ? { mode: 'sample' } : { mode: 'none' }),
+    };
+    ws.send(JSON.stringify(payload));
+  }
+
+  async function startSource(mode) {
+    clearError();
+    const camVid = $('webcam-video');
+    const demoVid = $('demo-video');
+
+    if (mode === 'webcam') {
+      demoVid.pause();
+      demoVid.classList.add('hidden');
+      if (!state.mediaStream) {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          showError('Camera API unavailable in this browser context. Use Demo Video or serve over localhost/HTTPS.');
+          return;
+        }
+        try {
+          state.mediaStream = await navigator.mediaDevices.getUserMedia({
+            video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24, max: 30 }, facingMode: 'user' },
+            audio: false,
+          });
+        } catch (err) {
+          showError(`Camera error: ${err.message || err.name}. Try "Use Demo Video" instead.`);
+          return;
+        }
+      }
+      camVid.srcObject = state.mediaStream;
+      camVid.classList.toggle('mirrored', state.mirrored);
+      camVid.classList.remove('hidden');
+      await camVid.play().catch(() => {});
+      txt('source-mode-tag', 'webcam');
+    } else {
+      stopWebcamTracks();
+      camVid.classList.add('hidden');
+      if (!demoVid.src || !demoVid.src.endsWith('/api/sample/source')) {
+        demoVid.src = '/api/sample/source';
+      }
+      demoVid.classList.remove('hidden');
+      try {
+        await demoVid.play();
+      } catch (err) {
+        showError(`Demo video error: ${err.message || err}`);
+        return;
+      }
+      txt('source-mode-tag', 'demo video');
+    }
+
+    $('source-empty').classList.add('hidden');
+    state.sourceMode = mode;
+    state.running = true;
+    state.totalFramesOut = 0;
+    state.fpsHistory = [];
+    drawSpark([]);
+    updateActionButtons();
+    await sendStart();
+  }
+
+  function stopWebcamTracks() {
+    if (state.mediaStream) {
+      state.mediaStream.getTracks().forEach((t) => t.stop());
+      state.mediaStream = null;
+    }
+    const camVid = $('webcam-video');
+    camVid.srcObject = null;
+  }
+
+  function stopStream() {
+    stopCaptureLoop();
+    stopPlaybackLoop();
+    hideWarmup();
+    stopWebcamTracks();
+    $('webcam-video').classList.add('hidden');
+    const demoVid = $('demo-video');
+    demoVid.pause();
+    demoVid.classList.add('hidden');
+    $('source-empty').classList.remove('hidden');
+    txt('source-mode-tag', 'idle');
+
+    state.running = false;
+    state.ready = false;
+    state.inFlight = false;
+    state.sourceMode = null;
+
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.ws.send(JSON.stringify({ type: 'stop' }));
+    }
+    updateActionButtons();
+    setStatus('ready', 'ready');
+  }
+
+  $('btn-camera').addEventListener('click', () => {
+    if (state.running) stopStream();
+    else startSource('webcam');
+  });
+
+  $('btn-demo').addEventListener('click', () => {
+    if (state.running && state.sourceMode === 'demo') startSource('webcam');
+    else startSource('demo');
+  });
+
+  // Logs drawer (1:1 Seppia popover)
+  async function refreshLogs() {
+    try {
+      const res = await fetch('/api/logs', { cache: 'no-store' });
+      const data = await res.json();
+      txt('logs-meta', data.worker_running ? 'worker running' : 'worker idle');
+      const body = $('logs-body');
+      if (!data.logs?.length) {
+        body.innerHTML = '<div class="faint" style="padding:8px 0">No worker logs yet.</div>';
+        return;
+      }
+      body.innerHTML = data.logs.slice(-80).map((r) => {
+        const cls = r.level === 'error' ? 'log-lvl-error' : (r.level === 'warn' ? 'log-lvl-warn' : 'muted');
+        const msg = String(r.msg || '').replace(/&/g, '&amp;').replace(/</g, '&lt;');
+        return `<div class="log-row"><span class="${cls}">${msg}</span></div>`;
+      }).join('');
+      body.scrollTop = body.scrollHeight;
+    } catch (_) {}
+  }
+
+  function setLogsOpen(open) {
+    state.logsOpen = open;
+    $('logs-drawer').classList.toggle('hidden', !open);
+    $('logs-btn').setAttribute('aria-expanded', String(open));
+    clearInterval(state.logsTimer);
+    if (open) {
+      refreshLogs();
+      state.logsTimer = setInterval(refreshLogs, 1500);
+    }
+  }
+  $('logs-btn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    setLogsOpen(!state.logsOpen);
+  });
+  document.addEventListener('click', (e) => {
+    if (state.logsOpen && !$('logs-drawer').contains(e.target) && e.target !== $('logs-btn')) {
+      setLogsOpen(false);
+    }
+  });
+
+  // Load defaults on startup
+  async function boot() {
+    updateActionButtons();
+    try {
+      const res = await fetch('/api/defaults', { cache: 'no-store' });
+      const d = await res.json();
+      if (d.prompt) $('prompt-input').value = d.prompt;
+      state.hasSampleSubject = Boolean(d.has_subject);
+      state.hasSampleBg = Boolean(d.has_bg);
+      if (state.hasSampleSubject) {
+        $('subj-preview').src = d.subject_url || '/api/sample/subject';
+        $('subj-preview').classList.remove('hidden');
+        $('subj-empty-ico').classList.add('hidden');
+        if (d.subject_name) state.sampleSubjectName = d.subject_name;
+        txt('subj-meta', `${state.sampleSubjectName} · click or drop`);
+      } else {
+        $('subj-preview').classList.add('hidden');
+        $('subj-empty-ico').classList.remove('hidden');
+        txt('subj-meta', 'no default sample · click or drop');
+      }
+      if (d.bg_name) state.sampleBgName = d.bg_name;
+      $('btn-bg-sample').classList.toggle('hidden', !state.hasSampleBg);
+      if (d.has_source) $('btn-demo').classList.remove('hidden');
+      updateVramPill(d);
+      setBgState('none');
+      setStatus(d.worker_running ? 'ready' : 'idle', d.worker_running ? 'ready' : 'loading');
+    } catch (err) {
+      setStatus('error', 'offline');
+      showError('Failed to reach /api/defaults');
+    }
+  }
+  boot();
+})();
+</script>
+</body>
+</html>

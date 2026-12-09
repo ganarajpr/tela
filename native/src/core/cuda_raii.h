@@ -62,6 +62,12 @@ class Stream {
   bool drain_ = false;
 };
 
+inline Stream open_device_stream(int device) {
+  require_free_vram(device);
+  verify_device_select(cudaSetDevice(device), device, "cudaSetDevice", __FILE__, __LINE__);
+  return Stream::create(false);
+}
+
 class Event {
  public:
   Event() = default;

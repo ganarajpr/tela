@@ -395,20 +395,12 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   opts.checkpoint = resolve_quantize_input(opts);
   check_file(opts.checkpoint, "checkpoint");
 
-  require_free_vram(opts.device);
-  select_device(opts.device);
-  gpu::Stream stream = gpu::Stream::create(false);
-
-  if (try_quantize_encoder(opts, fs::path(out_path), stream, fn, ctx)) {
-    gpu::sync_download(stream);
-    return;
-  }
+  if (try_quantize_encoder(opts, fs::path(out_path), fn, ctx)) return;
 
   const Family* target = probe_family_path(opts.checkpoint);
   if (!target || !target->quantize)
     throw std::runtime_error(opts.checkpoint.string() + ": checkpoint family does not support quantize");
-  target->quantize(opts, fs::path(out_path), stream, fn, ctx);
-  gpu::sync_download(stream);
+  target->quantize(opts, fs::path(out_path), fn, ctx);
 }
 
 }

@@ -294,6 +294,58 @@ add_library(h3_wan_vae STATIC
 target_link_libraries(h3_wan_vae PUBLIC h3_common)
 h3_apply_warnings(h3_wan_vae)
 
+add_library(h3_vidu_s3_kernels STATIC
+  src/models/vidu_s3/kernels/rope_adaln.cu
+  src/models/vidu_s3/kernels/adaln.cu
+  src/models/vidu_s3/kernels/upscaler.cu
+)
+target_link_libraries(h3_vidu_s3_kernels PUBLIC h3_kernels)
+h3_apply_warnings(h3_vidu_s3_kernels)
+
+add_library(h3_vidu_s3_dit STATIC
+  src/models/vidu_s3/config.cpp
+  src/models/vidu_s3/kv_cache.cpp
+  src/models/vidu_s3/dit_weights.cpp
+  src/models/vidu_s3/dit_moe.cpp
+  src/models/vidu_s3/dit.cpp
+  src/models/vidu_s3/dit_editing.cpp
+  src/models/vidu_s3/dit_avatar.cpp
+  src/models/vidu_s3/refiner_weights.cpp
+  src/models/vidu_s3/refiner.cpp
+)
+target_link_libraries(h3_vidu_s3_dit PUBLIC h3_common h3_vidu_s3_kernels)
+target_include_directories(h3_vidu_s3_dit SYSTEM PRIVATE third_party)
+h3_apply_warnings(h3_vidu_s3_dit)
+
+add_library(h3_t5gemma STATIC
+  src/models/t5gemma/t5gemma.cpp
+  src/models/t5gemma/t5gemma_weights.cpp
+)
+target_link_libraries(h3_t5gemma PUBLIC h3_common)
+target_include_directories(h3_t5gemma SYSTEM PRIVATE third_party)
+h3_apply_warnings(h3_t5gemma)
+
+add_library(h3_vidu_s3_audio STATIC
+  src/models/vidu_s3/dac_vae.cpp
+  src/models/vidu_s3/wav2vec.cpp
+)
+target_link_libraries(h3_vidu_s3_audio PUBLIC h3_common)
+target_include_directories(h3_vidu_s3_audio SYSTEM PRIVATE third_party)
+h3_apply_warnings(h3_vidu_s3_audio)
+
+add_library(h3_vidu_s3_pipeline STATIC
+  src/models/vidu_s3/options.cpp
+  src/models/vidu_s3/timeline.cpp
+  src/models/vidu_s3/pipeline/render.cpp
+  src/models/vidu_s3/pipeline/stage0.cpp
+  src/models/vidu_s3/pipeline/stage1.cpp
+  src/models/vidu_s3/pipeline/stage2.cpp
+)
+target_link_libraries(h3_vidu_s3_pipeline PUBLIC h3_vidu_s3_dit h3_vidu_s3_audio h3_t5gemma h3_wan_vae h3_engine_util)
+target_include_directories(h3_vidu_s3_pipeline SYSTEM PRIVATE third_party)
+target_compile_definitions(h3_vidu_s3_pipeline PRIVATE H3_STATIC)
+h3_apply_warnings(h3_vidu_s3_pipeline)
+
 set(H3_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
 set(_h3_cg_ext "")
 foreach(_cg_cand "${H3_CODEC_GAZER_ROOT}" "$ENV{H3_CODEC_GAZER_ROOT}" "$ENV{H3_DATA}/tools/codec_gazer")
@@ -352,7 +404,7 @@ target_compile_definitions(h3_engine_core PUBLIC H3_STATIC)
 h3_apply_warnings(h3_engine_core)
 
 add_library(h3_engine_deps INTERFACE)
-target_link_libraries(h3_engine_deps INTERFACE h3_h3_pipeline h3_engine_util)
+target_link_libraries(h3_engine_deps INTERFACE h3_h3_pipeline h3_vidu_s3_pipeline h3_engine_util)
 
 add_library(h3_engine STATIC $<TARGET_OBJECTS:h3_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_link_libraries(h3_engine PUBLIC h3_engine_deps)
@@ -455,6 +507,16 @@ if(NOT WIN32 AND EXISTS "${PROJECT_SOURCE_DIR}/../tools/vram_balloon.cu")
   add_executable(vram_balloon "${PROJECT_SOURCE_DIR}/../tools/vram_balloon.cu")
   target_link_libraries(vram_balloon PRIVATE CUDA::cudart)
   h3_apply_warnings(vram_balloon)
+endif()
+
+if(TARGET CUDA::nvjpeg)
+  add_executable(tela_live_worker apps/tela_live/main.cpp apps/tela_live/engine.cpp apps/tela_live/jpeg_codec.cpp)
+  target_link_libraries(tela_live_worker PRIVATE h3_engine httplib::httplib CUDA::nvjpeg h3_vidu_s3_dit h3_t5gemma h3_wan_vae h3_common)
+  target_include_directories(tela_live_worker SYSTEM PRIVATE third_party)
+  h3_apply_warnings(tela_live_worker)
+  if(UNIX AND NOT APPLE)
+    set_target_properties(tela_live_worker PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN/../lib;$ORIGIN")
+  endif()
 endif()
 
 install(TARGETS h3-cli RUNTIME DESTINATION bin)
@@ -576,6 +638,9 @@ if(H3_TESTS)
   h3_add_test(cpu spill_file_lifecycle_and_stale_sweep tests/cpu/spill_file.cpp h3_core)
   h3_add_test(cpu safetensors_prefix_filter tests/cpu/safetensors_prefix_filter.cpp h3_core)
   h3_add_test(cpu tokenizer_gemma tests/cpu/tokenizer_gemma.cpp h3_common)
+  h3_add_test(cpu vidu_options_probe tests/cpu/vidu_options_probe.cpp h3_engine httplib::httplib)
+  target_sources(test_vidu_options_probe PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
+  add_dependencies(test_vidu_options_probe h3-cli)
   h3_add_test(cpu regressions_v0518 tests/cpu/regressions_v0518.cpp h3_qwen3vl h3_engine httplib::httplib)
   target_sources(test_regressions_v0518 PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
   add_dependencies(test_regressions_v0518 h3-cli)
@@ -625,6 +690,7 @@ if(H3_TESTS)
   h3_add_test(l0 kernels_int8_rope tests/l0/kernels_int8_rope.cu h3_kernels)
   h3_add_test(l0 kernels_philox tests/l0/kernels_philox.cu h3_kernels)
   h3_add_test(l0 kernels_w4a8_moe tests/l0/kernels_w4a8_moe.cu h3_gpu)
+  h3_add_test(l0 vidu_w8a8_rope tests/l0/vidu_w8a8_rope.cu h3_vidu_s3_kernels)
 
   h3_add_test(l1 audio_vae_decode tests/l1/audio_vae_decode.cpp h3_audio_vae)
   h3_add_test(l1 audio_vae_encode tests/l1/audio_vae_encode.cpp h3_audio_vae)
@@ -656,4 +722,10 @@ if(H3_TESTS)
   h3_add_test(l1 qwen3vl_prefix_hotswap tests/l1/qwen3vl_prefix_hotswap.cu h3_h3_pipeline h3_qwen3vl h3_engine)
   h3_add_test(l1 vae_blend_per_batch tests/l1/vae_blend_per_batch.cu h3_video_vae)
   h3_add_test(l1 wan_vae_parity tests/l1/wan_vae_parity.cpp h3_wan_vae)
+  h3_add_test(l1 t5gemma_parity tests/l1/t5gemma_parity.cpp h3_t5gemma)
+  h3_add_test(l1 vidu_audio_parity tests/l1/vidu_audio_parity.cpp h3_vidu_s3_audio)
+  h3_add_test(l1 vidu_dense_backbone tests/l1/vidu_dense_backbone.cpp h3_vidu_s3_dit)
+  h3_add_test(l1 vidu_moe_backbone tests/l1/vidu_moe_backbone.cpp h3_vidu_s3_dit)
+  h3_add_test(l1 vidu_refiner tests/l1/vidu_refiner.cpp h3_vidu_s3_dit)
+  h3_add_test(l1 vidu_stage2_lifecycle tests/l1/vidu_stage2_lifecycle.cpp h3_engine)
 endif()

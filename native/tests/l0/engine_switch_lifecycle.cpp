@@ -159,7 +159,7 @@ std::span<const Family> builtin_families() {
   return k_fams;
 }
 
-bool try_quantize_encoder(const Options&, const std::filesystem::path&, cudaStream_t, h3_progress_fn, void*) {
+bool try_quantize_encoder(const Options&, const std::filesystem::path&, h3_progress_fn, void*) {
   return false;
 }
 

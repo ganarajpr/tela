@@ -812,12 +812,9 @@ void validate_options(const engine::Options& common) {
   }
 }
 
-void quantize_model(const engine::Options& common, const fs::path& out_path, cudaStream_t stream, h3_progress_fn fn,
-                    void* ctx) {
-  const model::Options opts = resolve_options(model::parse(common));
+void quantize_model(const engine::Options& common, const fs::path& out_path, h3_progress_fn fn, void* ctx) {
+  const model::Options opts = resolve_options(model::parse(common), false);
   check_files(opts);
-  cudaDeviceProp prop{};
-  CUDA_CHECK(cudaGetDeviceProperties(&prop, opts.device));
   const fs::path overlay = model::resolve_adapter_overlay(opts);
   const std::vector<lora::File> eff_loras = effective_loras(opts, model::has_dit_adapter_tensors(opts.dwd_adapter));
   const Safetensors ckpt_probe(opts.checkpoint);
@@ -829,6 +826,10 @@ void quantize_model(const engine::Options& common, const fs::path& out_path, cud
   if (opts.quantize_format != linear::Format::int4 && opts.quantize_format != linear::Format::nvfp4)
     throw std::runtime_error("tela quantize: H3 checkpoints support --format int4 or --format nvfp4");
   const lora::Stack stack = lora::open(eff_loras, model::linears_for(ckpt_probe).all, model::lora_policy());
+
+  gpu::Stream stream = gpu::open_device_stream(opts.device);
+  cudaDeviceProp prop{};
+  CUDA_CHECK(cudaGetDeviceProperties(&prop, opts.device));
   const model::W4A4LoadOptions w4a4_opts = make_w4a4_opts(
       opts, overlay,
       make_calibrate_cb(fn, ctx, prop.major * 10 + prop.minor, parse::clean_gpu_name(prop.name),
@@ -838,6 +839,7 @@ void quantize_model(const engine::Options& common, const fs::path& out_path, cud
     model::export_self_contained_nvfp4(opts.checkpoint, stack, out_path, stream, w4a4_opts);
   else
     model::export_self_contained_w4a4(opts.checkpoint, stack, out_path, stream, w4a4_opts);
+  gpu::sync_download(stream);
 }
 
 }

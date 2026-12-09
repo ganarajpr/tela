@@ -47,8 +47,7 @@ struct h3_engine {
 namespace h3::engine::detail {
 
 std::span<const Family> builtin_families();
-bool try_quantize_encoder(const Options& opts, const std::filesystem::path& out_path,
-                          cudaStream_t stream, h3_progress_fn fn, void* ctx);
+bool try_quantize_encoder(const Options& opts, const std::filesystem::path& out_path, h3_progress_fn fn, void* ctx);
 
 h3_engine* open(const char* const* options, int count, h3_progress_fn fn, void* ctx);
 void set(h3_engine& e, const char* const* options, int count);
