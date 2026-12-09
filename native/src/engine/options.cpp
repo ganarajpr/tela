@@ -246,6 +246,15 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     opts.cuda_graph = plan::parse_cuda_graph(norm, value);
     return true;
   }
+  if (norm == "upscaler") {
+    const std::string low = ascii_lower(value);
+    if (low == "off" || low == "none") {
+      opts.upscaler.reset();
+    } else {
+      opts.upscaler = parse_upscaler_spec(norm, value);
+    }
+    return true;
+  }
   return false;
 }
 
@@ -281,6 +290,8 @@ std::span<const OptionDef> option_defs() noexcept {
       {"steps", OptionKind::integer, HttpPolicy::allow},
       {"megapixels", OptionKind::number, HttpPolicy::allow},
       {"cuda-graph", OptionKind::text, HttpPolicy::deny},
+      {"upscaler", OptionKind::model_asset, HttpPolicy::bare_model_id, OptionRole::none, "diffusion_models", false,
+       false, true},
   };
   return k_defs;
 }
@@ -386,6 +397,59 @@ Options parse(std::span<const std::string_view> pairs, Options base) {
   bool has_loras = false;
   apply_pairs(base, pairs, has_loras);
   return base;
+}
+
+UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value) {
+  if (value.empty()) fail(key, value, "wanted <name|path|off>[:x1|:x2|:x2.25|:x4][:creativity=0..8][:tile=px][:overlap=0..0.49]");
+  const std::size_t sep = value.find_last_of("/\\");
+  const std::size_t base_start = (sep == std::string_view::npos) ? 0 : sep + 1;
+  const std::vector<std::string_view> tail = split(value.substr(base_start), ':');
+  if (tail.empty() || tail[0].empty())
+    fail(key, value, "missing upscaler checkpoint before ':'");
+
+  UpscalerSpec spec;
+  spec.checkpoint = std::filesystem::path(value.substr(0, base_start + tail[0].size()));
+
+  for (std::size_t i = 1; i < tail.size(); ++i) {
+    const std::string_view tok = tail[i];
+    if (tok.empty()) fail(key, value, "empty modifier after ':'");
+    const std::string low = ascii_lower(tok);
+    if (low == "x1" || low == "x2" || low == "x2.25" || low == "x4") {
+      if (spec.scale) fail(key, value, "duplicate scale modifier");
+      if (low == "x1") spec.scale = 1.0f;
+      else if (low == "x2") spec.scale = 2.0f;
+      else if (low == "x2.25") spec.scale = 2.25f;
+      else spec.scale = 4.0f;
+      continue;
+    }
+    const std::size_t eq = tok.find('=');
+    if (eq == std::string_view::npos || eq == 0 || eq + 1 == tok.size())
+      fail(key, value, "unknown modifier '" + std::string(tok) + "' (expected x1|x2|x2.25|x4|creativity=|tile=|overlap=)");
+    const std::string mk = ascii_lower(tok.substr(0, eq));
+    const std::string_view mv = tok.substr(eq + 1);
+    if (mk == "creativity") {
+      if (spec.creativity) fail(key, value, "duplicate creativity modifier");
+      const int c = number<int>(key, value, mv);
+      if (c < 0 || c > 8) fail(key, value, "creativity must be in 0..8");
+      spec.creativity = c;
+    } else if (mk == "tile") {
+      if (spec.tile_size) fail(key, value, "duplicate tile modifier");
+      const int ts = number<int>(key, value, mv);
+      if (ts <= 0 || (ts % 16) != 0) fail(key, value, "tile must be a positive multiple of 16");
+      spec.tile_size = ts;
+    } else if (mk == "overlap") {
+      if (spec.overlap) fail(key, value, "duplicate overlap modifier");
+      const float ov = number<float>(key, value, mv);
+      if (!std::isfinite(ov) || ov < 0.0f || ov >= 0.5f) fail(key, value, "overlap must lie in [0.0, 0.5)");
+      spec.overlap = ov;
+    } else if (mk == "vae") {
+      if (!spec.vae.empty()) fail(key, value, "duplicate vae modifier");
+      spec.vae = std::filesystem::path(mv);
+    } else {
+      fail(key, value, "unknown modifier '" + mk + "' (expected x1|x2|x2.25|x4|creativity=|tile=|overlap=|vae=)");
+    }
+  }
+  return spec;
 }
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& opts) {

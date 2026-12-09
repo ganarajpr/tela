@@ -2,6 +2,7 @@
 #include "models/h3/dit_weights_internal.h"
 #include "models/h3/dit_sampler_internal.h"
 #include "models/h3/lora_policy.h"
+#include "models/common/quantize.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -32,7 +33,6 @@ namespace {
 
 using linear::Format;
 
-constexpr std::string_view k_quant_text = R"({"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256})";
 constexpr std::int64_t k_adaln_rows = 6 * modalities * hidden;
 
 void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stored, linear::Weight& dst) {
@@ -329,9 +329,7 @@ Format check_linear(const Load& l, const lora::Linear& linear) {
   }
   ::h3::expect_tensor(*res.file, res.name, Dtype::i8, shape);
   ::h3::expect_tensor(*res.file, stem + ".weight_scale", Dtype::f32, {linear.rows, 1});
-  const TensorView& quant = res.file->at(stem + ".comfy_quant");
-  if (std::string_view(reinterpret_cast<const char*>(quant.data), quant.bytes) != k_quant_text)
-    throw std::runtime_error(res.path->string() + ": " + stem + ".comfy_quant is not " + std::string(k_quant_text));
+  quant::verify_convrot_256(*res.file, stem, linear.cols);
   return Format::int8;
 }
 

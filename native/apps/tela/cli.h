@@ -28,6 +28,7 @@ inline std::string usage_text() {
       "                   [--preset <name|path>] [--remake [on|off]] [--pins <\"\"|f0,none,...>] [--keyframe-until <0..1>]\n"
       "                   [--canvas <image|video|latent.safetensors>] [--mask <path>[:invert|:grow=<px>|:feather=<px>]] [--denoise <0..1>] [--diff-diffusion auto|on|off] [--facefix]\n"
       "                   [--cuda-graph off|on|auto] [--swiglu-quant on|off] [--capture-hessians <dir>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p]\n"
+      "                   [--upscaler <name|path|off>[:x1|:x2|:x2.25|:x4][:creativity=0..8][:tile=px][:overlap=0..0.49]]\n"
       "                   [-o out.mp4|out.png|folder/] [--name <template>]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela refmod --ref <path>[:<size>] ... -o <name|path> [--name <label>] [--mask <path>] [--concept <type>] [--description <text>] [--retention <0..1|preset>] [--dtype f32|f16|bf16] [--models <dir>] [--device <n>]\n"

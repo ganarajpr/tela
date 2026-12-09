@@ -18,6 +18,16 @@ namespace h3::engine {
 
 enum class PreviewMode : std::uint8_t { auto_, on, off };
 
+struct UpscalerSpec {
+  std::filesystem::path checkpoint;
+  std::filesystem::path vae;
+  std::optional<float> scale;
+  std::optional<int> creativity;
+  std::optional<int> tile_size;
+  std::optional<float> overlap;
+  bool operator==(const UpscalerSpec&) const = default;
+};
+
 struct OptionEvent {
   enum class Kind : std::uint8_t { pair, call_break, preset_begin, preset_end };
   Kind kind = Kind::pair;
@@ -52,6 +62,7 @@ struct Options {
   std::optional<plan::CudaGraph> cuda_graph;
   gpu::Overrides overrides;
   std::string text_quant;
+  std::optional<UpscalerSpec> upscaler;
   std::vector<std::string> extra;
   std::vector<OptionEvent> history;
   bool has_reset = false;
@@ -76,6 +87,7 @@ bool apply_option(Options& opts, std::string_view normalized_key, std::string_vi
 void apply_pairs(Options& opts, std::span<const std::string_view> pairs, bool& has_loras);
 void dedupe_auto_preset_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_count);
 Options parse(std::span<const std::string_view> pairs, Options base = {});
+UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value);
 using parse::ValidationError;
 
 std::span<const OptionDef> option_defs() noexcept;

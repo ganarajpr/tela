@@ -73,6 +73,9 @@ std::optional<Safetensors> try_open_nvfp4_cache(const std::filesystem::path& cac
 
 std::size_t sweep_stale_temps(const std::filesystem::path& cache_dir, std::string_view log_tag = "nvfp4") noexcept;
 
+void verify_convrot_256(const Safetensors& st, std::string_view prefix, int cols);
+void read_int8_row_scales(const Safetensors& st, std::string_view prefix, int rows, float* dst);
+
 namespace detail {
 
 void unlink_corrupt_cache(std::string_view tag, const std::filesystem::path& cache_path,

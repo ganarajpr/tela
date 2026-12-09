@@ -5,6 +5,7 @@
 #include "core/cuda_raii.h"
 #include "core/math.h"
 #include "core/os.h"
+#include "kernels/conv/conv3d_bf16.h"
 #include "kernels/linear/blas.h"
 
 #include <algorithm>
@@ -618,9 +619,9 @@ void run_conv2d(nn::Ctx& c, const ConvWeights& w, const __nv_bfloat16* x, int fr
   const int h_out = nearest_up_2x ? (h_in * 2) : (stride == 1 ? h_in : (h_in / stride));
   const int w_out = nearest_up_2x ? (w_in * 2) : (stride == 1 ? w_in : (w_in / stride));
   const bool up2_ok = !nearest_up_2x || (w.c_in != k_patch_channels && stride == 1 && pad_top == 1 && pad_left == 1);
-  if (up2_ok && ops::can_conv3d_bf16(w.c_in, w.c_out)) {
+  if (up2_ok && conv::supports_bf16_3d(w.c_in, w.c_out)) {
     if (c.is_measuring()) return;
-    ops::conv3d_bf16(
+    conv::conv3d_bf16(
         {.x = x,
          .weight = w.w,
          .bias = w.b,
@@ -662,8 +663,8 @@ void run_conv2d(nn::Ctx& c, const ConvWeights& w, const __nv_bfloat16* x, int fr
   const std::size_t in_frame = std::size_t(eff_h_in) * eff_w_in * w.c_in;
   const std::size_t out_frame = std::size_t(m) * w.c_out;
   for (int ti = 0; ti < frames; ++ti) {
-    ops::im2col_2d(src_x + std::size_t(ti) * in_frame, col.data, eff_h_in, eff_w_in, w.c_in, stride, pad_top, pad_left,
-                   h_out, w_out, stream);
+    conv::im2col_2d(src_x + std::size_t(ti) * in_frame, col.data, eff_h_in, eff_w_in, w.c_in, stride, pad_top, pad_left,
+                    h_out, w_out, stream);
     run_bf16_gemm_f32(w.w, col.data, y_f32.data, m, w.c_out, k, 0.0f, ws, stream);
     ops::f32_bias_to_bf16(y_f32.data, w.b, nullptr, out + std::size_t(ti) * out_frame, m, w.c_out, stream);
   }
@@ -675,10 +676,10 @@ void run_causal_conv3d(nn::Ctx& c, const ConvWeights& w, const __nv_bfloat16* x,
   auto sc = c.scope();
   const int hw = h * w_dim;
   const bool spatial3 = (w.kh == 3 && w.kw == 3);
-  if (spatial3 && !interleave_t2 && ops::can_conv3d_bf16(w.c_in, w.c_out)) {
+  if (spatial3 && !interleave_t2 && conv::supports_bf16_3d(w.c_in, w.c_out)) {
     if (c.is_measuring()) return;
     const int c_len = (slot != nullptr && slot->kind == CacheKind::frames) ? slot->frames : 0;
-    ops::conv3d_bf16(
+    conv::conv3d_bf16(
         {.x = x,
          .cache = (c_len > 0) ? slot->data : nullptr,
          .weight = w.w,
@@ -719,7 +720,7 @@ void run_causal_conv3d(nn::Ctx& c, const ConvWeights& w, const __nv_bfloat16* x,
         (src_t < 0) ? (slot->data + std::size_t(src_t + c_len) * in_frame) : (x + std::size_t(src_t) * in_frame);
     const __nv_bfloat16* gemm_x = src_frame;
     if (spatial3) {
-      ops::im2col_2d(src_frame, col.data, h, w_dim, w.c_in, 1, 1, 1, h, w_dim, stream);
+      conv::im2col_2d(src_frame, col.data, h, w_dim, w.c_in, 1, 1, 1, h, w_dim, stream);
       gemm_x = col.data;
     }
     for (int dt = 0; dt < 3; ++dt) {

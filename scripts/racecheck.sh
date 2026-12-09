@@ -69,6 +69,8 @@ TESTS=(
   "test_model_branch_heap"
   "test_kernels_linear_nvfp4"
   "test_kernels_attn_fp4"
+  "test_kandinsky_sr_ops"
+  "test_kandinsky_sr_flux_vae"
 )
 
 START_S=$(date +%s.%N)

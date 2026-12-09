@@ -4,6 +4,7 @@
 #include "core/check.h"
 #include "core/log.h"
 #include "core/safetensors.h"
+#include "models/common/quantize.h"
 #include "models/h3/kernels/dwd_kernels.h"
 #include "nn/ctx.h"
 #include "nn/linear.h"
@@ -27,9 +28,6 @@ namespace h3::model {
 namespace {
 
 using namespace dwd;
-
-constexpr std::string_view k_convrot_quant =
-    R"({"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256})";
 
 struct ShiftSchedule {
   int shift_s = 0;
@@ -152,10 +150,10 @@ DwdGeometry build_geometry(int t_dim, int h_dim, int w_dim) {
 
 bool is_int8_linear(const Safetensors& st, const std::string& prefix) {
   if (!st.has(prefix + ".comfy_quant")) return false;
-  if (st.at(prefix + ".weight").dtype != Dtype::i8) return false;
-  const TensorView& cq = st.at(prefix + ".comfy_quant");
-  if (std::string_view(reinterpret_cast<const char*>(cq.data), cq.bytes) != k_convrot_quant)
-    throw std::runtime_error("dwd_head: " + prefix + ".comfy_quant is not ConvRot-256 int8_tensorwise");
+  const TensorView& w = st.at(prefix + ".weight");
+  if (w.dtype != Dtype::i8) return false;
+  const int cols = (w.shape.size() >= 2) ? static_cast<int>(w.shape[1]) : 0;
+  quant::verify_convrot_256(st, prefix, cols);
   return true;
 }
 

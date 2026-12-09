@@ -34,6 +34,7 @@ struct OptionDef {
   const char* model_subdir = nullptr;
   bool repeatable = false;
   bool allow_at_file = false;
+  bool allow_colon_suffix = false;
 };
 
 struct ModelSpec {
@@ -44,6 +45,8 @@ struct ModelSpec {
   float default_fps = 0.f;
   bool supports_video = false;
   bool supports_audio = false;
+  bool requires_prompt = true;
+  bool is_upscaler = false;
 };
 
 struct ProbedModel {

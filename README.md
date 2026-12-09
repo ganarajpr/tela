@@ -58,7 +58,7 @@ What ships in the binary:
 - **Pre-calibrated 4-bit weights:** Universal `11.8 GB` [`MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4) and [`Viggle-Remake-INT4`](https://huggingface.co/sfumato-ai/Viggle-Remake-INT4) DiTs calibrated with Full-Hessian [HSVDQuant](https://arxiv.org/abs/2610.11315) and Hadamard-[GPTQ](https://arxiv.org/abs/2210.17323), plus Blackwell `12.8 GB` [`MiniMax-H3-NVFP4`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4) and [`Viggle-Remake-NVFP4`](https://huggingface.co/sfumato-ai/Viggle-Remake-NVFP4) using [SmoothQuant](https://arxiv.org/abs/2211.10438), [AWQ](https://arxiv.org/abs/2306.00978), rank-32 [SVDQuant](https://arxiv.org/abs/2411.05007), and [Four Over Six](https://arxiv.org/abs/2512.02010). Includes 4-bit [Qwen3-VL](https://huggingface.co/Qwen) 32B text encoders for all GPUs and Blackwell [`Comfy-Org/MiniMax-H3`](https://huggingface.co/Comfy-Org/MiniMax-H3) NVFP4-AWQ.
 - **Faster than ComfyUI 0.45 across every modality:** 2.7× to 4.0× faster cold boot and 1.38× to 1.60× faster dense INT8 inference on RTX 4090. Calibrated W4A8 runs 1.33× to 1.51× faster at 34% to 43% less VRAM, with built-in [Spark](https://arxiv.org/abs/2611.24256) sparse attention and [TeaCache](https://arxiv.org/abs/2411.19108).
 - **Zero-spill CUDA and PTX kernels:** Native Blackwell `NVFP4` and `NVFP4A8` GEMMs, [SageAttention3](https://arxiv.org/abs/2505.11594)-style micro-scaled NVFP4 attention, `W4A8` Tensor Core GEMMs, [SageAttention](https://arxiv.org/abs/2410.02367) FP8/INT8, [FlashAttention-2](https://arxiv.org/abs/2307.08691), and [SpargeAttn](https://arxiv.org/abs/2502.18137) PV-Skip.
-- **3 GB VRAM and 8 GiB Host RAM scaling:** Roofline VRAM streaming and sharded NVMe `O_DIRECT` spillover run the full 54B stack under `2.82 GiB` VRAM and `3.57 GiB` host RAM with zero swap. Includes flat-VRAM [MultiDiffusion](https://arxiv.org/abs/2302.08113) up to 60 s+, localized inpainting, `--facefix`, reusable `--refmod` latents, `--shots` storyboards, decoder-free [pi-H3 1.5](https://huggingface.co/Lakonik/pi-H3) DWD, and native 16.82 MP stills via [Ostris 2D Image VAE](https://huggingface.co/ostris/ostris_h3_image_vae).
+- **3 GB VRAM and 8 GiB Host RAM scaling:** Roofline VRAM streaming and sharded NVMe `O_DIRECT` spillover run the full 54B stack under `2.82 GiB` VRAM and `3.57 GiB` host RAM with zero swap. Includes flat-VRAM [MultiDiffusion](https://arxiv.org/abs/2302.08113) up to 60 s+, localized inpainting, `--facefix`, reusable `--refmod` latents, `--shots` storyboards, decoder-free [pi-H3 1.5](https://huggingface.co/Lakonik/pi-H3) DWD, native 16.82 MP stills via [Ostris 2D Image VAE](https://huggingface.co/ostris/ostris_h3_image_vae), and native 2D [Kandinsky-ImageSR-2.0](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0) super-resolution (BF16 and `INT8-ConvRot`, standalone or chained via `--upscaler` with automatic base-generator deload).
 - **Zero-symlink model lookup and serving:** One binary handles `tela render`, `tela refmod`, `tela serve`, `tela doctor`, and `tela quantize`. It searches `$TELA_MODELS` first, falls back read-only to `$COMFYUI_MODELS`, serves OpenAI-compatible `/v1/*` endpoints with a warm Qwen3-VL KV prefix cache, drives thin ComfyUI nodes in [`comfyui/`](comfyui/README.md), and renders inline [Kitty Graphics](https://sw.kovidgoyal.net/kitty/graphics-protocol/) previews.
 
 ---
@@ -632,6 +632,18 @@ tela render \
   --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref sheet.png:0.92mp --ref guide.mp4 --audio forced --seed 1489 \
   --prompt "Replace the person in <Video 1> with the woman from <Picture 1>, matching motion and lighting."
+
+# Standalone 2D super-resolution with Kandinsky-ImageSR-2.0 (zero prompt required; BF16 or INT8-ConvRot)
+tela render \
+  --checkpoint Kandinsky-ImageSR-2.0-INT8-ConvRot.safetensors \
+  --ref portrait.png --scale 2 --creativity 4 -o portrait_x2.png
+
+# Universal chained super-resolution post-pass (deloads the base generator before Stage B, down to --vram-budget 3gb)
+tela render \
+  --checkpoint minimax_h3_image_pruned_int8_convrot.safetensors --quant dit=int8 --quant text=int8 \
+  --ref face.png:640x768 --size 768x1024 --frames 1 --seed 202 \
+  --prompt "Candid daylight portrait of the woman from <Picture 1> in a cafe." \
+  --upscaler Kandinsky-ImageSR-2.0-INT8-ConvRot.safetensors:x2:creativity=4 -o portrait_hd.png
 
 # Persistent OpenAI-compatible HTTP server (also powers the thin ComfyUI nodes in comfyui/)
 tela serve \

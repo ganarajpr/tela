@@ -48,6 +48,7 @@ Universal `tela render` flags:
 | `--sampler <name>` / `--steps <N>` / `--knots <csv>` / `--shift <V/A>` | Flow-matching solver, step count or explicit sigma ladder (mutually exclusive), and shift |
 | `--quant <part>=<type>` | Repeatable precision override (`dit=...`, `text=...`, `attn=...`, `vae-video-dec=...`) |
 | `--spark <on\|off>` | Block-sparse top-k attention for long videos and high-res stills |
+| `--upscaler <spec>` | Universal chained SR post-pass (`<name\|path\|off>[:x1\|:x2\|:x2.25\|:x4][:creativity=0..8][:tile=px][:overlap=0..0.49]`); deloads base generator before upscaling |
 | `-o <path>` / `--name <tmpl>` / `--seed <N\|-1>` | Output file or folder (auto-created; omit `-o` for `~/tela-output/`); `--seed` defaults to `0` (`-1` or `random` picks a random 32-bit seed) |
 
 ## Model roots (zero symlinks)

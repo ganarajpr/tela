@@ -1,4 +1,4 @@
-#include "models/wan_vae/kernels/wan_vae_kernels.h"
+#include "kernels/conv/conv3d_bf16.h"
 
 #include "core/cast.cuh"
 #include "core/check.h"
@@ -10,10 +10,11 @@
 #include <algorithm>
 #include <cstdint>
 
-namespace h3::wan_vae::ops {
+namespace h3::conv {
 namespace {
 
 constexpr int k_patch_channels = 12;
+constexpr int k_im2col_threads = 256;
 
 using kernels::is_aligned16;
 using kernels::is_aligned8;
@@ -66,7 +67,7 @@ struct ConvKIter {
 template <int BM, int BN, int BK, int WarpsM, int WarpsN, int Stages, int MinBlocks, bool NearUp2x, bool CIn12 = false>
 __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
     implicit_gemm_kernel(Conv3dParams p, int hw_out, int grid_hw, int grid_n, std::size_t in_frame,
-                              std::size_t dt_stride, bool aligned_out16) {
+                         std::size_t dt_stride, bool aligned_out16) {
   constexpr int k_warps = WarpsM * WarpsN;
   constexpr int k_threads = k_warps * 32;
   constexpr int k_wm = BM / WarpsM;
@@ -435,9 +436,35 @@ void launch_implicit_gemm(const Conv3dParams& p, cudaStream_t stream) {
   CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void im2col_2d_kernel(const __nv_bfloat16* __restrict__ src, __nv_bfloat16* __restrict__ col, int h_in,
+                                 int w_in, int channels, int stride, int pad_top, int pad_left, int h_out, int w_out) {
+  const std::size_t row_width = std::size_t(9) * channels;
+  const std::size_t total = std::size_t(h_out) * w_out * row_width;
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+
+  const int c = int(idx % channels);
+  std::size_t rem = idx / channels;
+  const int tap = int(rem % 9);
+  rem /= 9;
+  const int ow = int(rem % w_out);
+  const int oh = int(rem / w_out);
+
+  const int kh = tap / 3;
+  const int kw = tap - kh * 3;
+  const int ih = oh * stride + kh - pad_top;
+  const int iw = ow * stride + kw - pad_left;
+
+  if (ih >= 0 && ih < h_in && iw >= 0 && iw < w_in) {
+    col[idx] = src[(std::size_t(ih) * w_in + iw) * channels + c];
+  } else {
+    col[idx] = from_f32<__nv_bfloat16>(0.0f);
+  }
 }
 
-bool can_conv3d_bf16(int c_in, int c_out) noexcept {
+}
+
+bool supports_bf16_3d(int c_in, int c_out) noexcept {
   return c_in > 0 && c_out > 0 && ((c_in % 16 == 0) || c_in == k_patch_channels);
 }
 
@@ -509,6 +536,19 @@ void conv3d_bf16(const Conv3dParams& p, cudaStream_t stream) {
       launch_implicit_gemm<64, 64, 16, 2, 2, 4, 2, k_up>(p, stream);
     }
   });
+}
+
+void im2col_2d(const __nv_bfloat16* src, __nv_bfloat16* col, int h_in, int w_in, int channels, int stride, int pad_top,
+               int pad_left, int h_out, int w_out, cudaStream_t stream) {
+  H3_CHECK(src != nullptr && col != nullptr, "im2col_2d: null pointer");
+  H3_CHECK(h_in > 0 && w_in > 0 && channels > 0 && stride > 0 && h_out > 0 && w_out > 0,
+           "im2col_2d: invalid dimensions");
+  const std::size_t in_bytes = std::size_t(h_in) * w_in * channels * sizeof(__nv_bfloat16);
+  const std::size_t total = std::size_t(h_out) * w_out * 9 * channels;
+  H3_CHECK(!overlaps(col, total * sizeof(__nv_bfloat16), src, in_bytes), "im2col_2d: col overlaps src");
+  im2col_2d_kernel<<<blocks_for(total, k_im2col_threads), k_im2col_threads, 0, stream>>>(
+      src, col, h_in, w_in, channels, stride, pad_top, pad_left, h_out, w_out);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 }

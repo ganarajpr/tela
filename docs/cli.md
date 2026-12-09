@@ -347,6 +347,19 @@ tela render \
   --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0 \
   --size 1216x1664 --seed -1 --prompt "Candid sunlit Milanese sidewalk cafe portrait, 24mm f/1.8" -o cafe.png
 
+# 6b. Native Kandinsky ImageSR 2.0 (standalone zero-prompt 2D upscale, BF16 or INT8-ConvRot)
+tela render \
+  --checkpoint Kandinsky-ImageSR-2.0-INT8-ConvRot.safetensors \
+  --sr-vae /path/to/Kandinsky-ImageSR-2.0/vae/diffusion_pytorch_model.safetensors \
+  --ref input.png --sr-scale 2 --sr-creativity 4 -o output_2x.png
+
+# 6c. Universal Chained --upscaler Post-Pass (hard-deloads base generator before Stage B; works down to --vram-budget 3gb)
+tela render \
+  --checkpoint Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
+  --quant dit=int8 --quant text=int8 --vram-budget 8gb \
+  --upscaler Kandinsky-ImageSR-2.0-INT8-ConvRot.safetensors:x2:creativity=4 \
+  --size 768x1024 --frames 1 --seed 42 --prompt @portrait_prompt.txt -o portrait_2x.png
+
 # 7a. Stanford pi-H3 1.5 DWD — decoder-free (2 / 4 / 8 steps + 32 kHz stereo audio, 0 Video VAE)
 tela render \
   --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \

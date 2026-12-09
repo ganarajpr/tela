@@ -363,12 +363,13 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
   RenderSpec spec;
   std::string response_format = "b64_json", output_format = "png", mask_path;
   const engine::Family* family = nullptr;
+  std::optional<engine::ModelSpec> mspec;
 
   std::optional<std::string> size_val, width_val, height_val;
   if (req.is_multipart_form_data()) {
     if (!is_edit) throw BadRequest("multipart/form-data is only supported on /v1/images/edits");
-    spec.model = req.form.has_field("model") ? resolve_verified_model(s, req.form.get_field("model"), &family)
-                                             : (family = resolve_family_for(s, s.current_default_model()), std::string{});
+    if (req.form.has_field("model")) spec.model = resolve_verified_model(s, req.form.get_field("model"), &family, &mspec);
+    else { family = resolve_family_for(s, s.current_default_model()); if (s.backend.resolve_spec) mspec = s.backend.resolve_spec({}); }
     bool has_prompt = false;
     for (const auto& [k, field] : req.form.fields) {
       const std::string norm = ascii_lower(k);
@@ -387,7 +388,8 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
       else if (norm == "options" || norm == "options[]") apply_multipart_options(spec, field.content, family, resolver);
       else apply_spec_field(spec, k, field.content, SpecPolicy::http_upload, family, &resolver);
     }
-    if (!has_prompt && !has_prompt_source(spec.options, family))
+    const bool require_prompt = mspec ? mspec->requires_prompt : true;
+    if (require_prompt && !has_prompt && !has_prompt_source(spec.options, family))
       throw BadRequest("missing required field 'prompt'", "prompt");
     apply_http_geometry(spec, size_val, width_val, height_val, family, resolver);
     for (const auto& [k, f] : req.form.files) {
@@ -402,9 +404,9 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
     nlohmann::json j = parse_json_object(req.body);
     if (j.contains("model") && !j["model"].is_null()) {
       if (!j["model"].is_string()) throw BadRequest("'model' must be a string", "model");
-      spec.model = resolve_verified_model(s, j["model"].get<std::string>(), &family);
+      spec.model = resolve_verified_model(s, j["model"].get<std::string>(), &family, &mspec);
       j.erase("model");
-    } else family = resolve_family_for(s, s.current_default_model());
+    } else { family = resolve_family_for(s, s.current_default_model()); if (s.backend.resolve_spec) mspec = s.backend.resolve_spec({}); }
 
     auto take_str = [&](const char* k, std::string& dst) {
       if (!j.contains(k) || j[k].is_null()) return;
@@ -448,7 +450,8 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
       }
     }
     extract_json_geometry(j, size_val, width_val, height_val);
-    parse_spec_json(j, spec, SpecPolicy::http_upload, family, &resolver, true);
+    const bool require_prompt = mspec ? mspec->requires_prompt : true;
+    parse_spec_json(j, spec, SpecPolicy::http_upload, family, &resolver, require_prompt);
     apply_http_geometry(spec, size_val, width_val, height_val, family, resolver);
     if (is_edit && spec.refs.empty()) throw BadRequest("missing required 'image' input", "image");
   }
@@ -510,7 +513,8 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
       else if (norm == "options" || norm == "options[]") apply_multipart_options(rec->spec, field.content, family, resolver);
       else apply_spec_field(rec->spec, k, field.content, SpecPolicy::http_upload, family, &resolver);
     }
-    if (!has_prompt && !has_prompt_source(rec->spec.options, family))
+    const bool require_prompt = mspec ? mspec->requires_prompt : true;
+    if (require_prompt && !has_prompt && !has_prompt_source(rec->spec.options, family))
       throw BadRequest("missing required field 'prompt'", "prompt");
     apply_http_geometry(rec->spec, size_val, width_val, height_val, family, resolver);
     for (const auto& [k, f] : req.form.files) {
@@ -532,7 +536,8 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
       j.erase("input_reference");
     }
     extract_json_geometry(j, size_val, width_val, height_val);
-    parse_spec_json(j, rec->spec, SpecPolicy::http_upload, family, &resolver, true);
+    const bool require_prompt = mspec ? mspec->requires_prompt : true;
+    parse_spec_json(j, rec->spec, SpecPolicy::http_upload, family, &resolver, require_prompt);
     apply_http_geometry(rec->spec, size_val, width_val, height_val, family, resolver);
   }
 

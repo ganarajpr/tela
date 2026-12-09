@@ -26,7 +26,11 @@ struct h3_engine {
   h3::engine::RenderResult last_result;
   h3::engine::RenderMeta last_meta;
   h3_output_spec last_spec{};
+  const h3::engine::Family* upscaler_family = nullptr;
+  h3::engine::ModelSpec upscaler_spec{};
+  h3::engine::Options upscaler_options;
   bool is_ready = false;
+  bool needs_reconfigure = false;
   std::atomic<bool> cancelled{false};
 
   h3_engine() = default;

@@ -263,13 +263,49 @@ void validate_shot_media_upfront(const std::vector<ShotEntry>& shots) {
   }
 }
 
+std::optional<engine::ProbedModel> probe_cli_checkpoint(const std::vector<std::string>& options) {
+  std::vector<std::string_view> views;
+  views.reserve(options.size());
+  for (const std::string& o : options) views.emplace_back(o);
+  engine::Options parsed;
+  try {
+    parsed = engine::parse(views);
+    engine::apply_env_defaults(parsed);
+  } catch (...) {
+    return std::nullopt;
+  }
+  const auto roots = parse::model_search_roots(parsed.has_explicit_models ? parsed.models : fs::path{});
+  fs::path resolved_ckpt = parsed.checkpoint;
+  if (!resolved_ckpt.empty()) {
+    try {
+      resolved_ckpt = parse::resolve_model(resolved_ckpt, "diffusion_models", roots, "checkpoint");
+    } catch (...) {}
+  } else {
+    for (const engine::Family& f : engine::families()) {
+      if (f.find_default_ckpt) {
+        if (const fs::path cand = f.find_default_ckpt(roots, false); !cand.empty()) {
+          resolved_ckpt = cand;
+          break;
+        }
+      }
+    }
+  }
+  return resolved_ckpt.empty() ? std::nullopt : probe_cached(resolved_ckpt);
+}
+
+bool checkpoint_requires_prompt(const std::vector<std::string>& options) {
+  const auto probed = probe_cli_checkpoint(options);
+  return probed ? probed->spec.requires_prompt : true;
+}
+
 void run_dry_run(const RenderCli& cli) {
   std::vector<ShotEntry> shots;
   if (!cli.shots.empty()) {
     shots = load_shots_json(cli.shots);
     validate_shot_media_upfront(shots);
   } else if (cli.request.empty()) {
-    if ((!cli.has_prompt || cli.spec.prompt.empty()) && !has_prompt_source(cli.spec.options))
+    if ((!cli.has_prompt || cli.spec.prompt.empty()) && !has_prompt_source(cli.spec.options) &&
+        checkpoint_requires_prompt(cli.spec.options))
       usage("--prompt is missing");
     for (const fs::path& g : cli.batch_guides) engine::check_file(g, "guide");
     validate_local_media_inputs(cli.spec);
@@ -465,7 +501,9 @@ void run_request(const RenderCli& cli) {
 }
 
 void run_clips(const RenderCli& cli) {
-  if ((!cli.has_prompt || cli.spec.prompt.empty()) && !has_prompt_source(cli.spec.options))
+  const auto pre_probed = probe_cli_checkpoint(cli.spec.options);
+  const bool need_prompt = pre_probed ? pre_probed->spec.requires_prompt : true;
+  if ((!cli.has_prompt || cli.spec.prompt.empty()) && !has_prompt_source(cli.spec.options) && need_prompt)
     usage("--prompt is missing");
   for (const fs::path& g : cli.batch_guides) engine::check_file(g, "guide");
   validate_local_media_inputs(cli.spec);
@@ -480,11 +518,14 @@ void run_clips(const RenderCli& cli) {
   const bool is_batch = !cli.batch_guides.empty();
   const std::size_t run_count = is_batch ? cli.batch_guides.size() : 1;
   const bool is_image_out = !cli.output.empty() && is_image_output_ext(cli.output);
+  const bool image_only_model = pre_probed && !pre_probed->spec.supports_video;
   if (is_image_out && (!cli.refs.guides.empty() || is_batch))
     throw std::runtime_error("video --ref/--guide requires --frames >= 5 (image output " + cli.output.string() +
                              " is not allowed; use an .mp4 output)");
   const int est_frames =
-      (cli.spec.frames == 0 && !cli.spec.seconds && is_image_out) ? 1 : resolve_frames_for_fps(cli.spec, 24.0);
+      (cli.spec.frames == 0 && !cli.spec.seconds && (is_image_out || image_only_model))
+          ? 1
+          : resolve_frames_for_fps(cli.spec, 24.0);
   if (is_image_out && est_frames > 1)
     throw std::runtime_error("image output " + cli.output.string() + " requires --frames 1");
   const int max_clip_frames = cli.spec.frames > 0 ? cli.spec.frames + 32 : 0;
@@ -530,7 +571,9 @@ void run_clips(const RenderCli& cli) {
   h3_get_output_spec(engine.handle, &init_spec);
   const double model_fps = init_spec.fps > 0.f ? double(init_spec.fps) : 24.0;
   const int eff_frames =
-      (cli.spec.frames == 0 && !cli.spec.seconds && is_image_out) ? 1 : resolve_frames_for_fps(cli.spec, model_fps);
+      (cli.spec.frames == 0 && !cli.spec.seconds && (is_image_out || image_only_model))
+          ? 1
+          : resolve_frames_for_fps(cli.spec, model_fps);
   if (is_image_out && eff_frames > 1)
     throw std::runtime_error("image output " + cli.output.string() + " requires --frames 1");
 

@@ -197,32 +197,6 @@ __global__ void rms_norm_3d_vec8_kernel(const __nv_bfloat16* __restrict__ x, con
   }
 }
 
-__global__ void im2col_2d_kernel(const __nv_bfloat16* __restrict__ src, __nv_bfloat16* __restrict__ col, int h_in,
-                                 int w_in, int channels, int stride, int pad_top, int pad_left, int h_out, int w_out) {
-  const std::size_t row_width = std::size_t(9) * channels;
-  const std::size_t total = std::size_t(h_out) * w_out * row_width;
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) return;
-
-  const int c = int(idx % channels);
-  std::size_t rem = idx / channels;
-  const int tap = int(rem % 9);
-  rem /= 9;
-  const int ow = int(rem % w_out);
-  const int oh = int(rem / w_out);
-
-  const int kh = tap / 3;
-  const int kw = tap - kh * 3;
-  const int ih = oh * stride + kh - pad_top;
-  const int iw = ow * stride + kw - pad_left;
-
-  if (ih >= 0 && ih < h_in && iw >= 0 && iw < w_in) {
-    col[idx] = src[(std::size_t(ih) * w_in + iw) * channels + c];
-  } else {
-    col[idx] = from_f32<__nv_bfloat16>(0.0f);
-  }
-}
-
 __global__ void f32_bias_to_bf16_kernel(const float* __restrict__ src, const float* __restrict__ bias,
                                         const __nv_bfloat16* residual, __nv_bfloat16* dst, int rows, int cols) {
   const std::size_t total = std::size_t(rows) * cols;
@@ -647,19 +621,6 @@ void rms_norm_3d(const __nv_bfloat16* x, const float* gamma, __nv_bfloat16* out,
   kernels::dispatch_bool(apply_silu, [&](auto silu_tag) {
     rms_norm_3d_kernel<decltype(silu_tag)::value><<<grid, threads, 0, stream>>>(x, gamma, out, rows, cols, scale);
   });
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void im2col_2d(const __nv_bfloat16* src, __nv_bfloat16* col, int h_in, int w_in, int channels, int stride, int pad_top,
-               int pad_left, int h_out, int w_out, cudaStream_t stream) {
-  H3_CHECK(src != nullptr && col != nullptr, "im2col_2d: null pointer");
-  H3_CHECK(h_in > 0 && w_in > 0 && channels > 0 && stride > 0 && h_out > 0 && w_out > 0,
-           "im2col_2d: invalid dimensions");
-  const std::size_t in_bytes = std::size_t(h_in) * w_in * channels * sizeof(__nv_bfloat16);
-  const std::size_t total = std::size_t(h_out) * w_out * 9 * channels;
-  H3_CHECK(!overlaps(col, total * sizeof(__nv_bfloat16), src, in_bytes), "im2col_2d: col overlaps src");
-  im2col_2d_kernel<<<blocks_for(total, k_block_threads), k_block_threads, 0, stream>>>(
-      src, col, h_in, w_in, channels, stride, pad_top, pad_left, h_out, w_out);
   CUDA_CHECK(cudaGetLastError());
 }
 
