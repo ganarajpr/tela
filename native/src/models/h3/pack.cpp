@@ -371,6 +371,7 @@ struct SequenceSlice {
   std::span<const PackedRefMod> refmods;
   double rope_shift = 0.0;
   bool is_remake = false;
+  layout::SparkSink spark_sink = layout::SparkSink::default_;
 };
 
 struct PackedSequence {
@@ -482,7 +483,7 @@ PackedSequence build_sequence(const SequenceSlice& s, bool build_cond = true) {
   if (s.audio_t > 0) seq.audio(Kind::audio, s.audio_t, target_cursor, s.target.col_at.front(), s.target.col_at.back());
   seq.video(Kind::video, s.video_t, s.target, target_cursor);
 
-  return {layout::regroup(seq.segments, seq.positions, s.prompt.tags), std::move(cond_video), std::move(cond_audio)};
+  return {layout::regroup(seq.segments, seq.positions, s.prompt.tags, s.spark_sink), std::move(cond_video), std::move(cond_audio)};
 }
 
 std::vector<std::vector<float>> build_refmod_rows(std::span<const RefModBlock> refmods, float visual_aug,
@@ -736,6 +737,7 @@ model::Request pack(const Encoded& e, const h3_inputs& inputs, const PackSetting
       .refmods = packed_rms,
       .rope_shift = 0.0,
       .is_remake = p.g.is_remake,
+      .spark_sink = settings.spark_sink,
   };
   PackedSequence packed = build_sequence(base_slice);
 
@@ -836,7 +838,8 @@ Window build_window_span(int start_t, int win_t, int win_audio, int win_ref_audi
 
 PackedWindow pack_single_window(const PreparedInputs& p, const Encoded& e, std::span<const PackedRefMod> refmods,
                                 const WindowPlan& plan, std::size_t wi, std::span<const Prompt> window_prompts,
-                                bool is_window_rope_global, std::vector<int>& first_sparse_kept) {
+                                bool is_window_rope_global, layout::SparkSink spark_sink,
+                                std::vector<int>& first_sparse_kept) {
   const Window& win = plan.windows[wi];
   const bool is_windowed = plan.is_windowed(), is_last = wi + 1 == plan.windows.size();
   const Prompt& win_prompt = window_prompts.empty() ? e.prompt : window_prompts[wi];
@@ -901,6 +904,7 @@ PackedWindow pack_single_window(const PreparedInputs& p, const Encoded& e, std::
       .target = p.target, .video_t = win.video_len, .audio_t = win.audio_len,
       .guides = win_guides, .standalone_audios = win_sa,
       .refmods = refmods, .rope_shift = is_window_rope_global ? win.time_origin : 0.0, .is_remake = p.g.is_remake,
+      .spark_sink = spark_sink,
   });
   return {std::move(packed.layout), std::move(packed.cond_video), std::move(packed.cond_audio),
           window_prompts.empty() ? std::vector<__nv_bfloat16>{} : win_prompt.states};
@@ -1138,7 +1142,8 @@ WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const 
   WindowPackContext ctx;
   ctx.windows.reserve(plan.windows.size());
   for (std::size_t wi = 0; wi < plan.windows.size(); ++wi)
-    ctx.windows.push_back(pack_single_window(p, e, packed_rms, plan, wi, window_prompts, is_window_rope_global, first_sparse_kept));
+    ctx.windows.push_back(pack_single_window(p, e, packed_rms, plan, wi, window_prompts, is_window_rope_global,
+                                             settings.spark_sink, first_sparse_kept));
 
   init_request_noise(ctx.base_request, e, p.g, p.eff_audio, inputs, settings, !plan.is_windowed());
   return ctx;
@@ -1178,7 +1183,7 @@ layout::Layout build_uncond_layout(const layout::Layout& cond_layout, const Prom
     }
     row_cursor += n;
   }
-  return layout::regroup(segments, positions, prompt_neg.tags);
+  return layout::regroup(segments, positions, prompt_neg.tags, cond_layout.spark_sink);
 }
 
 }

@@ -77,14 +77,23 @@ void validate(std::span<const Segment> segments, std::span<const double> positio
     throw std::runtime_error("layout: a text tag is 1 (text) or 0 (vision pad)");
 }
 
+bool is_sparse_segment(const Segment& s, SparkSink spark_sink) noexcept {
+  if (s.kind == Kind::video) return true;
+  if (s.kind == Kind::ref_img) return spark_sink == SparkSink::text_and_audio || s.t > 1;
+  if (s.kind == Kind::cond) return spark_sink == SparkSink::text_and_audio;
+  return false;
 }
 
-Layout regroup(std::span<const Segment> segments, std::span<const double> positions, std::span<const std::uint8_t> tags) {
+}
+
+Layout regroup(std::span<const Segment> segments, std::span<const double> positions, std::span<const std::uint8_t> tags,
+               SparkSink spark_sink) {
   validate(segments, positions, tags);
   Layout layout;
   layout.rows = segments.back().end;
   layout.segments.assign(segments.begin(), segments.end());
   layout.tags.assign(tags.begin(), tags.end());
+  layout.spark_sink = spark_sink;
 
   std::array<int, k_group_count> next{};
   for (const Segment& s : segments) next[int(group_of(s))] += s.end - s.begin;
@@ -118,8 +127,7 @@ Layout regroup(std::span<const Segment> segments, std::span<const double> positi
   layout.plan.segments.reserve(layout.segments.size());
   bool has_cond = false;
   for (const Segment& s : layout.segments) {
-    layout.plan.segments.push_back(
-        {s.begin, s.end, s.kind == Kind::video || (s.kind == Kind::ref_img && s.t > 1)});
+    layout.plan.segments.push_back({s.begin, s.end, is_sparse_segment(s, spark_sink)});
     if (s.kind == Kind::cond || s.kind == Kind::cond_audio) has_cond = true;
   }
   int plan_tail = layout.reusable_begin;

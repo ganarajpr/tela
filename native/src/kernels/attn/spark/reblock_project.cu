@@ -64,10 +64,12 @@ __global__ void __launch_bounds__(k_gram_threads)
   extern __shared__ __align__(16) float smem[];
   float* m = smem;
   float* batch = smem + head_dim * k_gram_stride;
+  float* mean = batch + 32 * head_dim;
   __shared__ float ridge, diagonal;
   const int h = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int count = domain.video_tokens / k_leaf;
   const int i = threadIdx.x >> 3, group = threadIdx.x & 7;
+  float sum_col = 0.f;
 #pragma unroll
   for (int quarter = 0; quarter < 4; ++quarter)
 #pragma unroll
@@ -86,6 +88,9 @@ __global__ void __launch_bounds__(k_gram_threads)
     }
     __syncthreads();
     const int n_rows = min(32, count - first);
+    if (threadIdx.x < head_dim) {
+      for (int r = 0; r < n_rows; ++r) sum_col += batch[r * head_dim + threadIdx.x];
+    }
     for (int quarter = 0; quarter < 4; ++quarter) {
       float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
       for (int r = 0; r < n_rows; ++r) {
@@ -105,12 +110,22 @@ __global__ void __launch_bounds__(k_gram_threads)
     __syncthreads();
   }
   const float inv_count = 1.f / float(count);
+  if (threadIdx.x < head_dim) mean[threadIdx.x] = sum_col * inv_count;
+  __syncthreads();
+  const float mi = mean[i];
 #pragma unroll
   for (int quarter = 0; quarter < 4; ++quarter) {
-    float* dst = m + i * k_gram_stride + quarter * 32 + group * 4;
-#pragma unroll
-    for (int e = 0; e < 4; ++e) dst[e] *= inv_count;
+    const int col = quarter * 32 + group * 4;
+    float* dst = m + i * k_gram_stride + col;
+    const float4 mj = *reinterpret_cast<const float4*>(mean + col);
+    dst[0] = fmaf(-mi, mj.x, dst[0] * inv_count);
+    dst[1] = fmaf(-mi, mj.y, dst[1] * inv_count);
+    dst[2] = fmaf(-mi, mj.z, dst[2] * inv_count);
+    dst[3] = fmaf(-mi, mj.w, dst[3] * inv_count);
   }
+  __syncthreads();
+  if (threadIdx.x < head_dim)
+    m[threadIdx.x * k_gram_stride + threadIdx.x] = fmaxf(m[threadIdx.x * k_gram_stride + threadIdx.x], 0.f);
   __syncthreads();
   if (threadIdx.x == 0) {
     float trace = 0.f;
@@ -277,7 +292,9 @@ void fit_factor(const Source& src, const Domain& domain, __nv_bfloat16* factor, 
 
 namespace detail {
 
-std::size_t factor_smem_bytes() noexcept { return (head_dim * k_gram_stride + 32 * head_dim) * sizeof(float); }
+std::size_t factor_smem_bytes() noexcept {
+  return (head_dim * k_gram_stride + 32 * head_dim + head_dim) * sizeof(float);
+}
 
 std::size_t project_smem_bytes() noexcept {
   return k_project_tri_blocks * 16 * 16 * sizeof(__nv_bfloat16) +

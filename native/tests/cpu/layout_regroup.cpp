@@ -122,7 +122,23 @@ int main() {
     const Input all = make({{Kind::text, 6}, {Kind::cond, 8, 2, 2, 2}, {Kind::cond_audio, 4}, {Kind::ref_img, 6, 1, 2, 3},
                             {Kind::ref_audio, 2}, {Kind::ref_img, 12, 3, 2, 2}, {Kind::ref_img, 4, 1, 2, 2}, {Kind::ref_img, 4, 2, 1, 2},
                             {Kind::audio, 4}, {Kind::video, 12, 3, 2, 2}});
-    check_regroup(all, regroup(all));
+    const layout::Layout all_def = regroup(all);
+    check_regroup(all, all_def);
+    const layout::Layout all_ta = layout::regroup(all.segments, all.positions, all.tags, layout::SparkSink::text_and_audio);
+    check_regroup(all, all_ta);
+    check::require(all_def.spark_sink == layout::SparkSink::default_ &&
+                       all_ta.spark_sink == layout::SparkSink::text_and_audio,
+                   "spark_sink policy stored on Layout");
+    check::require(all_def.engine_row == all_ta.engine_row && all_def.reusable_begin == all_ta.reusable_begin &&
+                       all_def.ref_video_begin == all_ta.ref_video_begin && all_def.ref_video_end == all_ta.ref_video_end,
+                   "spark_sink must not alter engine_row or reusable tail");
+    for (std::size_t i = 0; i < all.segments.size(); ++i) {
+      const Segment& s = all.segments[i];
+      const bool want_def = s.kind == Kind::video || (s.kind == Kind::ref_img && s.t > 1);
+      const bool want_ta = s.kind == Kind::video || s.kind == Kind::ref_img || s.kind == Kind::cond;
+      check::require(all_def.plan.segments[i].is_sparse == want_def, "default spark_sink segment sparsity");
+      check::require(all_ta.plan.segments[i].is_sparse == want_ta, "text_and_audio spark_sink segment sparsity");
+    }
 
     const std::vector<Spec> valid = {{Kind::text, 4}, {Kind::ref_img, 4, 1, 2, 2}, {Kind::ref_audio, 2}, {Kind::audio, 2}, {Kind::video, 8, 2, 2, 2}};
     check_regroup(make(valid), regroup(make(valid)));

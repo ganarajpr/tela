@@ -334,6 +334,13 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     options.pack.diff_diffusion = named(key, value, k_diff, ascii_lower(value));
   } else if (key == "facefix") {
     options.pack.is_facefix = toggle(key, value);
+  } else if (key == "spark-sink") {
+    static constexpr std::pair<std::string_view, layout::SparkSink> k_spark_sink[] = {
+        {"default", layout::SparkSink::default_},
+        {"text_and_audio", layout::SparkSink::text_and_audio},
+        {"text-and-audio", layout::SparkSink::text_and_audio},
+    };
+    options.pack.spark_sink = named(key, value, k_spark_sink, ascii_lower(value));
   } else if (plan::set(options.attention, key, value, block_count)) {
     return true;
   } else {
@@ -457,6 +464,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"spark-min-rows", K::integer, H::allow},
       {"spark-topk", K::number, H::allow},
       {"spark-tau", K::number, H::allow},
+      {"spark-sink", K::text, H::allow},
       {"step-cache", K::text, H::allow},
       {"step-cache-thresh", K::number, H::allow},
       {"step-cache-alpha", K::number, H::allow},

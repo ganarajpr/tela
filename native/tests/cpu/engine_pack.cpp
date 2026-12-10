@@ -174,6 +174,18 @@ int main() {
       check_pos(pos_of(uncond, 25), {25.0, p_c0_first[1], p_c0_first[2]}, "uncond cond0 shifted by delta_t");
       check_pos(pos_of(uncond, 25 + 768), {145.0, p_c72_first[1], p_c72_first[2]}, "uncond cond1 shifted by delta_t");
 
+      engine::PackSettings ta_s = fl_s;
+      ta_s.spark_sink = layout::SparkSink::text_and_audio;
+      const model::Request r_ta = engine::pack(e_both, fl_in, ta_s);
+      const layout::Layout uncond_ta = engine::build_uncond_layout(r_ta.layout, neg_p);
+      check::require(r_ta.layout.spark_sink == layout::SparkSink::text_and_audio &&
+                         uncond_ta.spark_sink == layout::SparkSink::text_and_audio,
+                     "pack and build_uncond_layout propagate spark_sink=text_and_audio");
+      check::require(r_ta.layout.plan.segments[1].is_sparse && r_ta.layout.plan.segments[2].is_sparse &&
+                         uncond_ta.plan.segments[1].is_sparse && uncond_ta.plan.segments[2].is_sparse &&
+                         !r_both.layout.plan.segments[1].is_sparse && !uncond.plan.segments[1].is_sparse,
+                     "spark_sink=text_and_audio marks cond keyframes sparse in both cond and uncond layouts");
+
       h3_inputs fl_long = fl_in;
       fl_long.frames = 175;
       engine::Encoded e_long = fl_base;

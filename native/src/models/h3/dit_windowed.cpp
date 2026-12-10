@@ -83,7 +83,9 @@ float blend_f32(float a, float p, float b, float q) {
 }
 
 bool same_layout_plan(const layout::Layout& a, const layout::Layout& b) {
-  if (a.rows != b.rows || a.reusable_begin != b.reusable_begin || a.segments.size() != b.segments.size()) return false;
+  if (a.rows != b.rows || a.reusable_begin != b.reusable_begin || a.spark_sink != b.spark_sink ||
+      a.segments.size() != b.segments.size())
+    return false;
   for (std::size_t i = 0; i < a.segments.size(); ++i) {
     const auto &sa = a.segments[i], &sb = b.segments[i];
     if (sa.begin != sb.begin || sa.end != sb.end || sa.kind != sb.kind ||

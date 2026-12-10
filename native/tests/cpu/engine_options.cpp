@@ -808,7 +808,8 @@ int main() {
                                        "quant=attn-dense=fp8", "quant=attn-sparse=int8", "residency=park", "sampler=lcm",
                                        "knots=1,0.5,0", "shift=10/2", "megapixels=0.5", "guide-megapixels=0.4",
                                        "sheet-megapixels=0.75", "spark", "spark-topk=0.1", "spark-tau=2",
-                                       "spark-warmup=0.5", "spark-min-rows=100", "reuse-blocks=30"});
+                                       "spark-warmup=0.5", "spark-min-rows=100", "spark-sink=text_and_audio",
+                                       "reuse-blocks=30"});
     require(set.checkpoint == "m.safetensors" && set.models == "/m" && set.device == 1, "checkpoint, models, device");
     require(set.overrides.weights == linear::Format::bf16 && set.overrides.linear == linear::Path::base &&
                 set.overrides.dense == attn::Path::mma_fp8 &&
@@ -818,8 +819,13 @@ int main() {
                 set.pack.megapixels == 0.5 && set.pack.guide_megapixels == 0.4 && set.pack.sheet_megapixels == 0.75,
             "knots, shift, megapixels, guide-megapixels, sheet-megapixels");
     require(set.attention.variant == plan::Variant::spark && set.attention.topk == 0.1f && set.attention.tau == 2.f &&
-                set.attention.warmup == 0.5f && set.attention.min_rows == 100 && set.attention.reuse_blocks == 30,
-            "reuse-blocks=30 and the spark keys land in plan::Settings");
+                set.attention.warmup == 0.5f && set.attention.min_rows == 100 && set.attention.reuse_blocks == 30 &&
+                set.pack.spark_sink == h3::layout::SparkSink::text_and_audio,
+            "reuse-blocks=30 and the spark keys land in plan::Settings / pack.spark_sink");
+    require(parse({}).pack.spark_sink == h3::layout::SparkSink::default_ &&
+                parse({"spark-sink=text-and-audio"}).pack.spark_sink == h3::layout::SparkSink::text_and_audio &&
+                parse({"spark-sink=text_and_audio", "spark-sink=default"}).pack.spark_sink == h3::layout::SparkSink::default_,
+            "spark-sink default, hyphen alias, and reset to default");
     const model::Options dashed = parse({"guide-megapixels=0.23", "sheet-megapixels=0.92"});
     require(dashed.pack.guide_megapixels == 0.23 && dashed.pack.sheet_megapixels == 0.92, "dashed ref megapixels keys");
 
@@ -836,7 +842,8 @@ int main() {
                              "megapixels=0", "megapixels=nan", "guide-megapixels=0", "guide-megapixels=-0.5",
                              "guide-megapixels=nan", "guide-megapixels=inf", "guide-megapixels=abc", "guide-megapixels=",
                              "sheet-megapixels=0", "sheet-megapixels=-1", "sheet-megapixels=nan", "sheet-megapixels=inf",
-                             "sheet-megapixels=abc", "sheet-megapixels=", "checkpoint=", "models=", "preset="}) {
+                             "sheet-megapixels=abc", "sheet-megapixels=", "spark-sink=all", "spark-sink=",
+                             "checkpoint=", "models=", "preset="}) {
       const std::string key(pair, std::string_view(pair).find('='));
       expect_rejected(pair, key.c_str());
     }

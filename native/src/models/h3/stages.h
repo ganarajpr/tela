@@ -154,6 +154,7 @@ struct PackSettings {
   float denoise = 1.f;
   DiffDiffusion diff_diffusion = DiffDiffusion::auto_;
   bool is_facefix = false;
+  layout::SparkSink spark_sink = layout::SparkSink::default_;
 
   bool has_audio_window() const noexcept { return audio_window.active(); }
   bool is_partial_audio_lock() const noexcept { return engine::is_partial_audio_lock(audio_mode, audio_window); }

@@ -9,6 +9,7 @@
 namespace h3::layout {
 
 enum class Kind : std::uint8_t { text, cond, cond_audio, ref_img, ref_audio, audio, video };
+enum class SparkSink : std::uint8_t { default_, text_and_audio };
 
 struct Segment {
   int begin = 0, end = 0;
@@ -25,9 +26,11 @@ struct Layout {
   std::vector<std::int32_t> engine_row;
   int reusable_begin = 0;
   int ref_video_begin = 0, ref_video_end = 0;
+  SparkSink spark_sink = SparkSink::default_;
   plan::Layout plan;
 };
 
-Layout regroup(std::span<const Segment> segments, std::span<const double> positions, std::span<const std::uint8_t> tags);
+Layout regroup(std::span<const Segment> segments, std::span<const double> positions, std::span<const std::uint8_t> tags,
+               SparkSink spark_sink = SparkSink::default_);
 
 }

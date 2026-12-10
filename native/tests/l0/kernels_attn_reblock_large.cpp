@@ -316,6 +316,97 @@ void test_reblock_chunked_large(bool fast) {
   std::fflush(stdout);
 }
 
+void test_centered_covariance_factor() {
+  constexpr int tokens = 2048, heads = 2;
+  std::vector<__nv_bfloat16> hq_shift(std::size_t(tokens) * heads * k_dim), hq_const(hq_shift.size());
+  Rng rng{0x5005ULL};
+  for (int h = 0; h < heads; ++h) {
+    for (int r = 0; r < tokens; ++r) {
+      const std::size_t off = (std::size_t(r) * heads + h) * k_dim;
+      for (int d = 0; d < k_dim; ++d) {
+        const float base = 0.5f * rng.uniform();
+        const float shift = (d < 16) ? ((d & 1) ? 4.0f : -4.0f) : 0.f;
+        hq_shift[off + d] = __float2bfloat16_rn(base + shift);
+        hq_const[off + d] = __float2bfloat16_rn(shift);
+      }
+    }
+  }
+  std::vector<std::int32_t> id(tokens);
+  std::iota(id.begin(), id.end(), 0);
+  const std::vector<std::int32_t> samples = attn::hilbert_samples({1, 1, tokens});
+
+  const std::size_t f_elems = std::size_t(heads) * k_dim * k_dim;
+  DeviceBuf<__nv_bfloat16> dqs(hq_shift), dqc(hq_const);
+  DeviceBuf<__nv_bfloat16> df1(f_elems), dfc(f_elems);
+  DeviceBuf<std::int32_t> drows(id), dsamples(samples);
+  const attn::Domain dom{drows.ptr, dsamples.ptr, tokens, heads};
+  auto run_fit = [&](const __nv_bfloat16* q_ptr, __nv_bfloat16* out) {
+    const attn::Source src{.q = q_ptr, .k = q_ptr, .row_stride = 1LL * heads * k_dim, .head_stride = k_dim,
+                           .input = attn::Input::normed, .queries = tokens};
+    attn::fit_factor(src, dom, out, nullptr);
+  };
+  run_fit(dqs.ptr, df1.ptr);
+  run_fit(dqc.ptr, dfc.ptr);
+  CUDA_CHECK(cudaDeviceSynchronize());
+
+  const auto f1 = df1.download(), fc = dfc.download();
+  const int count = int(samples.size());
+  double diff_sq = 0.0, ref_sq = 0.0;
+  for (int h = 0; h < heads; ++h) {
+    std::vector<double> mean(k_dim, 0.0), cov(std::size_t(k_dim) * k_dim, 0.0);
+    for (int s : samples) {
+      const std::size_t off = (std::size_t(s) * heads + h) * k_dim;
+      for (int d = 0; d < k_dim; ++d) mean[d] += double(__bfloat162float(hq_shift[off + d]));
+    }
+    for (double& x : mean) x /= double(count);
+    for (int s : samples) {
+      const std::size_t off = (std::size_t(s) * heads + h) * k_dim;
+      for (int i = 0; i < k_dim; ++i) {
+        const double xi = double(__bfloat162float(hq_shift[off + i])) - mean[i];
+        for (int j = 0; j <= i; ++j)
+          cov[std::size_t(i) * k_dim + j] += xi * (double(__bfloat162float(hq_shift[off + j])) - mean[j]);
+      }
+    }
+    double trace = 0.0;
+    for (int i = 0; i < k_dim; ++i) {
+      for (int j = 0; j <= i; ++j) cov[std::size_t(i) * k_dim + j] /= double(count);
+      trace += cov[std::size_t(i) * k_dim + i];
+    }
+    const double ridge = std::max(1e-3 * (trace / double(k_dim)), 1e-6);
+    for (int i = 0; i < k_dim; ++i) cov[std::size_t(i) * k_dim + i] += ridge;
+    std::vector<double> chol(std::size_t(k_dim) * k_dim, 0.0);
+    for (int j = 0; j < k_dim; ++j) {
+      double s = cov[std::size_t(j) * k_dim + j];
+      for (int k = 0; k < j; ++k) s -= chol[std::size_t(j) * k_dim + k] * chol[std::size_t(j) * k_dim + k];
+      const double diag = std::sqrt(std::max(s, 1e-12));
+      chol[std::size_t(j) * k_dim + j] = diag;
+      for (int i = j + 1; i < k_dim; ++i) {
+        double dot = 0.0;
+        for (int k = 0; k < j; ++k) dot += chol[std::size_t(i) * k_dim + k] * chol[std::size_t(j) * k_dim + k];
+        chol[std::size_t(i) * k_dim + j] = (cov[std::size_t(i) * k_dim + j] - dot) / diag;
+      }
+    }
+    for (int i = 0; i < k_dim; ++i)
+      for (int j = 0; j < k_dim; ++j) {
+        const double got = double(__bfloat162float(f1[(std::size_t(h) * k_dim + i) * k_dim + j]));
+        const double want = chol[std::size_t(i) * k_dim + j];
+        require(std::isfinite(got), "fit_factor produced non-finite value");
+        diff_sq += (got - want) * (got - want);
+        ref_sq += want * want;
+      }
+  }
+  const double rel = std::sqrt(diff_sq / std::max(ref_sq, 1e-12));
+  require(rel < 1e-2, "centered Sigma_Q factor disagrees with FP64 oracle: rel_l2=" + std::to_string(rel));
+  for (int h = 0; h < heads; ++h) {
+    for (int r = 0; r < k_dim; ++r) {
+      const float diag = __bfloat162float(fc[(std::size_t(h) * k_dim + r) * k_dim + r]);
+      require(std::isfinite(diag) && diag > 5e-4f && diag < 2e-3f,
+              "constant-Q centered ridge Cholesky diagonal out of expected ~1e-3 range");
+    }
+  }
+  std::printf("centered_covariance_factor: FP64 oracle rel_l2=%.3e, constant-Q ridge OK\n", rel);
+}
+
 void test_failfast_guards() {
   constexpr int tokens = 2048, heads = 2;
   constexpr std::int32_t k_sentinel = 0x5A5A5A5A;
@@ -379,6 +470,7 @@ int main(int argc, char** argv) {
     test_multilevel_pingpong(fast);
     test_boundary_and_spark_e2e(fast);
     test_reblock_chunked_large(fast);
+    test_centered_covariance_factor();
     test_failfast_guards();
   });
 }
