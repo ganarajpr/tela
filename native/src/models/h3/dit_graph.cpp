@@ -186,6 +186,7 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   if (model.resident_blocks < block_count) return {false, "streamed_blocks"};
   if (model.buffers.branch_streamed) return {false, "streamed_branch"};
   if (request.layout_no_kf.rows > 0) return {false, "dynamic_layout"};
+  if (f1_audio_active(model.weights, request.audio_t, request.sigmas[step])) return {false, "f1_audio"};
 
   const layout::Layout& layout = request.layout;
   if (((plan::reuse_max_blocks(attention, block_count) > 0 && step >= attention.reuse_anchor) ||

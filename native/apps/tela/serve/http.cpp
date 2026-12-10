@@ -69,8 +69,33 @@ std::pair<std::uint64_t, std::uint64_t> query_vram_mb(int device) {
   return {free_b >> 20, total_b >> 20};
 }
 
+class LiveStatus {
+ public:
+  RenderStatus get() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return value_;
+  }
+  void set(RenderStatus next) {
+    std::lock_guard<std::mutex> lk(mu_);
+    value_ = std::move(next);
+  }
+
+ private:
+  mutable std::mutex mu_;
+  RenderStatus value_;
+};
+
+struct BusyGuard {
+  LiveStatus& live;
+  explicit BusyGuard(LiveStatus& l) : live(l) { live.set({.busy = true, .stage = "prepare"}); }
+  ~BusyGuard() noexcept { live.set({}); }
+  BusyGuard(const BusyGuard&) = delete;
+  BusyGuard& operator=(const BusyGuard&) = delete;
+};
+
 struct ServerState {
   h3_engine* engine = nullptr;
+  LiveStatus live;
   std::atomic<h3_engine*> cancel_engine{nullptr};
   int device = 0;
   engine::VideoEncodeOptions video_encode{};
@@ -82,12 +107,43 @@ struct ServerState {
 
 struct RelayCtx {
   const ProgressFn* on_progress = nullptr;
+  LiveStatus* live = nullptr;
   int last_pct = 0;
 };
 
+const char* stage_name(h3_stage stage) noexcept {
+  switch (stage) {
+    case H3_STAGE_ENCODE_START: case H3_STAGE_ENCODE_DONE: return "encode";
+    case H3_STAGE_SAMPLE_START: case H3_STAGE_BLOCK: case H3_STAGE_STEP_X0: return "sample";
+    case H3_STAGE_DECODE_START: case H3_STAGE_DECODE_DONE: return "decode";
+    case H3_STAGE_DONE: return "done";
+    case H3_STAGE_CALIBRATE: return "calibrate";
+  }
+  return "render";
+}
+
+void write_pcm_atomic(const fs::path& path, const float* pcm, int samples) {
+  const fs::path tmp = fs::path(path).concat(".tmp");
+  const std::size_t bytes = std::size_t(samples) * 2 * sizeof(float);
+  std::FILE* fp = os::open_file_write(tmp);
+  bool ok = fp != nullptr && std::fwrite(pcm, 1, bytes, fp) == bytes;
+  try {
+    if (ok) os::sync_file(fp, tmp);
+  } catch (...) {
+    ok = false;
+  }
+  const bool closed = fp == nullptr || std::fclose(fp) == 0;
+  if (!ok || !closed) {
+    std::error_code ec;
+    fs::remove(tmp, ec);
+    throw std::runtime_error("cannot write " + path.string());
+  }
+  os::atomic_replace(tmp, path);
+}
+
 void relay_progress(void* raw, const h3_progress_event* ev) {
   auto* ctx = static_cast<RelayCtx*>(raw);
-  if (!ctx || !ev || !ctx->on_progress || !*ctx->on_progress) return;
+  if (!ctx || !ev) return;
   int pct = ctx->last_pct;
   switch (ev->stage) {
     case H3_STAGE_ENCODE_START: pct = 5; break;
@@ -105,7 +161,13 @@ void relay_progress(void* raw, const h3_progress_event* ev) {
     case H3_STAGE_DONE: pct = 99; break;
     default: break;
   }
-  if (pct > ctx->last_pct) { ctx->last_pct = pct; (*ctx->on_progress)(pct); }
+  if (pct > ctx->last_pct) {
+    ctx->last_pct = pct;
+    if (ctx->on_progress && *ctx->on_progress) (*ctx->on_progress)(pct);
+  }
+  if (ctx->live)
+    ctx->live->set({.busy = true, .stage = stage_name(ev->stage), .step = ev->step, .steps = ev->steps,
+                    .block = ev->block, .blocks = ev->blocks, .pct = ctx->last_pct});
 }
 
 RenderResult execute_render(ServerState& st, const RenderSpec& job, const ProgressFn& on_progress) {
@@ -130,6 +192,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
 
   std::lock_guard<std::mutex> lk(st.render_mu);
   if (!st.engine) throw std::runtime_error("engine is not loaded");
+  const BusyGuard busy(st.live);
   if (eff != st.last_options) {
     std::vector<std::string> reset_opts{"reset=on"};
     reset_opts.insert(reset_opts.end(), eff.begin(), eff.end());
@@ -142,12 +205,17 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   const h3_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
                                         job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
                                         job.prompt_neg, job.cfg);
-  RelayCtx rctx{on_progress ? &on_progress : nullptr, 0};
-  if (on_progress) h3_set_progress(st.engine, &relay_progress, &rctx);
+  RelayCtx rctx{on_progress ? &on_progress : nullptr, &st.live, 0};
+  h3_set_progress(st.engine, &relay_progress, &rctx);
   struct Detach { h3_engine* eng; ~Detach() { h3_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
 
   h3_outputs out{};
   if (h3_render(st.engine, &inputs, &out)) throw std::runtime_error(h3_error(st.engine));
+  if (!job.last_frame_out.empty() && out.frames && out.frame_count >= 1)
+    engine::write_png_fast(out.frames + std::size_t(out.frame_count - 1) * out.width * out.height * 3, out.width,
+                           out.height, job.last_frame_out);
+  if (!job.audio_pcm_out.empty() && out.audio && out.audio_samples > 0)
+    write_pcm_atomic(job.audio_pcm_out, out.audio, out.audio_samples);
   h3_output_spec ospec{};
   h3_get_output_spec(st.engine, &ospec);
   const auto io0 = Clock::now();
@@ -290,6 +358,7 @@ int serve(const ServeConfig& cfg) {
     return query_vram_mb(st.device);
   };
   backend.cancel = [&] { if (h3_engine* eng = st.cancel_engine.load(std::memory_order_acquire)) h3_cancel(eng); };
+  backend.status = [&] { return st.live.get(); };
   backend.render = [&](const RenderSpec& job, const ProgressFn& on_progress) { return execute_render(st, job, on_progress); };
 
   HttpServer server(std::move(backend), cfg.host, cfg.port);

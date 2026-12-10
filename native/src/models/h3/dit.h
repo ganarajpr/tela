@@ -115,6 +115,23 @@ struct RefinerBlock {
   const __nv_bfloat16 *norm1 = nullptr, *norm2 = nullptr, *q_norm = nullptr, *k_norm = nullptr;
 };
 
+struct F1AudioWeights {
+  static constexpr int k_first_block = 46;
+  static constexpr int k_block_count = 4;
+  bool enabled = false;
+  const __nv_bfloat16* head_adaln = nullptr;
+  const float* head_adaln_bias = nullptr;
+  const __nv_bfloat16* audio_out_w = nullptr;
+  const float* audio_out_b = nullptr;
+  std::array<linear::Weight, k_block_count> fc1{};
+  std::array<linear::Weight, k_block_count> fc2{};
+
+  static constexpr bool covers(int block) noexcept {
+    return block >= k_first_block && block < k_first_block + k_block_count;
+  }
+};
+static_assert(F1AudioWeights::k_first_block + F1AudioWeights::k_block_count == block_count);
+
 struct Weights {
   std::array<Block, block_count> blocks;
   std::array<RefinerBlock, refiner_block_count> refiner;
@@ -137,7 +154,14 @@ struct Weights {
   std::array<std::size_t, block_count> branch_block_bytes{};
   std::size_t non_block_bytes = 0;
   std::size_t branch_non_block_bytes = 0;
+  F1AudioWeights f1_audio;
 };
+
+inline constexpr float k_f1_gate_sigma = 0.92f + 1e-6f;
+
+inline bool f1_audio_active(const Weights& w, int audio_t, float sigma) noexcept {
+  return w.f1_audio.enabled && audio_t > 0 && sigma <= k_f1_gate_sigma;
+}
 
 struct Latents {
   float* noise = nullptr;
@@ -171,6 +195,9 @@ struct Buffers {
   float *video_rows = nullptr, *audio_rows = nullptr;
   __nv_bfloat16 *attn = nullptr, *y = nullptr;
   float *adaln = nullptr, *head_adaln = nullptr, *head_rows = nullptr;
+  __nv_bfloat16 *f1_h_pre = nullptr, *f1_m_ref = nullptr;
+  norm::Range* f1_ranges = nullptr;
+  float* f1_head_adaln = nullptr;
   HeadScratch head_scratch;
   void *attn_scratch = nullptr, *out_scratch = nullptr, *mlp_scratch = nullptr;
   void *plan_scratch = nullptr, *ref_branch_scratch = nullptr, *stream_ring = nullptr;
@@ -244,6 +271,8 @@ struct W4A4LoadOptions {
   std::filesystem::path adapter_overlay;
   std::filesystem::path explicit_models_dir;
   std::filesystem::path spill_dir;
+  std::filesystem::path f1_audio_donor;
+  bool enable_f1_audio = false;
   std::size_t vram_budget = 0;
   bool nvfp4_hadamard = false;
   CalibrateProgress on_calibrate;
@@ -287,6 +316,7 @@ struct Modulation {
   std::vector<std::int32_t> video_head_t;
   int video_t = 0, audio_t = 0;
   bool use_row_mod = false;
+  bool f1_audio = false;
 };
 float diff_threshold_for_step(const Request& request, int step, bool for_output = false) noexcept;
 Modulation assign_modulation(const Request& request, float sigma, float diff_threshold = -1.f);

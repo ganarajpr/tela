@@ -862,6 +862,84 @@ void test_prod_lifecycle_and_tsan_concurrency() {
   server.stop();
 }
 
+void test_status_cancel_and_legacy_sidecars() {
+  TempDir tmp("tela_status_cancel");
+  std::atomic<int> cancels{0};
+  std::mutex spec_mu;
+  cli::RenderSpec seen;
+
+  cli::RenderBackend backend;
+  backend.default_model = "default_h3.safetensors";
+  backend.work_dir = tmp.dir / "work";
+  backend.api_key = "sk-tela-secret-key-123";
+  backend.allow_legacy_render = true;
+  backend.status = [] {
+    return cli::RenderStatus{.busy = true, .stage = "sample", .step = 2, .steps = 4, .block = 10, .blocks = 50, .pct = 40};
+  };
+  backend.cancel = [&] { cancels.fetch_add(1); };
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    {
+      std::lock_guard<std::mutex> lk(spec_mu);
+      seen = spec;
+    }
+    return cli::RenderResult{spec.out, 2.0, 1.0, 0.2, 0.1, 0.0, 0.5, 0.2, 0.1, false, 24, 64, 64, 48000, 48000};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  httplib::Client cli_http("127.0.0.1", server.port());
+  const httplib::Headers auth{{"Authorization", "Bearer sk-tela-secret-key-123"}};
+
+  const auto status = cli_http.Get("/status");
+  require(status && status->status == 200, "GET /status needs no auth");
+  const nlohmann::json sj = nlohmann::json::parse(status->body);
+  require(sj["ok"] == true && sj["busy"] == true && sj["stage"] == "sample" && sj["step"] == 2 && sj["steps"] == 4 &&
+              sj["block"] == 10 && sj["blocks"] == 50 && sj["pct"] == 40,
+          "GET /status reports the live render status: " + status->body);
+  const auto status_post = cli_http.Post("/status", auth, "", "application/json");
+  require(status_post && status_post->status == 405 && status_post->get_header_value("Allow") == "GET",
+          "POST /status is 405 with Allow: GET");
+
+  const auto unauth_cancel = cli_http.Post("/cancel", "", "application/json");
+  require(unauth_cancel && unauth_cancel->status == 401 && cancels.load() == 0, "POST /cancel requires the API key");
+  const auto cancel = cli_http.Post("/cancel", auth, "", "application/json");
+  require(cancel && cancel->status == 200, "authenticated POST /cancel returns 200");
+  const nlohmann::json cj = nlohmann::json::parse(cancel->body);
+  require(cj["ok"] == true && cj["cancelled"] == true && cancels.load() == 1, "POST /cancel invokes backend.cancel once");
+  const auto cancel_get = cli_http.Get("/cancel", auth);
+  require(cancel_get && cancel_get->status == 405 && cancel_get->get_header_value("Allow") == "POST",
+          "GET /cancel is 405 with Allow: POST");
+
+  const std::string frame_out = (tmp.dir / "last.png").string(), pcm_out = (tmp.dir / "audio.f32").string();
+  const nlohmann::json legacy_body = {{"prompt", "x"}, {"out", (tmp.dir / "o.mp4").string()},
+                                      {"last_frame_out", frame_out}, {"audio_pcm_out", pcm_out}};
+  const auto legacy = cli_http.Post("/render", auth, legacy_body.dump(), "application/json");
+  require(legacy && legacy->status == 200, "POST /render accepts sidecar paths under local_fs: " + (legacy ? legacy->body : ""));
+  const nlohmann::json lj = nlohmann::json::parse(legacy->body);
+  require(lj["ok"] == true && lj["audio_samples"] == 48000 && lj["audio_rate"] == 48000 &&
+              lj["last_frame_out"] == frame_out && lj["audio_pcm_out"] == pcm_out,
+          "POST /render echoes audio_samples, audio_rate and the sidecar paths: " + legacy->body);
+  {
+    std::lock_guard<std::mutex> lk(spec_mu);
+    require(seen.last_frame_out == frame_out && seen.audio_pcm_out == pcm_out,
+            "the backend receives last_frame_out and audio_pcm_out");
+  }
+
+  for (const char* key : {"last_frame_out", "audio_pcm_out"}) {
+    const nlohmann::json body = {{"prompt", "x"}, {key, "/tmp/pwn"}};
+    for (const char* endpoint : {"/v1/videos", "/v1/images/generations"}) {
+      const auto r = cli_http.Post(endpoint, auth, body.dump(), "application/json");
+      require(r && r->status == 400, std::string(endpoint) + " rejects " + key + " over HTTP upload");
+      assert_openai_error_envelope(400, r->body, "invalid_request_error", key);
+    }
+  }
+  const auto empty_sidecar = cli_http.Post("/render", auth, R"({"prompt":"x","out":"/tmp/o.mp4","last_frame_out":""})",
+                                           "application/json");
+  require(empty_sidecar && empty_sidecar->status == 400, "an empty last_frame_out is rejected");
+
+  server.stop();
+}
+
 }
 
 int main() {
@@ -872,5 +950,6 @@ int main() {
     test_openai_videos_contract();
     test_http_smuggling_fail_closed();
     test_prod_lifecycle_and_tsan_concurrency();
+    test_status_cancel_and_legacy_sidecars();
   });
 }

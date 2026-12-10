@@ -210,6 +210,19 @@ void apply_refmod(Options& options, std::string_view value, ParseState& state) {
   options.refmods.push_back(spec);
 }
 
+void apply_pih3_f1_audio(Options& options, std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(trim(value));
+  options.pih3_f1_audio_donor.clear();
+  if (low.empty()) fail(key, value, "wanted off, on, or a diffusion model file");
+  if (low == "off" || low == "0" || low == "false" || low == "none") {
+    options.is_pih3_f1_audio = false;
+    return;
+  }
+  options.is_pih3_f1_audio = true;
+  if (low == "on" || low == "1" || low == "true" || low == "base") return;
+  set_path(options.pih3_f1_audio_donor, key, trim(value));
+}
+
 bool apply_h3_only_option(Options& options, std::string_view key, std::string_view value, ParseState& state) {
   if (key == "video-vae") {
     set_path(options.video_vae, key, value);
@@ -231,6 +244,8 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     apply_refmod(options, value, state);
   } else if (key == "dwd-adapter") {
     set_opt_path(options.dwd_adapter, key, value);
+  } else if (key == "pih3-f1-audio") {
+    apply_pih3_f1_audio(options, key, value);
   } else if (key == "window-frames") {
     options.window_frames = parse_nonneg_int(key, value);
   } else if (key == "window-overlap") {
@@ -403,6 +418,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"audio-vae", K::model_asset, H::deny, R::none, "vae"},
       {"refmod", K::model_asset, H::bare_model_id, R::none, "refmods", true},
       {"dwd-adapter", K::model_asset, H::deny, R::none, "diffusion_models"},
+      {"pih3-f1-audio", K::text, H::bare_model_id},
       {"window-frames", K::integer, H::allow},
       {"window-overlap", K::integer, H::allow},
       {"window-rope", K::text, H::allow},

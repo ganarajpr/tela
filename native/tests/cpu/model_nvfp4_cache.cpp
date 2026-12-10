@@ -377,6 +377,15 @@ void test_reload_and_guards() {
   require(needs_weight_reload(true, cur, next, nv4, nv4, no_loras, no_loras),
           "changing hessians dir must trigger reload");
 
+  next = cur;
+  next.is_pih3_f1_audio = true;
+  require(needs_weight_reload(true, cur, next, nv4, nv4, no_loras, no_loras),
+          "toggling pih3-f1-audio must trigger reload");
+  Options f1_cur = next;
+  next.pih3_f1_audio_donor = "ref2va_donor.safetensors";
+  require(needs_weight_reload(true, f1_cur, next, nv4, nv4, no_loras, no_loras),
+          "changing the pih3-f1-audio donor must trigger reload");
+
   const std::vector<lora::File> fold_a = {{"a.safetensors", 1.0f, lora::Apply::fold}};
   const std::vector<lora::File> branch_a = {{"a.safetensors", 1.0f, lora::Apply::branch}};
   require(needs_weight_reload(true, cur, cur, nv4, nv4, no_loras, fold_a), "adding :fold LoRA must trigger reload");

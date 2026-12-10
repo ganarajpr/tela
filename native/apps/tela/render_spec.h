@@ -39,7 +39,7 @@ struct BadRequest : std::runtime_error {
 };
 
 struct RenderSpec {
-  std::string prompt, prompt_neg, model, size, out;
+  std::string prompt, prompt_neg, model, size, out, last_frame_out, audio_pcm_out;
   std::vector<std::string> refs, options;
   int width = 0, height = 0, frames = 0;
   std::optional<double> seconds;

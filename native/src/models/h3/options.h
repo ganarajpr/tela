@@ -49,6 +49,8 @@ struct Options : engine::Options {
   bool is_window_rope_global = false;
   engine::WindowBlend window_blend{};
   std::filesystem::path dwd_adapter;
+  bool is_pih3_f1_audio = false;
+  std::filesystem::path pih3_f1_audio_donor;
   std::filesystem::path first_frame;
   std::filesystem::path last_frame;
   std::filesystem::path canvas;

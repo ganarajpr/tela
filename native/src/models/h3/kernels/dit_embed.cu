@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/norm/find_mod.cuh"
 #include "models/h3/config.h"
 
 #include <cstddef>
@@ -188,6 +189,42 @@ __global__ void curve_kernel(const float* table, const float* t, int n, float* o
   out[i] = fabsf(weight) < 0.5f ? start + weight * (end - start) : end - (end - start) * (1.f - weight);
 }
 
+__global__ void shift_ranges_kernel(const norm::Range* src, int count, int delta, int rows, norm::Range* dst) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const norm::Range r = src[i];
+  dst[i] = {min(max(r.begin - delta, 0), rows), min(max(r.end - delta, 0), rows), r.mod};
+}
+
+constexpr float k_f1_pi_weight = -0.15f;
+constexpr float k_f1_ref_weight = 1.15f;
+
+__global__ void f1_blend_audio_mlp_kernel(__nv_bfloat16* h, const __nv_bfloat16* h_pre, const __nv_bfloat16* m_ref,
+                                          int row_begin, std::size_t elems, const float* gate, int stride,
+                                          const norm::Range* ranges, int count, const std::int32_t* row_mod) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= elems) return;
+  const int row = int(i / hidden), col = int(i % hidden);
+  const float g = gate[std::size_t(norm::find_mod(ranges, count, row_mod, row_begin + row)) * stride + col];
+  const std::size_t at = std::size_t(row_begin) * hidden + i;
+  const float pre = __bfloat162float(h_pre[i]);
+  const float delta_pi = __bfloat162float(h[at]) - pre;
+  h[at] = __float2bfloat16_rn(pre + k_f1_pi_weight * delta_pi + k_f1_ref_weight * (g * __bfloat162float(m_ref[i])));
+}
+
+__global__ void blend_bf16_kernel(__nv_bfloat16* y, const __nv_bfloat16* y_ref, std::size_t elems, float weight_y,
+                                  float weight_ref) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= elems) return;
+  y[i] = __float2bfloat16_rn(weight_y * __bfloat162float(y[i]) + weight_ref * __bfloat162float(y_ref[i]));
+}
+
+__global__ void mix_f32_kernel(float* dst, const float* src, int elems, float weight_src, float weight_dst) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= elems) return;
+  dst[i] = weight_src * src[i] + weight_dst * dst[i];
+}
+
 __global__ void denoise_audio_kernel(const float* rows, int audio_t, const float* x_audio, float sigma_v, float sigma_a,
                                      float audio_scale, float* out) {
   const std::size_t total = std::size_t(audio_in) * 2 * audio_t;
@@ -270,6 +307,36 @@ void run_head(const __nv_bfloat16* x, int n, const __nv_bfloat16* norm_weight, f
   } else {
     head_kernel<audio_in><<<blocks_for(n, k_head_rows), k_block, 0, stream>>>(x, n, norm_weight, eps, shift, scale, w, b, row_t, y);
   }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void shift_ranges(const norm::Range* src, int count, int delta_rows, int rows, norm::Range* dst, cudaStream_t stream) {
+  require(count > 0 && rows > 0, "shift_ranges needs ranges and rows");
+  shift_ranges_kernel<<<blocks_for(count, k_block), k_block, 0, stream>>>(src, count, delta_rows, rows, dst);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void f1_blend_audio_mlp(__nv_bfloat16* h, const __nv_bfloat16* h_pre, const __nv_bfloat16* m_ref, int row_begin,
+                        int rows, const float* gate, int stride, const norm::Range* ranges, int count,
+                        const std::int32_t* row_mod, cudaStream_t stream) {
+  require(rows > 0 && row_begin >= 0 && (ranges != nullptr || row_mod != nullptr),
+          "f1_blend_audio_mlp needs audio rows and a modulation source");
+  const std::size_t elems = std::size_t(rows) * hidden;
+  f1_blend_audio_mlp_kernel<<<blocks_for(elems, k_block), k_block, 0, stream>>>(h, h_pre, m_ref, row_begin, elems,
+                                                                                gate, stride, ranges, count, row_mod);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void blend_bf16(__nv_bfloat16* y, const __nv_bfloat16* y_ref, std::size_t elems, float weight_y, float weight_ref,
+                cudaStream_t stream) {
+  require(elems > 0, "blend_bf16 needs elements");
+  blend_bf16_kernel<<<blocks_for(elems, k_block), k_block, 0, stream>>>(y, y_ref, elems, weight_y, weight_ref);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void mix_f32(float* dst, const float* src, int elems, float weight_src, float weight_dst, cudaStream_t stream) {
+  require(elems > 0, "mix_f32 needs elements");
+  mix_f32_kernel<<<blocks_for(elems, k_block), k_block, 0, stream>>>(dst, src, elems, weight_src, weight_dst);
   CUDA_CHECK(cudaGetLastError());
 }
 

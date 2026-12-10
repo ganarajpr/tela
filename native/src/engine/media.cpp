@@ -17,6 +17,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -457,6 +458,8 @@ void push_be32(std::vector<std::uint8_t>& out, std::uint32_t v) {
   out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
 }
 
+}
+
 void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::path& path) {
   const std::size_t raw_bytes = std::size_t(height) * (1 + std::size_t(width) * 3);
   const int hw = std::max(1, int(std::thread::hardware_concurrency()));
@@ -517,8 +520,6 @@ void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::pa
   const bool ok = fp != nullptr && std::fwrite(png.data(), 1, png.size(), fp) == png.size();
   const bool closed = fp == nullptr || std::fclose(fp) == 0;
   if (!ok || !closed) fail("cannot write " + path.string());
-}
-
 }
 
 void check_file(const fs::path& file, const char* what) {
@@ -600,6 +601,21 @@ int default_video_crf() {
   return crf;
 }
 
+namespace {
+
+std::vector<std::string> x264_preset_args() {
+  static constexpr std::string_view k_presets[] = {"ultrafast", "superfast", "veryfast", "faster", "fast",
+                                                   "medium",    "slow",      "slower",   "veryslow"};
+  const std::string preset = os::env_var("TELA_X264_PRESET");
+  if (preset.empty()) return {};
+  if (std::find(std::begin(k_presets), std::end(k_presets), preset) == std::end(k_presets))
+    fail("TELA_X264_PRESET must be one of ultrafast, superfast, veryfast, faster, fast, medium, slow, slower, veryslow; got '" +
+         preset + "'");
+  return {"-preset", preset};
+}
+
+}
+
 void write_clip(const h3_outputs& out, const fs::path& mp4, const VideoEncodeOptions& encode, double fps) {
   validate_video_encode(encode);
   if (!std::isfinite(fps) || fps <= 0.0) fail("fps must be positive and finite");
@@ -622,7 +638,11 @@ void write_clip(const h3_outputs& out, const fs::path& mp4, const VideoEncodeOpt
     }
     args.insert(args.end(), {"-f", "f32le", "-ar", std::to_string(out.audio_rate), "-ac", "2", "-i", sound.string(), "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "192k"});
   }
-  args.insert(args.end(), {"-c:v", "libx264", "-crf", std::to_string(encode.crf), "-pix_fmt", encode.pix_fmt, "-movflags", "+faststart", mp4.string()});
+  args.push_back("-c:v");
+  args.push_back("libx264");
+  const std::vector<std::string> preset_args = x264_preset_args();
+  args.insert(args.end(), preset_args.begin(), preset_args.end());
+  args.insert(args.end(), {"-crf", std::to_string(encode.crf), "-pix_fmt", encode.pix_fmt, "-movflags", "+faststart", mp4.string()});
 
   try {
     const int rc = os::run_subprocess_stdin(args, out.frames, std::size_t(out.frame_count) * out.width * out.height * 3);

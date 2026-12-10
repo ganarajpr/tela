@@ -595,6 +595,13 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
     spec.out = std::string(value);
     return;
   }
+  if (key == "last-frame-out" || key == "audio-pcm-out") {
+    if (policy == SpecPolicy::http_upload)
+      throw BadRequest("'" + key + "' is not allowed over HTTP", param, 400, "invalid_value");
+    if (value.empty()) throw BadRequest("'" + key + "' must not be empty", param);
+    (key == "last-frame-out" ? spec.last_frame_out : spec.audio_pcm_out) = std::string(value);
+    return;
+  }
   if (key == "ref" || key == "refs") {
     spec.refs.push_back(trusted_upload_path ? std::string(value) : res.resolve_media(param, value));
     return;
@@ -660,6 +667,7 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
     }
     const bool must_be_string =
         norm == "prompt" || norm == "prompt-neg" || norm == "model" || norm == "out" || norm == "pix-fmt" ||
+        norm == "last-frame-out" || norm == "audio-pcm-out" ||
         (def && (def->kind == engine::OptionKind::media_input || def->kind == engine::OptionKind::model_asset ||
                  def->kind == engine::OptionKind::host_path));
     if (must_be_string && !val.is_string()) throw BadRequest("'" + raw_key + "' must be a string", raw_key);

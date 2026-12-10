@@ -956,6 +956,24 @@ int main() {
         require(parse({"cfg=0", "dwd-adapter=none"}, r10).cfg_scale == 0.f &&
                     parse({"dwd-adapter=none"}, r10).dwd_adapter.empty(),
                 "cfg=0 and dwd-adapter=none clear cleanly");
+        const model::Options f1_default = parse({});
+        require(!f1_default.is_pih3_f1_audio && f1_default.pih3_f1_audio_donor.empty(), "pih3-f1-audio defaults to off");
+        for (const char* word : {"on", "1", "true", "base", "ON"}) {
+          const model::Options f1 = parse({std::string("pih3-f1-audio=") + word});
+          require(f1.is_pih3_f1_audio && f1.pih3_f1_audio_donor.empty(),
+                  std::string("pih3-f1-audio=") + word + " enables the base-checkpoint donor");
+        }
+        const char* f1_donor_file = "minimax_h3_ref2va_pruned_int8_convrot.safetensors";
+        const model::Options f1_donor = parse({std::string("pih3-f1-audio=") + f1_donor_file});
+        require(f1_donor.is_pih3_f1_audio && f1_donor.pih3_f1_audio_donor == f1_donor_file,
+                "pih3-f1-audio=<model> enables with that donor");
+        for (const char* word : {"off", "0", "false", "none"}) {
+          const model::Options f1 = parse({std::string("pih3-f1-audio=") + word}, f1_donor);
+          require(!f1.is_pih3_f1_audio && f1.pih3_f1_audio_donor.empty(),
+                  std::string("pih3-f1-audio=") + word + " disables and clears the donor");
+        }
+        require(parse({"pih3-f1-audio=on"}, f1_donor).pih3_f1_audio_donor.empty(), "pih3-f1-audio=on drops a prior donor");
+        expect_rejected("pih3-f1-audio=", "pih3-f1-audio");
         expect_rejected("cfg=-0.5", "cfg");
         expect_rejected("cfg=nan", "cfg");
         expect_rejected("sampler=bogus", "sampler");

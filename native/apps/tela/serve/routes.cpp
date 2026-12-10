@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -76,7 +77,7 @@ std::string_view presented_key(std::string_view x_api_key, std::string_view auth
 }
 
 bool route_needs_auth(std::string_view path) noexcept {
-  return path.starts_with("/v1/") || path == "/free" || path == "/render";
+  return path.starts_with("/v1/") || path == "/free" || path == "/render" || path == "/cancel";
 }
 
 nlohmann::json parse_json_object(std::string_view body) {
@@ -580,8 +581,11 @@ void handle_legacy_render(serve_detail::ServerCore& s, const httplib::Request& r
   }
   check_serving_ready(s);
   static constexpr std::string_view k_msg = "POST /render is deprecated; use /v1/videos or /v1/images/generations";
-  if (s.backend.warn_sink) s.backend.warn_sink(k_msg);
-  else { std::fprintf(stderr, "%.*s\n", int(k_msg.size()), k_msg.data()); std::fflush(stderr); }
+  static std::once_flag warned;
+  std::call_once(warned, [&] {
+    if (s.backend.warn_sink) s.backend.warn_sink(k_msg);
+    else { std::fprintf(stderr, "%.*s\n", int(k_msg.size()), k_msg.data()); std::fflush(stderr); }
+  });
   res.set_header("Deprecation", "true");
   try {
     RenderSpec spec;
@@ -595,7 +599,9 @@ void handle_legacy_render(serve_detail::ServerCore& s, const httplib::Request& r
     s.renders.fetch_add(1, std::memory_order_relaxed);
     send_json(res, 200, {{"ok", true}, {"out", rr.out}, {"frames", rr.frames}, {"width", rr.width}, {"height", rr.height},
                          {"wall_ms", rr.wall_ms}, {"dit_ms", rr.dit_ms}, {"encode_ms", rr.encode_ms},
-                         {"decode_ms", rr.decode_ms}, {"io_ms", rr.io_ms}, {"cache_hit", rr.cache_hit}});
+                         {"decode_ms", rr.decode_ms}, {"io_ms", rr.io_ms}, {"cache_hit", rr.cache_hit},
+                         {"audio_samples", rr.audio_samples}, {"audio_rate", rr.audio_rate},
+                         {"last_frame_out", spec.last_frame_out}, {"audio_pcm_out", spec.audio_pcm_out}});
   } catch (const BadRequest& e) {
     send_json(res, e.status, {{"ok", false}, {"error", e.what()}});
   } catch (const std::exception& e) {
@@ -603,12 +609,24 @@ void handle_legacy_render(serve_detail::ServerCore& s, const httplib::Request& r
   }
 }
 
+void handle_status(serve_detail::ServerCore& s, httplib::Response& res) {
+  const RenderStatus st = s.backend.status ? s.backend.status() : RenderStatus{};
+  send_json(res, 200, {{"ok", true}, {"busy", st.busy}, {"stage", st.stage}, {"step", st.step}, {"steps", st.steps},
+                       {"block", st.block}, {"blocks", st.blocks}, {"pct", st.pct}});
+}
+
+void handle_cancel(serve_detail::ServerCore& s, httplib::Response& res) {
+  if (!s.backend.cancel) { send_json(res, 500, openai_error(500, "cancel unavailable")); return; }
+  s.backend.cancel();
+  send_json(res, 200, {{"ok", true}, {"cancelled", true}});
+}
+
 std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s, std::string_view p) {
-  if (p == "/livez" || p == "/readyz" || p == "/health" || p == "/metrics" || p == "/v1/models" ||
+  if (p == "/livez" || p == "/readyz" || p == "/health" || p == "/status" || p == "/metrics" || p == "/v1/models" ||
       p.starts_with("/v1/models/") || (p.starts_with("/v1/images/") && p.ends_with("/content")) ||
       (p.starts_with("/v1/videos/") && (p.ends_with("/content") || p.ends_with("/events"))))
     return "GET";
-  if (p == "/free" || (p == "/render" && s.backend.allow_legacy_render) || p == "/v1/images/generations" || p == "/v1/images/edits")
+  if (p == "/free" || p == "/cancel" || (p == "/render" && s.backend.allow_legacy_render) || p == "/v1/images/generations" || p == "/v1/images/edits")
     return "POST";
   if (p == "/v1/videos") return "GET, POST";
   if (p.starts_with("/v1/videos/")) return "GET, DELETE";
@@ -664,6 +682,7 @@ void serve_detail::ServerCore::register_routes() {
       if (p == "/livez") { send_json(res, 200, {{"status", "ok"}, {"alive", true}}); return; }
       if (p == "/readyz") { handle_readyz(*this, res); return; }
       if (p == "/health") { handle_health(*this, res); return; }
+      if (p == "/status") { handle_status(*this, res); return; }
       if (p == "/metrics") { handle_metrics(*this, res); return; }
       if (p == "/v1/models") { handle_models(*this, res, {}); return; }
       if (p.starts_with("/v1/models/")) { handle_models(*this, res, std::string_view(p).substr(11)); return; }
@@ -714,6 +733,7 @@ void serve_detail::ServerCore::register_routes() {
         send_json(res, 200, {{"ok", true}, {"status", "ok"}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb}});
         return;
       }
+      if (p == "/cancel") { handle_cancel(*this, res); return; }
       if (p == "/v1/images/generations") { handle_image(*this, req, res, false); return; }
       if (p == "/v1/images/edits") { handle_image(*this, req, res, true); return; }
       if (p == "/v1/videos") { handle_video_create(*this, req, res); return; }

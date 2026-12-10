@@ -547,7 +547,7 @@ void run_dwd_head(Model& model, const Request& request, const DwdCapture& captur
 
 struct DitShape {
   int rows = 0, text = 0, ref_rows = 0, max_sparse_rows = 0;
-  int steps = 1, timesteps = 4, range_count = 0, step_ranges_cap = 0, hist = 1, video_head_rows = 0;
+  int steps = 1, timesteps = 4, range_count = 0, step_ranges_cap = 0, hist = 1, video_head_rows = 0, audio_rows = 0;
   std::size_t floats = 0, video_floats = 0, audio_floats = 0, cond_video = 0, cond_audio = 0;
   bool has_mask = false, has_step_noise = false, has_dyn_layout = false, use_row_mod = false, has_cfg = false;
 };
@@ -689,6 +689,12 @@ DitShape make_dit_shape(const Request& request) {
   s.max_sparse_rows = max_over_layouts(request, s.has_cfg, [](const layout::Layout& l) {
     return plan::spark::sparse_rows(l.plan);
   });
+  s.audio_rows = max_over_layouts(request, s.has_cfg, [](const layout::Layout& l) {
+    int rows = 0;
+    for (const layout::Segment& segment : l.segments)
+      if (segment.kind == layout::Kind::audio) rows += segment.end - segment.begin;
+    return rows;
+  });
   return s;
 }
 
@@ -792,6 +798,11 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
       slots.add(b.block_hdr_stage, hdr, attention_in, mlp);
   }
   slots.add(b.head_adaln, std::size_t(s.timesteps) * 2 * hidden, head, head);
+  const bool has_f1 = model.weights.f1_audio.enabled;
+  slots.add(b.f1_h_pre, has_f1 ? std::size_t(s.audio_rows) * hidden : 0, setup, head);
+  slots.add(b.f1_m_ref, has_f1 ? std::size_t(s.audio_rows) * hidden : 0, setup, head);
+  slots.add(b.f1_ranges, has_f1 ? std::size_t(s.step_ranges_cap) : 0, setup, head);
+  slots.add(b.f1_head_adaln, has_f1 ? std::size_t(2) * hidden : 0, setup, head);
   slots.add(b.head_rows, std::max(s.video_floats, s.audio_floats), head, head);
   if (model.weights.head.is_dynamic()) {
     slots.add(b.head_scratch.dyn_w, model.weights.head.dyn_weight_elems(), head, head);

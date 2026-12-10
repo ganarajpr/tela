@@ -444,6 +444,43 @@ void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& requ
   }
 }
 
+struct F1Audio {
+  int begin = 0, rows = 0;
+  nn::Mlp mlp;
+};
+
+std::optional<F1Audio> find_f1_audio(const Model& model, const Modulation& mod, const plan::Position& at,
+                                     const layout::Layout* layout, int n, int swiglu_chunk) {
+  if (!mod.f1_audio || !F1AudioWeights::covers(at.block) || layout == nullptr) return std::nullopt;
+  const auto audio = std::find_if(layout->segments.begin(), layout->segments.end(),
+                                  [](const layout::Segment& segment) { return segment.kind == layout::Kind::audio; });
+  if (audio == layout->segments.end() || audio->end <= audio->begin) return std::nullopt;
+  const int rows = audio->end - audio->begin;
+  const int begin = layout->engine_row[audio->begin];
+  if (begin < 0 || begin + rows > n) return std::nullopt;
+  for (int r = 1; r < rows; ++r)
+    if (layout->engine_row[audio->begin + r] != begin + r) return std::nullopt;
+  const F1AudioWeights& f1 = model.weights.f1_audio;
+  const int k = at.block - F1AudioWeights::k_first_block;
+  const gpu::Precision& precision = model.profile.precision;
+  return F1Audio{begin, rows, make_mlp(f1.fc1[k], f1.fc2[k], precision.weights, precision.linear, {}, {}, swiglu_chunk)};
+}
+
+nn::Tensor<__nv_bfloat16> run_f1_ref_mlp(const Buffers& b, const F1Audio& f1, const nn::AdaNorm& norm2,
+                                         nn::Tensor<__nv_bfloat16> h_in, cudaStream_t stream) {
+  if (b.f1_h_pre == nullptr || b.f1_m_ref == nullptr || (norm2.ranges != nullptr && b.f1_ranges == nullptr))
+    throw std::logic_error("f1_audio: scratch buffers not prepared");
+  if (norm2.ranges != nullptr && norm2.count > 0)
+    embed::shift_ranges(norm2.ranges, norm2.count, f1.begin, f1.rows, b.f1_ranges, stream);
+  const nn::AdaNorm norm{.weight = norm2.weight, .eps = norm2.eps, .shift = norm2.shift, .scale = norm2.scale,
+                         .stride = norm2.stride, .ranges = norm2.ranges != nullptr ? b.f1_ranges : nullptr,
+                         .count = norm2.count, .row_mod = norm2.row_mod ? norm2.row_mod + f1.begin : nullptr};
+  const nn::Tensor<__nv_bfloat16> m_ref{b.f1_m_ref, f1.rows, hidden};
+  nn::Ctx c = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream);
+  f1.mlp.forward(c, norm, h_in, m_ref);
+  return m_ref;
+}
+
 void run_block_impl(Model& model, const Block& block_in, const plan::Position& at, const Modulation& mod,
                     const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
                     const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base);
@@ -562,9 +599,19 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
   const float* ashift = b.head_adaln + std::size_t(mod.audio_t) * 2 * hidden;
   const float audio_shift_to = request.audio_scale == 1.f ? request.shift_video : request.shift_audio;
   const StepInterval a_iv{sigma, sigma_next, request.shift_video, audio_shift_to};
-  const HeadView ah = select_head(w.head, true, a_iv, b.head_scratch, stream);
-  embed::run_head(b.h + std::size_t(layout.engine_row[audio->begin]) * hidden, audio->end - audio->begin, w.head_norm,
-                  eps, ashift, ashift + hidden, ah.weight, ah.bias, audio_in, b.head_rows, stream);
+  const __nv_bfloat16* audio_h = b.h + std::size_t(layout.engine_row[audio->begin]) * hidden;
+  const int audio_rows = audio->end - audio->begin;
+  if (mod.f1_audio) {
+    norm::project_adaln(curve + std::size_t(mod.audio_t) * curve_dim, 1, w.f1_audio.head_adaln,
+                        w.f1_audio.head_adaln_bias, 2 * hidden, b.f1_head_adaln, stream);
+    embed::mix_f32(b.f1_head_adaln, ashift, 2 * hidden, 0.5f, 0.5f, stream);
+    embed::run_head(audio_h, audio_rows, w.head_norm, eps, b.f1_head_adaln, b.f1_head_adaln + hidden,
+                    w.f1_audio.audio_out_w, w.f1_audio.audio_out_b, audio_in, b.head_rows, stream);
+  } else {
+    const HeadView ah = select_head(w.head, true, a_iv, b.head_scratch, stream);
+    embed::run_head(audio_h, audio_rows, w.head_norm, eps, ashift, ashift + hidden, ah.weight, ah.bias, audio_in,
+                    b.head_rows, stream);
+  }
   const float sigma_v = std::max(sigma, 1e-6f);
   const float sigma_a =
       request.audio_scale == 1.f ? sigma_v : shift_sigma(sigma_v, request.shift_video, request.shift_audio);
@@ -1023,10 +1070,25 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                                  .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
     perf::Range nvtx_lin("linear");
     nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream, block_tap, true);
+    const std::optional<F1Audio> f1 = find_f1_audio(model, mod, at, h3_layout, n, b.swiglu_chunk);
     if (fuse_gate) {
+      const nn::Tensor<__nv_bfloat16> h_pre{b.f1_h_pre, f1 ? f1->rows : 0, hidden};
+      if (f1)
+        CUDA_CHECK(cudaMemcpyAsync(h_pre.data, h + std::size_t(f1->begin) * hidden, h_pre.bytes(),
+                                   cudaMemcpyDeviceToDevice, stream));
       mlp.add_to(mc, norm2, mlp_gate, mlp_hooks);
+      if (f1) {
+        const nn::Tensor<__nv_bfloat16> m_ref = run_f1_ref_mlp(b, *f1, norm2, h_pre, stream);
+        embed::f1_blend_audio_mlp(h, h_pre.data, m_ref.data, f1->begin, f1->rows, table + 5 * hidden, stride, ranges,
+                                  count, row_mod, stream);
+      }
     } else {
       mlp.forward(mc, norm2, h_t, y_t, mlp_hooks);
+      if (f1) {
+        const nn::Tensor<__nv_bfloat16> h_audio{h + std::size_t(f1->begin) * hidden, f1->rows, hidden};
+        const nn::Tensor<__nv_bfloat16> m_ref = run_f1_ref_mlp(b, *f1, norm2, h_audio, stream);
+        embed::blend_bf16(y_t.row(f1->begin), m_ref.data, m_ref.numel(), -0.15f, 1.15f, stream);
+      }
       nn::add_gated(mc, mlp_gate, y_t);
     }
     g23.release();
@@ -1168,7 +1230,8 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
     throw std::runtime_error("evaluate: step out of range for request.sigmas");
   if (request.audio_t > 0 || !request.cond_audio.empty()) require_audio_stream(w.has_audio);
   const float sigma = request.sigmas[step];
-  const Modulation mod = assign_modulation(request, sigma, diff_threshold_for_step(request, step));
+  Modulation mod = assign_modulation(request, sigma, diff_threshold_for_step(request, step));
+  mod.f1_audio = f1_audio_active(w, request.audio_t, sigma);
   embed_layout_inputs(w, b, request, sigma, x_in, stream);
   run_dit_blocks(model, request, step, mod, attention, stream);
   capture_head_outputs(w, b, request, step, sigma, mod, x_in, denoised, capture, stream);

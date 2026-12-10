@@ -51,6 +51,7 @@ Pcm read_pcm(const std::filesystem::path& file);
 void write_clip(const h3_outputs& outputs, const std::filesystem::path& mp4,
                 const VideoEncodeOptions& encode = {}, double fps = 24.0);
 void write_image(const h3_outputs& outputs, const std::filesystem::path& image);
+void write_png_fast(const std::uint8_t* rgb, int width, int height, const std::filesystem::path& path);
 void concat_clips(std::span<const std::filesystem::path> inputs, const std::filesystem::path& mp4,
                   const VideoEncodeOptions& encode = {});
 bool convert_openai_rgba_mask(const std::filesystem::path& src, const std::filesystem::path& dst);

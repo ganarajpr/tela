@@ -61,11 +61,18 @@ struct RenderResult {
 
 using ProgressFn = std::function<void(int)>;
 
+struct RenderStatus {
+  bool busy = false;
+  std::string stage = "idle";
+  int step = 0, steps = 0, block = 0, blocks = 0, pct = 0;
+};
+
 struct RenderBackend {
   std::function<RenderResult(const RenderSpec&, const ProgressFn&)> render;
   std::function<std::pair<std::uint64_t, std::uint64_t>()> free_vram;
   std::function<std::pair<std::uint64_t, std::uint64_t>()> vram_mb;
   std::function<void()> cancel;
+  std::function<RenderStatus()> status;
   std::function<nlohmann::json()> list_models;
   std::function<std::optional<engine::ModelSpec>(std::string_view)> resolve_spec;
   std::function<const engine::Family*(std::string_view)> resolve_family;
