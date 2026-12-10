@@ -1010,10 +1010,12 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
   return PrefetchGuard(this);
 }
 
-std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, AudioMode audio_mode) const {
+std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, AudioMode audio_mode,
+                                         bool skip_video_decode) const {
   impl_->release_text_scratch();
   impl_->release_transient_video_enc();
-  std::size_t need = impl_->use_image_vae(t)
+  std::size_t need = skip_video_decode ? 0
+                     : impl_->use_image_vae(t)
                          ? vae::ImageDecoder::scratch_bytes(impl_->paths.image_vae, h, w, impl_->vram_budget.load(std::memory_order_acquire))
                          : vae::Decoder::scratch_bytes(t, h, w, impl_->paths.vae_decode_precision, impl_->vram_budget.load(std::memory_order_acquire));
   if (audio_mode == AudioMode::generate && audio_t > 0)
@@ -1022,11 +1024,18 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
 }
 
 Decoded Codecs::decode(const model::Result& result, const model::Request& request, const h3_inputs& in,
-                       const Geometry& g, Arena& arena, cudaStream_t stream, AudioMode audio_mode) const {
+                       const Geometry& g, Arena& arena, cudaStream_t stream, AudioMode audio_mode,
+                       bool skip_video_decode) const {
   impl_->release_text_scratch();
   impl_->release_transient_video_enc();
   Decoded out;
-  if (!result.dwd_frames.empty()) {
+  if (skip_video_decode) {
+    out.frame_count = vae::Decoder::output_frames(request.video_t);
+    out.width = request.video_w * 16;
+    out.height = request.video_h * 16;
+    out.vae_label = "skipped";
+    log("decode", "video decode skipped (--skip-decode)");
+  } else if (!result.dwd_frames.empty()) {
     out.frame_count = result.dwd_frame_count;
     out.width = result.dwd_width;
     out.height = result.dwd_height;

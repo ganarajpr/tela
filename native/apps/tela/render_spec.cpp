@@ -522,6 +522,11 @@ std::string find_option_value(std::span<const std::string> opts, std::string_vie
   return out;
 }
 
+bool wants_skip_decode(const RenderSpec& spec) {
+  const std::string low = ascii_lower(find_option_value(spec.options, "skip-decode"));
+  return low == "on" || low == "1" || low == "true";
+}
+
 void validate_model_id(std::string_view requested) {
   if (!requested.empty() && !is_bare_asset_spec(requested, false))
     throw BadRequest("'model' must be a bare checkpoint name without path separators or traversal", "model", 400, "invalid_value");
@@ -595,11 +600,12 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
     spec.out = std::string(value);
     return;
   }
-  if (key == "last-frame-out" || key == "audio-pcm-out") {
+  if (key == "last-frame-out" || key == "audio-pcm-out" || key == "latent-out") {
     if (policy == SpecPolicy::http_upload)
       throw BadRequest("'" + key + "' is not allowed over HTTP", param, 400, "invalid_value");
     if (value.empty()) throw BadRequest("'" + key + "' must not be empty", param);
-    (key == "last-frame-out" ? spec.last_frame_out : spec.audio_pcm_out) = std::string(value);
+    (key == "last-frame-out" ? spec.last_frame_out : key == "latent-out" ? spec.latent_out : spec.audio_pcm_out) =
+        std::string(value);
     return;
   }
   if (key == "ref" || key == "refs") {
@@ -667,7 +673,7 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
     }
     const bool must_be_string =
         norm == "prompt" || norm == "prompt-neg" || norm == "model" || norm == "out" || norm == "pix-fmt" ||
-        norm == "last-frame-out" || norm == "audio-pcm-out" ||
+        norm == "last-frame-out" || norm == "audio-pcm-out" || norm == "latent-out" ||
         (def && (def->kind == engine::OptionKind::media_input || def->kind == engine::OptionKind::model_asset ||
                  def->kind == engine::OptionKind::host_path));
     if (must_be_string && !val.is_string()) throw BadRequest("'" + raw_key + "' must be a string", raw_key);

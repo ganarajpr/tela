@@ -34,6 +34,11 @@ struct Picture {
   int height = 0;
 };
 
+struct Latent {
+  std::vector<float> data;
+  int c = 0, t = 0, h = 0, w = 0;
+};
+
 struct Pcm {
   std::vector<float> samples;
   int count = 0;
@@ -51,6 +56,9 @@ Pcm read_pcm(const std::filesystem::path& file);
 void write_clip(const h3_outputs& outputs, const std::filesystem::path& mp4,
                 const VideoEncodeOptions& encode = {}, double fps = 24.0);
 void write_image(const h3_outputs& outputs, const std::filesystem::path& image);
+Latent read_latent(const std::filesystem::path& file);
+void write_latent(const std::filesystem::path& file, std::span<const float> data, int c, int t, int h, int w);
+void write_pcm(const std::filesystem::path& file, std::span<const float> interleaved_stereo);
 void write_png_fast(const std::uint8_t* rgb, int width, int height, const std::filesystem::path& path);
 void concat_clips(std::span<const std::filesystem::path> inputs, const std::filesystem::path& mp4,
                   const VideoEncodeOptions& encode = {});

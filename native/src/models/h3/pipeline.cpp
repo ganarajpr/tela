@@ -499,7 +499,7 @@ class H3Pipeline final : public engine::Pipeline {
     engine::Codecs::PrefetchGuard prep_guard;
     if (!in.request) {
       std::vector<engine::Stage> stages;
-      if (s.request.dwd_adapter.empty() && options_.dwd_adapter.empty())
+      if (!options_.is_skip_decode && s.request.dwd_adapter.empty() && options_.dwd_adapter.empty())
         stages.push_back((s.request.video_t == 1 && !options_.image_vae.empty()) ? engine::Stage::image_dec
                                                                                 : engine::Stage::video_dec);
       if (s.eff_pack.audio_mode == engine::AudioMode::generate && s.request.audio_t > 0)
@@ -707,7 +707,7 @@ class H3Pipeline final : public engine::Pipeline {
         (s.wplan.is_windowed() || in.request || !s.request.dwd_adapter.empty())
             ? 0
             : ensure_codecs().decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w,
-                                                   s.request.audio_t, s.eff_pack.audio_mode);
+                                                   s.request.audio_t, s.eff_pack.audio_mode, options_.is_skip_decode);
     if (!s.wplan.is_windowed())
       model::prepare(model_, s.request, s.eff_attn, stage_bytes, stream);
     else
@@ -742,7 +742,7 @@ class H3Pipeline final : public engine::Pipeline {
     const std::size_t decode_scratch =
         dit_res.dwd_frames.empty()
             ? codecs.decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w, s.request.audio_t,
-                                          s.eff_pack.audio_mode)
+                                          s.eff_pack.audio_mode, options_.is_skip_decode)
             : ((s.eff_pack.audio_mode == engine::AudioMode::generate && s.request.audio_t > 0) ? (std::size_t(512) << 20)
                                                                                                : 0);
     if (decode_scratch > model_.arena.capacity()) {
@@ -768,7 +768,8 @@ class H3Pipeline final : public engine::Pipeline {
     engine::Decoded decoded;
     {
       perf::Range nvtx_vae("vae_decode");
-      decoded = codecs.decode(dit_res, s.request, s.eff, s.geometry, model_.arena, stream, s.eff_pack.audio_mode);
+      decoded = codecs.decode(dit_res, s.request, s.eff, s.geometry, model_.arena, stream, s.eff_pack.audio_mode,
+                              options_.is_skip_decode);
     }
     models::h3::composite_canvas(s.canvas, options_.mask, decoded);
     out.decode_ms = since_ms(mark);

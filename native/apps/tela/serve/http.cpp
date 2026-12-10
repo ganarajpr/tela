@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <locale>
+#include <span>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -122,25 +123,6 @@ const char* stage_name(h3_stage stage) noexcept {
   return "render";
 }
 
-void write_pcm_atomic(const fs::path& path, const float* pcm, int samples) {
-  const fs::path tmp = fs::path(path).concat(".tmp");
-  const std::size_t bytes = std::size_t(samples) * 2 * sizeof(float);
-  std::FILE* fp = os::open_file_write(tmp);
-  bool ok = fp != nullptr && std::fwrite(pcm, 1, bytes, fp) == bytes;
-  try {
-    if (ok) os::sync_file(fp, tmp);
-  } catch (...) {
-    ok = false;
-  }
-  const bool closed = fp == nullptr || std::fclose(fp) == 0;
-  if (!ok || !closed) {
-    std::error_code ec;
-    fs::remove(tmp, ec);
-    throw std::runtime_error("cannot write " + path.string());
-  }
-  os::atomic_replace(tmp, path);
-}
-
 void relay_progress(void* raw, const h3_progress_event* ev) {
   auto* ctx = static_cast<RelayCtx*>(raw);
   if (!ctx || !ev) return;
@@ -211,20 +193,26 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
 
   h3_outputs out{};
   if (h3_render(st.engine, &inputs, &out)) throw std::runtime_error(h3_error(st.engine));
+  h3_output_spec ospec{};
+  h3_get_output_spec(st.engine, &ospec);
   if (!job.last_frame_out.empty() && out.frames && out.frame_count >= 1)
     engine::write_png_fast(out.frames + std::size_t(out.frame_count - 1) * out.width * out.height * 3, out.width,
                            out.height, job.last_frame_out);
   if (!job.audio_pcm_out.empty() && out.audio && out.audio_samples > 0)
-    write_pcm_atomic(job.audio_pcm_out, out.audio, out.audio_samples);
-  h3_output_spec ospec{};
-  h3_get_output_spec(st.engine, &ospec);
+    engine::write_pcm(job.audio_pcm_out, std::span<const float>(out.audio, std::size_t(out.audio_samples) * 2));
+  if (!job.latent_out.empty()) {
+    if (!out.latent) throw std::runtime_error("the render returned no latent for latent_out");
+    engine::write_latent(job.latent_out, std::span<const float>(out.latent, out.latent_floats), ospec.latent_c,
+                         ospec.latent_t, ospec.latent_h, ospec.latent_w);
+  }
   const auto io0 = Clock::now();
-  write_output_media(out, job.out, encode, ospec.fps > 0.f ? double(ospec.fps) : double(k_default_video_fps));
+  if (out.frames && !job.out.empty())
+    write_output_media(out, job.out, encode, ospec.fps > 0.f ? double(ospec.fps) : double(k_default_video_fps));
   double dit_ms = 0.0;
   for (int i = 0; i < out.steps; ++i) dit_ms += out.step_ms[i];
   return RenderResult{job.out, since_ms(t0), dit_ms, out.encode_ms, out.pack_ms, out.restore_ms, out.sample_ms,
                       out.decode_ms, since_ms(io0), out.is_cache_hit != 0, out.frame_count, out.width, out.height,
-                      out.audio_samples, out.audio_rate};
+                      out.audio_samples, out.audio_rate, ospec.latent_c, ospec.latent_t, ospec.latent_h, ospec.latent_w};
 }
 
 }

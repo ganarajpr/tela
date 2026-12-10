@@ -10,6 +10,9 @@
 #include "models/h3/dit.h"
 #include "models/h3/dit_sampler_internal.h"
 #include "models/h3/options.h"
+#include "models/h3/pipeline/internal.h"
+#include "models/h3/video_vae.h"
+#include "engine/media.h"
 #include "nn/ctx.h"
 
 #include <array>
@@ -459,12 +462,111 @@ void run() {
           "reset=on clears both universal options and opts.extra");
 }
 
+
+}
+
+namespace {
+
+void write_raw_latent(const fs::path& file, h3::Dtype dtype, std::vector<std::int64_t> shape, std::size_t elems) {
+  const std::size_t width = dtype == h3::Dtype::f32 ? 4 : 2;
+  std::vector<std::byte> bytes(elems * width, std::byte{0});
+  if (dtype == h3::Dtype::bf16) {
+    for (std::size_t i = 0; i < elems; ++i) bytes[2 * i + 1] = std::byte{0x3f}, bytes[2 * i] = std::byte{0x80};
+  }
+  const h3::TensorView view{dtype, std::move(shape), bytes.data(), bytes.size()};
+  h3::write_safetensors(file, std::vector<std::pair<std::string, h3::TensorView>>{{"video", view}});
+}
+
+void test_init_latent_and_skip_decode() {
+  namespace h3m = h3::models::h3;
+  require(!parse({}).is_skip_decode && parse({}).init_latent.empty(), "init-latent and skip-decode default off");
+  require(parse({"skip-decode=on"}).is_skip_decode && parse({"skip-decode=true"}).is_skip_decode, "skip-decode=on|true");
+  require(!parse({"skip-decode=off"}, parse({"skip-decode=on"})).is_skip_decode, "skip-decode=off clears");
+  expect_rejected("skip-decode=maybe", "skip-decode");
+  const model::Options with_latent = parse({"init-latent=pass1.safetensors"});
+  require(with_latent.init_latent == "pass1.safetensors", "init-latent parses a path");
+  require(parse({"init-latent=none"}, with_latent).init_latent.empty(), "init-latent=none clears");
+
+  check::ScratchDir scratch("engine_options_init_latent");
+  const fs::path f32_5d = scratch.dir / "f32_5d.safetensors";
+  std::vector<float> latent(std::size_t(24) * 2 * 4 * 6);
+  for (std::size_t i = 0; i < latent.size(); ++i) latent[i] = float(i) * 0.25f;
+  engine::write_latent(f32_5d, latent, 24, 2, 4, 6);
+  const engine::Latent back = engine::read_latent(f32_5d);
+  require(back.c == 24 && back.t == 2 && back.h == 4 && back.w == 6 && back.data == latent, "latent f32 [1,C,T,H,W] round trip");
+  require(h3::Safetensors(f32_5d).at("video").shape == std::vector<std::int64_t>({1, 24, 2, 4, 6}), "latent is saved as [1, C, T, H, W]");
+
+  const fs::path f32_4d = scratch.dir / "f32_4d.safetensors", bf16_5d = scratch.dir / "bf16_5d.safetensors",
+                 f16_4d = scratch.dir / "f16_4d.safetensors";
+  write_raw_latent(f32_4d, h3::Dtype::f32, {24, 2, 4, 6}, latent.size());
+  write_raw_latent(bf16_5d, h3::Dtype::bf16, {1, 24, 2, 4, 6}, latent.size());
+  write_raw_latent(f16_4d, h3::Dtype::f16, {24, 2, 4, 6}, latent.size());
+  require(engine::read_latent(f32_4d).data.size() == latent.size(), "latent f32 [C,T,H,W] loads");
+  const engine::Latent bf = engine::read_latent(bf16_5d);
+  require(bf.data.size() == latent.size() && bf.data.front() == 1.f, "latent bf16 [1,C,T,H,W] converts to float32");
+  require(engine::read_latent(f16_4d).data.size() == latent.size(), "latent f16 [C,T,H,W] loads");
+
+  const fs::path batch2 = scratch.dir / "batch2.safetensors", rank3 = scratch.dir / "rank3.safetensors",
+                 chan16 = scratch.dir / "chan16.safetensors", odd = scratch.dir / "odd.safetensors";
+  write_raw_latent(batch2, h3::Dtype::f32, {2, 24, 1, 2, 2}, std::size_t(2) * 24 * 4);
+  write_raw_latent(rank3, h3::Dtype::f32, {24, 4, 6}, std::size_t(24) * 4 * 6);
+  write_raw_latent(chan16, h3::Dtype::f32, {16, 2, 4, 6}, std::size_t(16) * 2 * 4 * 6);
+  write_raw_latent(odd, h3::Dtype::f32, {24, 2, 3, 6}, std::size_t(24) * 2 * 3 * 6);
+  require(!check::error_of([&] { engine::read_latent(batch2); }).empty(), "latent batch > 1 is rejected");
+  require(!check::error_of([&] { engine::read_latent(rank3); }).empty(), "latent rank 3 is rejected");
+  require(!check::error_of([&] { engine::read_latent(scratch.dir / "missing.safetensors"); }).empty(), "missing latent file is rejected");
+
+  h3_inputs eff{};
+  h3m::CanvasState canvas;
+  h3m::load_init_latent(f32_5d, eff, canvas);
+  require(canvas.active && canvas.encoded.t == 2 && canvas.encoded.h == 4 && canvas.encoded.w == 6 &&
+              canvas.encoded.latent == latent && canvas.width == 96 && canvas.height == 64 &&
+              canvas.frames == h3::vae::Decoder::output_frames(2) && eff.width == 96 && eff.height == 64 &&
+              eff.frames == canvas.frames,
+          "init latent fills the canvas and the output size");
+  const auto load_error = [&](const fs::path& file, int width = 0, int height = 0, int frames = 0) {
+    h3_inputs in{};
+    in.width = width, in.height = height, in.frames = frames;
+    h3m::CanvasState c;
+    return check::error_of([&] { h3m::load_init_latent(file, in, c); });
+  };
+  require(load_error(f32_5d, 96, 64).empty() && load_error(f32_5d, 0, 0, canvas.frames).empty(), "matching size and frames pass");
+  require(load_error(f32_5d, 128, 64).find("init-latent") != std::string::npos, "a mismatched size is rejected");
+  require(load_error(f32_5d, 0, 0, 1).find("init-latent") != std::string::npos, "frames=1 against a 5-frame latent is rejected");
+  require(load_error(f32_5d, 0, 0, 22).find("init-latent") != std::string::npos, "a multi-frame mismatch (22) is rejected");
+  require(load_error(f32_5d, 0, 0, -1).find("init-latent") != std::string::npos, "negative frames are rejected");
+  require(load_error(chan16).find("channels") != std::string::npos, "16 channels are rejected");
+  require(load_error(odd).find("init-latent") != std::string::npos, "an odd latent height is rejected");
+
+  const std::string latent_arg = "init-latent=" + f32_5d.string();
+  require(check::error_of([&] { h3m::check_canvas_options(parse({latent_arg})); }).empty(), "init-latent alone passes");
+  require(check::error_of([&] { h3m::check_canvas_options(parse({latent_arg, "denoise=0.8"})); }).empty(),
+          "init-latent allows --denoise < 1.0");
+  require(check::error_of([&] { h3m::check_canvas_options(parse({latent_arg, "canvas=c.png"})); }).find("canvas") != std::string::npos,
+          "init-latent + canvas is rejected");
+  require(check::error_of([&] { h3m::check_canvas_options(parse({latent_arg, "mask=m.png"})); }).find("mask") != std::string::npos,
+          "init-latent + mask is rejected");
+  require(check::error_of([&] { h3m::check_canvas_options(parse({latent_arg, "facefix=on"})); }).find("facefix") != std::string::npos,
+          "init-latent + facefix is rejected");
+  require(!check::error_of([&] { h3m::check_canvas_options(parse({"init-latent=" + (scratch.dir / "nope.safetensors").string()})); }).empty(),
+          "a missing init latent file is rejected");
+
+  model::Options a, b;
+  a.checkpoint = b.checkpoint = "base.safetensors";
+  b.init_latent = "x.safetensors", b.is_skip_decode = true;
+  const gpu::Precision w8a8{.weights = linear::Format::int8, .linear = linear::Path::base};
+  const std::vector<lora::File> no_loras;
+  require(!model::needs_weight_reload(true, a, b, w8a8, w8a8, no_loras, no_loras),
+          "init-latent and skip-decode are per-render and never reload weights");
+}
+
 }
 
 int main() {
   return check::run("engine_options", [] {
     sampler_tests::run();
     capability_tests::run();
+    test_init_latent_and_skip_decode();
     const fs::path preset = fs::path(__FILE__).parent_path() / "../../presets/default.txt";
     const model::Options base{}, loaded = parse({"preset=" + preset.string()});
     require(loaded.checkpoint == "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors", "preset checkpoint");

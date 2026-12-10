@@ -76,6 +76,7 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
                  std::size_t need_bytes, std::size_t headroom_bytes, const char* reason = "ensure_vram");
 
 void check_canvas_options(const model::Options& opts);
+void load_init_latent(const std::filesystem::path& file, h3_inputs& eff, CanvasState& canvas);
 void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack, h3_inputs& eff, CanvasState& canvas,
                     engine::inpaint::CanvasMedia& cm);
 void encode_canvas(const model::Options& opts, model::Model& model, engine::Codecs& codecs, const engine::Geometry& g,

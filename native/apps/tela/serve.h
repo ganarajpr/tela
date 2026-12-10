@@ -57,6 +57,7 @@ struct RenderResult {
   int height = 0;
   int audio_samples = 0;
   int audio_rate = 0;
+  int latent_c = 0, latent_t = 0, latent_h = 0, latent_w = 0;
 };
 
 using ProgressFn = std::function<void(int)>;

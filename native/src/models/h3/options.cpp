@@ -315,6 +315,10 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     options.pack.keyframe_until = ku;
   } else if (key == "canvas") {
     set_opt_path(options.canvas, key, value);
+  } else if (key == "init-latent") {
+    set_opt_path(options.init_latent, key, value);
+  } else if (key == "skip-decode") {
+    options.is_skip_decode = toggle(key, value);
   } else if (key == "mask") {
     options.mask = engine::inpaint::parse_mask_spec(key, value);
   } else if (key == "denoise") {
@@ -437,6 +441,8 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"pins", K::text, H::allow},
       {"keyframe-until", K::number, H::allow},
       {"canvas", K::media_input, H::upload_only, R::edit_canvas},
+      {"init-latent", K::host_path, H::deny},
+      {"skip-decode", K::flag, H::deny},
       {"mask", K::media_input, H::upload_only, R::edit_mask},
       {"denoise", K::number, H::allow},
       {"diff-diffusion", K::text, H::allow},

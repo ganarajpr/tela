@@ -2,6 +2,7 @@
 
 #include "core/os.h"
 #include "core/parse.h"
+#include "core/safetensors.h"
 
 #include <algorithm>
 #include <array>
@@ -520,6 +521,59 @@ void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::pa
   const bool ok = fp != nullptr && std::fwrite(png.data(), 1, png.size(), fp) == png.size();
   const bool closed = fp == nullptr || std::fclose(fp) == 0;
   if (!ok || !closed) fail("cannot write " + path.string());
+}
+
+Latent read_latent(const fs::path& file) {
+  check_file(file, "latent");
+  const Safetensors st(file);
+  if (!st.has("video")) fail(file.string() + ": no 'video' tensor");
+  const TensorView& view = st.at("video");
+  if (!is_float_dtype(view.dtype)) fail(file.string() + ": 'video' must be float32, float16 or bfloat16");
+  const std::size_t rank = view.shape.size();
+  if (rank != 4 && !(rank == 5 && view.shape[0] == 1))
+    fail(file.string() + ": 'video' must have shape [1, C, T, H, W] or [C, T, H, W], got " + format_shape(view.shape));
+  const std::int64_t* dims = view.shape.data() + (rank - 4);
+  std::size_t count = 1;
+  for (int i = 0; i < 4; ++i) {
+    if (dims[i] <= 0 || dims[i] > 0x7FFFFFFF) fail(file.string() + ": 'video' has a bad dimension in " + format_shape(view.shape));
+    count *= std::size_t(dims[i]);
+  }
+  Latent out;
+  out.c = int(dims[0]), out.t = int(dims[1]), out.h = int(dims[2]), out.w = int(dims[3]);
+  out.data = read_as<float>(st, "video");
+  if (out.data.size() != count) fail(file.string() + ": 'video' element count does not match its shape");
+  return out;
+}
+
+void write_latent(const fs::path& file, std::span<const float> data, int c, int t, int h, int w) {
+  if (c <= 0 || t <= 0 || h <= 0 || w <= 0 || data.size() != std::size_t(c) * t * h * w)
+    fail("latent has " + std::to_string(data.size()) + " floats, not [1, " + std::to_string(c) + ", " + std::to_string(t) +
+         ", " + std::to_string(h) + ", " + std::to_string(w) + "]");
+  if (file.has_parent_path()) fs::create_directories(file.parent_path());
+  const TensorView view{Dtype::f32, {1, c, t, h, w}, reinterpret_cast<const std::byte*>(data.data()),
+                        data.size() * sizeof(float)};
+  const std::pair<std::string, TensorView> tensors[] = {{"video", view}};
+  write_safetensors(file, tensors);
+}
+
+void write_pcm(const fs::path& file, std::span<const float> interleaved_stereo) {
+  if (file.has_parent_path()) fs::create_directories(file.parent_path());
+  const fs::path tmp = fs::path(file).concat(".tmp");
+  const std::size_t bytes = interleaved_stereo.size() * sizeof(float);
+  std::FILE* fp = os::open_file_write(tmp);
+  bool ok = fp != nullptr && std::fwrite(interleaved_stereo.data(), 1, bytes, fp) == bytes;
+  try {
+    if (ok) os::sync_file(fp, tmp);
+  } catch (...) {
+    ok = false;
+  }
+  const bool closed = fp == nullptr || std::fclose(fp) == 0;
+  if (!ok || !closed) {
+    std::error_code ec;
+    fs::remove(tmp, ec);
+    fail("cannot write " + file.string());
+  }
+  os::atomic_replace(tmp, file);
 }
 
 void check_file(const fs::path& file, const char* what) {

@@ -11,6 +11,7 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <barrier>
 #include <chrono>
@@ -940,6 +941,75 @@ void test_status_cancel_and_legacy_sidecars() {
   server.stop();
 }
 
+void test_latent_handoff_render_fields() {
+  TempDir tmp("tela_latent_handoff");
+  std::mutex spec_mu;
+  cli::RenderSpec seen;
+
+  cli::RenderBackend backend;
+  backend.default_model = "default_h3.safetensors";
+  backend.work_dir = tmp.dir / "work";
+  backend.api_key = "sk-tela-secret-key-123";
+  backend.allow_legacy_render = true;
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    {
+      std::lock_guard<std::mutex> lk(spec_mu);
+      seen = spec;
+    }
+    cli::RenderResult rr{spec.out, 2.0, 1.0, 0.2, 0.1, 0.0, 0.5, 0.0, 0.0, false, 121, 96, 64, 48000, 48000};
+    rr.latent_c = 24, rr.latent_t = 2, rr.latent_h = 4, rr.latent_w = 6;
+    return rr;
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  httplib::Client cli_http("127.0.0.1", server.port());
+  const httplib::Headers auth{{"Authorization", "Bearer sk-tela-secret-key-123"}};
+  const std::string latent_in = (tmp.dir / "pass1.safetensors").string(), latent_out = (tmp.dir / "pass2.safetensors").string();
+  const auto has_option = [&](std::string_view opt) {
+    std::lock_guard<std::mutex> lk(spec_mu);
+    return std::find(seen.options.begin(), seen.options.end(), opt) != seen.options.end();
+  };
+
+  const nlohmann::json handoff = {{"prompt", "x"}, {"init_latent", latent_in}, {"latent_out", latent_out}, {"skip_decode", true},
+                                  {"options", {"window-frames=17", "window-overlap=5", "window-blend=average",
+                                               "knots=0.8,0", "pih3-f1-audio=on", "audio=none"}}};
+  const auto ok = cli_http.Post("/render", auth, handoff.dump(), "application/json");
+  require(ok && ok->status == 200, "POST /render accepts a latent-only handoff without 'out': " + (ok ? ok->body : ""));
+  const nlohmann::json oj = nlohmann::json::parse(ok->body);
+  require(oj["ok"] == true && oj["latent_out"] == latent_out && oj["latent_shape"] == nlohmann::json::array({1, 24, 2, 4, 6}),
+          "the response reports latent_shape and latent_out: " + ok->body);
+  {
+    std::lock_guard<std::mutex> lk(spec_mu);
+    require(seen.out.empty() && seen.latent_out == latent_out, "the backend sees an empty out and latent_out");
+  }
+  for (const char* opt : {"init-latent=", "skip-decode=on", "window-frames=17", "window-overlap=5", "window-blend=average",
+                          "knots=0.8,0", "pih3-f1-audio=on", "audio=none"}) {
+    const std::string want = std::string(opt) == "init-latent=" ? "init-latent=" + latent_in : std::string(opt);
+    require(has_option(want), "POST /render passes " + want + " through as an engine option");
+  }
+
+  const nlohmann::json no_out = {{"prompt", "x"}, {"skip_decode", true}};
+  const auto r_no_out = cli_http.Post("/render", auth, no_out.dump(), "application/json");
+  require(r_no_out && r_no_out->status == 400, "skip_decode without out or latent_out is rejected");
+  const nlohmann::json no_skip = {{"prompt", "x"}, {"latent_out", latent_out}};
+  const auto r_no_skip = cli_http.Post("/render", auth, no_skip.dump(), "application/json");
+  require(r_no_skip && r_no_skip->status == 400, "latent_out without skip_decode still needs out");
+  const nlohmann::json with_out = {{"prompt", "x"}, {"out", (tmp.dir / "o.mp4").string()}, {"latent_out", latent_out}};
+  const auto r_with_out = cli_http.Post("/render", auth, with_out.dump(), "application/json");
+  require(r_with_out && r_with_out->status == 200, "latent_out alongside out is accepted");
+
+  for (const char* key : {"init_latent", "latent_out", "skip_decode"}) {
+    const nlohmann::json body = {{"prompt", "x"}, {key, std::string(key) == "skip_decode" ? nlohmann::json(true) : nlohmann::json("/tmp/pwn")}};
+    for (const char* endpoint : {"/v1/videos", "/v1/images/generations"}) {
+      const auto r = cli_http.Post(endpoint, auth, body.dump(), "application/json");
+      require(r && r->status == 400, std::string(endpoint) + " rejects " + key + " over HTTP upload: " + (r ? r->body : ""));
+      assert_openai_error_envelope(400, r->body, "invalid_request_error", key);
+    }
+  }
+  server.stop();
+}
+
 }
 
 int main() {
@@ -951,5 +1021,6 @@ int main() {
     test_http_smuggling_fail_closed();
     test_prod_lifecycle_and_tsan_concurrency();
     test_status_cancel_and_legacy_sidecars();
+    test_latent_handoff_render_fields();
   });
 }

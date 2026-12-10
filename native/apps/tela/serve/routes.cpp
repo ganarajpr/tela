@@ -592,16 +592,23 @@ void handle_legacy_render(serve_detail::ServerCore& s, const httplib::Request& r
     ScopedTempFiles temps;
     const MediaResolver resolver = make_resolver(s, temps, true);
     parse_spec_json(parse_json_object(req.body), spec, SpecPolicy::local_fs, nullptr, &resolver, true);
-    if (spec.out.empty()) throw BadRequest("missing required string field 'out'", "out");
+    const bool latent_only = wants_skip_decode(spec) && !spec.latent_out.empty();
+    if (spec.out.empty() && !latent_only)
+      throw BadRequest("missing required string field 'out' (optional only with skip_decode and latent_out)", "out");
     validate_spec_geometry(spec);
     if (!s.backend.render) throw std::runtime_error("render backend not configured");
     const RenderResult rr = s.backend.render(spec, {});
     s.renders.fetch_add(1, std::memory_order_relaxed);
-    send_json(res, 200, {{"ok", true}, {"out", rr.out}, {"frames", rr.frames}, {"width", rr.width}, {"height", rr.height},
+    nlohmann::json body = {{"ok", true}, {"out", rr.out}, {"frames", rr.frames}, {"width", rr.width}, {"height", rr.height},
                          {"wall_ms", rr.wall_ms}, {"dit_ms", rr.dit_ms}, {"encode_ms", rr.encode_ms},
                          {"decode_ms", rr.decode_ms}, {"io_ms", rr.io_ms}, {"cache_hit", rr.cache_hit},
                          {"audio_samples", rr.audio_samples}, {"audio_rate", rr.audio_rate},
-                         {"last_frame_out", spec.last_frame_out}, {"audio_pcm_out", spec.audio_pcm_out}});
+                         {"last_frame_out", spec.last_frame_out}, {"audio_pcm_out", spec.audio_pcm_out}};
+    if (rr.latent_c > 0) {
+      body["latent_shape"] = {1, rr.latent_c, rr.latent_t, rr.latent_h, rr.latent_w};
+      if (!spec.latent_out.empty()) body["latent_out"] = spec.latent_out;
+    }
+    send_json(res, 200, body);
   } catch (const BadRequest& e) {
     send_json(res, e.status, {{"ok", false}, {"error", e.what()}});
   } catch (const std::exception& e) {

@@ -16,6 +16,7 @@
 #include <future>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -30,7 +31,7 @@ struct RenderCli {
   RenderSpec spec;
   RefBundle refs;
   std::vector<fs::path> batch_guides;
-  fs::path output;
+  fs::path output, save_latent, save_audio_pcm;
   std::string request, name, shots;
   bool has_prompt = false;
   bool has_name = false;
@@ -149,6 +150,10 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       }
     } else if (norm == "output") {
       cli.output = cur.need(key, eq);
+    } else if (norm == "save-latent") {
+      cli.save_latent = cur.need(key, eq);
+    } else if (norm == "save-audio-pcm") {
+      cli.save_audio_pcm = cur.need(key, eq);
     } else if (norm == "name") {
       cli.name = cur.need(key, eq);
       cli.has_name = true;
@@ -195,6 +200,9 @@ RenderCli parse_args(const std::vector<std::string>& args) {
   if (!cli.request.empty() && cli.output.empty()) usage("--request requires -o <latent.safetensors>");
   if (!cli.shots.empty() && !cli.batch_guides.empty()) usage("--shots cannot be combined with --guides");
   if (!cli.shots.empty() && !cli.request.empty()) usage("--shots cannot be combined with --request");
+  if ((!cli.save_latent.empty() || !cli.save_audio_pcm.empty()) &&
+      (!cli.shots.empty() || !cli.batch_guides.empty() || !cli.request.empty()))
+    usage("--save-latent and --save-audio-pcm need a single render (no --shots, --guides or --request)");
   if (cli.spec.frames > 0 && cli.spec.seconds) usage("--frames and --seconds cannot both be set");
   if (cli.spec.seed == 0) cli.spec.seed = random_seed();
   return cli;
@@ -425,6 +433,23 @@ OwnedOutput copy_output(const h3_outputs& out) {
   return owned;
 }
 
+void save_sidecars(const RenderCli& cli, const h3_outputs& out, const Engine& engine) {
+  if (!cli.save_latent.empty()) {
+    h3_output_spec spec{};
+    h3_get_output_spec(engine.handle, &spec);
+    if (!out.latent || spec.latent_c <= 0 || spec.latent_t <= 0 || spec.latent_h <= 0 || spec.latent_w <= 0)
+      throw std::runtime_error("the render returned no latent to --save-latent");
+    engine::write_latent(cli.save_latent, std::span<const float>(out.latent, out.latent_floats), spec.latent_c,
+                         spec.latent_t, spec.latent_h, spec.latent_w);
+    log("saved", cli.save_latent.string());
+  }
+  if (!cli.save_audio_pcm.empty()) {
+    if (!out.audio || out.audio_samples <= 0) throw std::runtime_error("the render returned no audio to --save-audio-pcm");
+    engine::write_pcm(cli.save_audio_pcm, std::span<const float>(out.audio, std::size_t(out.audio_samples) * 2));
+    log("saved", cli.save_audio_pcm.string());
+  }
+}
+
 std::string asset_stem(std::string_view spec) {
   const std::size_t sep = spec.find_last_of("/\\");
   const std::size_t base_start = (sep == std::string_view::npos) ? 0 : sep + 1;
@@ -555,6 +580,11 @@ void run_clips(const RenderCli& cli) {
       h3_get_output_spec(engine.handle, &out_meta);
       const double fps = out_meta.fps > 0.f ? double(out_meta.fps) : 24.0;
       flush_write();
+      save_sidecars(cli, out, engine);
+      if (!out.frames) {
+        if (!cli.output.empty()) log("skipped", "no decoded frames (--skip-decode on): not writing " + cli.output.string());
+        continue;
+      }
       const output_name::Fields post_fields = make_fields(i, meta, out.width, out.height, out.frame_count);
       auto reserved = std::make_shared<output_name::ReservedPath>(output_name::reserve(out_spec, post_fields));
       const fs::path dst = reserved->path();

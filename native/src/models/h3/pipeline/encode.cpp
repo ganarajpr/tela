@@ -365,14 +365,14 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
                     ? pack_pcrg(*src_encoded, s.eff, s.geometry, pack_opts)
                     : (cond.gazes ? pack_gaze(*src_encoded, *cond.gazes, cond.gaze_ms, s.eff, s.geometry, pack_opts)
                                   : engine::pack(*src_encoded, s.eff, s.eff_pack));
-    s.request.dwd_adapter = opts.dwd_adapter;
+    s.request.dwd_adapter = opts.is_skip_decode ? std::filesystem::path{} : opts.dwd_adapter;
     out.pack_ms = since_ms(mark);
     return;
   }
 
   const std::vector<engine::Prompt> win_prompts = window_prompts(opts, model, codecs, s, stream, out);
   s.wpacked = engine::pack_windows(*src_encoded, s.eff, s.eff_pack, s.wplan, opts.is_window_rope_global, win_prompts);
-  s.wpacked.base_request.dwd_adapter = opts.dwd_adapter;
+  s.wpacked.base_request.dwd_adapter = opts.is_skip_decode ? std::filesystem::path{} : opts.dwd_adapter;
   const int steps = std::max(1, int(s.wpacked.base_request.sigmas.size()) - 1);
   s.window_schedule = engine::resolve_window_schedule(opts.window_blend, steps, cond.has_guide);
   const std::string blend_label = format_window_blend(opts.window_blend);
@@ -521,13 +521,14 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
 
 void run_conditioning_and_pack(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                engine::Cache& cache, cudaStream_t stream, RenderState& s, engine::RenderResult& out) {
-  const bool need_video_enc = !s.geometry.sheets.empty() || s.geometry.has_guides() || s.geometry.has_keyframes() || s.canvas.active;
+  const bool need_video_enc = !s.geometry.sheets.empty() || s.geometry.has_guides() || s.geometry.has_keyframes() ||
+                              (s.canvas.active && s.canvas.encoded.latent.empty());
   const bool use_dwd = !opts.dwd_adapter.empty();
-  const bool need_image_dec = !use_dwd && s.geometry.video_t == 1 && !opts.image_vae.empty();
+  const bool need_image_dec = !opts.is_skip_decode && !use_dwd && s.geometry.video_t == 1 && !opts.image_vae.empty();
   const bool need_audio = s.geometry.has_any_audio() ||
                           (s.eff_pack.audio_mode == engine::AudioMode::generate && s.geometry.audio_t > 0) ||
                           (s.geometry.is_remake && s.geometry.audio_t > 0 && s.geometry.target_audio_samples > 0);
-  codecs.check_required(need_video_enc, !use_dwd && !need_image_dec, need_image_dec, need_audio);
+  codecs.check_required(need_video_enc, !opts.is_skip_decode && !use_dwd && !need_image_dec, need_image_dec, need_audio);
 
   ScopeGuard finish_codecs{[&] { codecs.finish_encode(); }};
   const bool text_is_w4 = opts.text_precision == text_encoder::WeightPrecision::int4 ||
