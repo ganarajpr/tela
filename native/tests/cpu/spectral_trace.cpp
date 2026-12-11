@@ -223,6 +223,21 @@ void test_growth() {
   check::require(last.next_h == 64 && last.next_w == 112 && last.grow, "t_next<=0 goes to full");
   const GrowthDecision at_full = choose_next_size(calib, low, t_cur, 0.0, delta, 64, 112, 64, 112, 4, 3, true);
   check::require(!at_full.grow, "already full does not grow");
+
+  const auto prior_mode = [&](int ring) { return std::exp(calib.m_omega[ring] - calib.sigma_omega[ring] * calib.sigma_omega[ring]); };
+  const double t_hi = 0.97, t_lo = 0.8;
+  check::require(prior_mode(16 / 2) < noise_floor(t_hi, delta), "setup: the prior is below the floor at t_next=0.97");
+  const GrowthDecision pure_noise_hi = choose_next_size(calib, high, 1.0, t_hi, delta, 16, 28, 64, 112, 4, 3, false);
+  check::require(!pure_noise_hi.grow && pure_noise_hi.next_h == 16 && pure_noise_hi.next_w == 28,
+                 "t_cur=1 with a high t_next stays at the current size");
+  check::require(prior_mode(16 / 2) >= noise_floor(t_lo, delta) && prior_mode(18 / 2) < noise_floor(t_lo, delta),
+                 "setup: the prior crosses the floor at side 18 for t_next=0.8");
+  const GrowthDecision pure_noise_lo = choose_next_size(calib, high, 1.0, t_lo, delta, 16, 28, 64, 112, 4, 3, false);
+  check::require(pure_noise_lo.grow && pure_noise_lo.next_side == 18 && pure_noise_lo.next_side < 64,
+                 "t_cur=1 with a lower t_next grows to the intermediate side the prior picks");
+  const GrowthDecision empty_stats = choose_next_size(calib, RingStats{}, 0.95, 0.90, delta, 16, 28, 64, 112, 4, 3, false);
+  check::require(!empty_stats.grow && empty_stats.next_side == 16, "empty stats fall back to the prior, not to full");
+  require_near(empty_stats.nyquist_power, prior_mode(16 / 2), 1e-12, "empty stats report the prior mode");
 }
 
 nlohmann::json calib_json() {

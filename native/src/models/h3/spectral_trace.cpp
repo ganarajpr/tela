@@ -187,6 +187,16 @@ bool target_in_range(const Calib& calib, int target_ring) {
   return target_ring >= 0 && t < calib.m_omega.size() && t < calib.sigma_omega.size() && t < calib.ell.size();
 }
 
+PowerEstimate prior_ring_power(const Calib& calib, int target_ring) {
+  if (!target_in_range(calib, target_ring)) return {};
+  PowerEstimate out;
+  out.mu = calib.m_omega[target_ring];
+  out.eta = calib.sigma_omega[target_ring];
+  out.mode = std::exp(out.mu - out.eta * out.eta);
+  out.valid = true;
+  return out;
+}
+
 struct Item {
   int step = 0;
   int h = 0;
@@ -411,7 +421,8 @@ GrowthDecision choose_next_size(const Calib& calib, const RingStats& stats, doub
   out.floor_val = noise_floor(t_next, delta);
   int chosen = 0;
   for (int m = cur_side; m <= calib.full_side; m += calib.delta_step) {
-    const PowerEstimate est = estimate_ring_power(calib, stats, t_cur, cur_side, m / 2, channels, frames);
+    PowerEstimate est = estimate_ring_power(calib, stats, t_cur, cur_side, m / 2, channels, frames);
+    if (!est.valid) est = prior_ring_power(calib, m / 2);
     if (est.valid) out.nyquist_power = est.mode;
     if (est.valid && est.mode < out.floor_val) {
       chosen = m;

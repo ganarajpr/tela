@@ -514,17 +514,25 @@ class ComfyVae:
 
     def decode(self, z: np.ndarray) -> Any:
         lat = self.torch.from_numpy(_as_cthw(z)[None].astype(np.float32))
-        return self.vae.decode(lat)  # (B, T, H, W, 3) in [0, 1]
+        with self.torch.no_grad():
+            out = self.vae.decode(lat)
+        return out[0] if out.ndim == 5 else out  # (T, H, W, 3) in [0, 1]
 
     def encode(self, px: Any) -> np.ndarray:
-        return self.vae.encode(px)[0].float().cpu().numpy()  # (C, T, h, w)
+        if px.ndim == 5 and px.shape[0] == 1:
+            px = px[0]
+        with self.torch.no_grad():
+            z = self.vae.encode(px)  # comfy crops dims (1, 2): needs 4D (T, H, W, 3)
+        if z.ndim == 5:
+            z = z[0]
+        return z.float().cpu().numpy()  # (C, T, h, w)
 
     def area_down(self, px: Any, h_px: int, w_px: int) -> Any:
-        t = self.torch
-        x = px.permute(0, 1, 4, 2, 3).reshape(-1, px.shape[-1], px.shape[2], px.shape[3])
-        x = t.nn.functional.interpolate(x, size=(h_px, w_px), mode="area")
-        b, f = px.shape[0], px.shape[1]
-        return x.reshape(b, f, -1, h_px, w_px).permute(0, 1, 3, 4, 2).contiguous()
+        if px.ndim == 5 and px.shape[0] == 1:
+            px = px[0]
+        with self.torch.no_grad():
+            x = self.torch.nn.functional.interpolate(px.permute(0, 3, 1, 2), size=(h_px, w_px), mode="area")
+            return x.permute(0, 2, 3, 1).contiguous()  # (T, h_px, w_px, 3)
 
 
 def load_latent_file(path: Path) -> np.ndarray:
@@ -549,7 +557,7 @@ def encode_video_file(vae: ComfyVae, path: Path, frames: int, hw_px: tuple[int, 
         imgs.append(rgb.astype(np.float32) / 255.0)
     if not imgs:
         raise SystemExit(f"could not read frames from {path}")
-    return vae.encode(vae.torch.from_numpy(np.stack(imgs))[None])
+    return vae.encode(vae.torch.from_numpy(np.stack(imgs)))
 
 
 def run_comfyui(args: argparse.Namespace) -> list[dict[str, np.ndarray]]:

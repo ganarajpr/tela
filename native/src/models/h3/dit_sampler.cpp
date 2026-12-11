@@ -1253,7 +1253,8 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       std::pair<int, int> next{coarse_run->h, coarse_run->w};
       if (step + 1 < steps) {
         const bool online = coarse_run->plan.config.mode == spectral::Mode::online && step + 2 < steps;
-        const spectral::RingStats stats = online ? observe_rings(b, *coarse_run, stream) : spectral::RingStats{};
+        const bool observed = online && coarse_run->video_sigma < 1.0f;
+        const spectral::RingStats stats = observed ? observe_rings(b, *coarse_run, stream) : spectral::RingStats{};
         next = spectral::next_size(coarse_run->plan, step, coarse_run->video_sigma, coarse_run->h, coarse_run->w,
                                    online ? &stats : nullptr);
       }
