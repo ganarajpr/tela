@@ -660,7 +660,7 @@ __global__ void __launch_bounds__(warps * 32)
     spark_even_pack_kernel(QkvChunkView src, const __nv_bfloat16* q_norm, const __nv_bfloat16* k_norm,
                            const __nv_bfloat16* rope, float eps, int start_row, int count, int queries, int heads,
                            int total_heads, int head_offset, const std::int32_t* sample_slot,
-                           const float* v_peak_lagged, std::int8_t* q_eng, float* q_scale_eng,
+                           const float* v_peak_lagged, float v_headroom, std::int8_t* q_eng, float* q_scale_eng,
                            __nv_bfloat16* q_samples_bf16, std::int8_t* k_eng, float* k_scale_eng,
                            std::int8_t* v_eng, float* v_peak_next) {
   __shared__ float v_smem[4][head_dim];
@@ -670,10 +670,10 @@ __global__ void __launch_bounds__(warps * 32)
   const std::size_t tail_rh = std::size_t(count) * total_heads;
   const std::int8_t* tail_base = reinterpret_cast<const std::int8_t*>(src.q);
   const float4 vp = *reinterpret_cast<const float4*>(v_peak_lagged + h * head_dim + 4 * lane);
-  const float inv0 = 127.f / fmaxf(vp.x * k_v_headroom, 1e-6f);
-  const float inv1 = 127.f / fmaxf(vp.y * k_v_headroom, 1e-6f);
-  const float inv2 = 127.f / fmaxf(vp.z * k_v_headroom, 1e-6f);
-  const float inv3 = 127.f / fmaxf(vp.w * k_v_headroom, 1e-6f);
+  const float inv0 = 127.f / fmaxf(vp.x * v_headroom, 1e-6f);
+  const float inv1 = 127.f / fmaxf(vp.y * v_headroom, 1e-6f);
+  const float inv2 = 127.f / fmaxf(vp.z * v_headroom, 1e-6f);
+  const float inv3 = 127.f / fmaxf(vp.w * v_headroom, 1e-6f);
   float top[4] = {0.f, 0.f, 0.f, 0.f};
 
   for (int i = warp; i < len; i += warps) {
@@ -835,7 +835,7 @@ void launch_spark_consume(const SparkCtx& ctx, const QkvChunkView& src, int star
       spark_even_pack_kernel<decltype(fp8)::value, is_tail><<<grid, warps * 32, 0, stream>>>(
           src, is_tail ? nullptr : ctx.q_norm, is_tail ? nullptr : ctx.k_norm, is_tail ? nullptr : ctx.rope,
           is_tail ? 0.f : ctx.eps, start_row, count, ctx.dims.queries, ctx.dims.heads, ctx.total_heads,
-          ctx.head_offset, ctx.sample_slot, ctx.lagged_v_peak, ctx.q_eng, ctx.q_scale_eng, ctx.q_samples_bf16,
+          ctx.head_offset, ctx.sample_slot, ctx.lagged_v_peak, ctx.v_headroom, ctx.q_eng, ctx.q_scale_eng, ctx.q_samples_bf16,
           ctx.k_eng, ctx.k_scale_eng, ctx.v_eng, ctx.v_peak_next);
     }
   });
@@ -985,7 +985,8 @@ SparkCtx spark_begin(Path path, int rows, int queries, int heads, int video_toke
   const int eff_total = total_heads > 0 ? total_heads : heads;
   SparkCtx ctx{
       .path = path, .is_fp8_v = (path == Path::mma_fp8 || path == Path::mma_fp4) && ptx::device_has_fp8(),
-      .odd_cached = odd_cached, .has_lagged = has_lagged, .total_heads = eff_total, .head_offset = head_offset,
+      .odd_cached = odd_cached, .has_lagged = has_lagged,
+      .v_headroom = has_lagged ? k_v_headroom : k_v_headroom_cold, .total_heads = eff_total, .head_offset = head_offset,
       .dims = dims, .b = spark::carve(workspace, dims), .workspace = workspace, .order = order, .q_samples = q_samples,
       .sample_slot = sample_slot, .sample_count = sample_count, .query_perm = query_perm, .key_perm = key_perm,
       .q_norm = q_norm, .k_norm = k_norm, .rope = rope, .eps = eps,
@@ -1041,7 +1042,7 @@ void spark_consume_chunk(const SparkCtx& ctx, const QkvChunkView& qkv, int chunk
     CUDA_CHECK(cudaGetLastError());
     chunk0_k_reduce_kernel<<<ctx.dims.heads, head_dim, 0, stream>>>(
         ctx.b.pool_mean, n_tiles, chunk_len, ctx.lagged_k_mean,
-        ctx.odd_cached ? ctx.b.v_scale : nullptr, ctx.lagged_v_peak, 127.0f, 2.0f);
+        ctx.odd_cached ? ctx.b.v_scale : nullptr, ctx.lagged_v_peak, 127.0f, k_v_headroom_cold);
     CUDA_CHECK(cudaGetLastError());
     if (ctx.odd_cached) {
       CUDA_CHECK(cudaMemcpyAsync(ctx.b.k_mean, ctx.lagged_k_mean, std::size_t(ctx.dims.heads) * head_dim * sizeof(float),
@@ -1078,7 +1079,7 @@ void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t 
     CUDA_CHECK(cudaGetLastError());
   } else {
     init_stats_from_lagged_kernel<<<ctx.dims.heads, head_dim, 0, stream>>>(
-        ctx.lagged_k_mean, ctx.lagged_v_peak, ctx.b.k_mean, ctx.b.v_scale, 127.0f, k_v_headroom);
+        ctx.lagged_k_mean, ctx.lagged_v_peak, ctx.b.k_mean, ctx.b.v_scale, 127.0f, ctx.v_headroom);
     CUDA_CHECK(cudaGetLastError());
     spark_even_gather_q_kernel<<<tile_grid, threads, 0, stream>>>(
         ctx.q_eng, ctx.q_scale_eng, ctx.query_perm, ctx.order, ctx.dims, ctx.b);

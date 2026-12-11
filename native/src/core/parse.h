@@ -108,6 +108,23 @@ inline void set_opt_path(std::filesystem::path& target, std::string_view key, st
   else set_path(target, key, value);
 }
 
+struct PathFrames {
+  std::string_view path;
+  int frames = 0;
+  bool has_frames = false;
+};
+
+inline PathFrames split_path_frames(std::string_view value) noexcept {
+  const std::size_t colon = value.rfind(':');
+  if (colon == std::string_view::npos || colon <= 1 || colon + 1 >= value.size()) return {value, 0, false};
+  const std::string_view digits = value.substr(colon + 1);
+  if (digits.size() > 9 || !std::all_of(digits.begin(), digits.end(), [](char c) { return c >= '0' && c <= '9'; }))
+    return {value, 0, false};
+  int frames = 0;
+  std::from_chars(digits.data(), digits.data() + digits.size(), frames);
+  return {value.substr(0, colon), frames, true};
+}
+
 struct OptionPair {
   std::string key;
   std::string_view value;

@@ -898,8 +898,10 @@ void test_status_cancel_and_legacy_sidecars() {
               sj["block"] == 10 && sj["blocks"] == 50 && sj["pct"] == 40,
           "GET /status reports the live render status: " + status->body);
   require(sj.contains("capabilities") && sj["capabilities"]["pih3_f1_audio"] == true &&
-              sj["capabilities"]["pih3_video_mlp"] == true && sj["capabilities"]["dwd_rgb_fold"] == true,
-          "GET /status advertises pih3_f1_audio, pih3_video_mlp and dwd_rgb_fold capabilities: " + status->body);
+              sj["capabilities"]["pih3_video_mlp"] == true && sj["capabilities"]["dwd_rgb_fold"] == true &&
+              sj["capabilities"]["motion_context"] == true && sj["capabilities"]["pih3_split_b46"] == true &&
+              sj["capabilities"]["x0_context"] == true,
+          "GET /status advertises pih3_f1_audio, pih3_video_mlp, dwd_rgb_fold, motion_context, pih3_split_b46 and x0_context capabilities: " + status->body);
   const auto status_post = cli_http.Post("/status", auth, "", "application/json");
   require(status_post && status_post->status == 405 && status_post->get_header_value("Allow") == "GET",
           "POST /status is 405 with Allow: GET");
@@ -1042,8 +1044,30 @@ void test_latent_handoff_render_fields() {
 
 }
 
+void test_split_b46_lora_local_path() {
+  const std::string win = R"(C:\Users\user\ComfyUI-Shared\models\loras\pi-H3\minimax_pi_h3_1_5_4step_fl2va_pruned_rank_64_fp16.safetensors)";
+  const std::string rel = "pi-H3/minimax_pi_h3_1_5_4step_fl2va_pruned_rank_64_fp16.safetensors";
+  const auto apply = [](const std::string& value, bool allow_local) {
+    cli::RenderSpec spec;
+    cli::MediaResolver res;
+    res.allow_local_paths = allow_local;
+    cli::apply_spec_field(spec, "pih3_split_b46_lora", value, cli::SpecPolicy::http_upload, nullptr, &res);
+    return spec;
+  };
+  for (const std::string& path : {win, rel}) {
+    const cli::RenderSpec ok = apply(path, true);
+    require(std::find(ok.options.begin(), ok.options.end(), "pih3-split-b46-lora=" + path) != ok.options.end(),
+            "pih3-split-b46-lora keeps a path with separators when local paths are allowed: " + path);
+    require(!check::error_of([&] { apply(path, false); }).empty(),
+            "pih3-split-b46-lora rejects a path with separators when local paths are off: " + path);
+  }
+  require(apply("kijai_1_5.safetensors", false).options.size() == 1, "a bare pih3-split-b46-lora name is always accepted");
+  require(!check::error_of([&] { apply("", true); }).empty(), "an empty pih3-split-b46-lora is rejected");
+}
+
 int main() {
   return check::run("engine_serve", [] {
+    test_split_b46_lora_local_path();
     test_option_schema_completeness();
     test_openai_error_envelope_and_wire_http();
     test_openai_images_generations_and_edits();

@@ -24,7 +24,7 @@ inline std::string usage_text() {
       "                   [--sampler <lcm|euler|piflow|res_multistep|er_sde|euler_ancestral|dpmpp_2m|dpmpp_2m_sde|dpmpp_3m_sde>] [--steps <n>] [--knots <csv>] [--cfg <float>] [--shift <vid/aud>]\n"
       "                   [--audio forced|generate|none|<path>]\n"
       "                   [--lora none|file[:s[:fold|branch|ref]]]\n"
-      "                   [--quant <part>=<type> ...] [--text-encoder <file>] [--dwd-adapter <path>] [--pih3-f1-audio off|on|<donor>] [--pih3-video-mlp on|off] [--dwd-rgb-fold off|<contrast>,<lift>,<sat>] [--image-vae auto|off|<path>]\n"
+      "                   [--quant <part>=<type> ...] [--text-encoder <file>] [--dwd-adapter <path>] [--pih3-f1-audio off|on|<donor>] [--pih3-split-b46-lora <lora>] [--pih3-video-mlp on|off] [--dwd-rgb-fold off|<contrast>,<lift>,<sat>] [--image-vae auto|off|<path>]\n"
       "                   [--preset <name|path>] [--remake [on|off]] [--pins <\"\"|f0,none,...>] [--keyframe-until <0..1>]\n"
       "                   [--canvas <path>] [--mask <path>[:invert|:grow=<px>|:feather=<px>]] [--denoise <0..1>] [--diff-diffusion auto|on|off] [--facefix]\n"
       "                   [--cuda-graph off|on|auto] [--capture-hessians <dir>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p]\n"

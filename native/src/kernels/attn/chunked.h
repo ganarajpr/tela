@@ -13,6 +13,7 @@ namespace h3::attn::chunked {
 
 constexpr std::size_t stats_floats_per_slot(int heads) { return std::size_t(heads) * head_dim * 2; }
 constexpr float k_v_headroom = 1.08f;
+constexpr float k_v_headroom_cold = 2.0f;
 
 struct QkvChunkView {
   const __nv_bfloat16* q = nullptr;
@@ -74,6 +75,7 @@ struct SparkCtx {
   bool is_fp8_v = false;
   bool odd_cached = false;
   bool has_lagged = false;
+  float v_headroom = k_v_headroom;
   int total_heads = 0;
   int head_offset = 0;
   spark::Dims dims{};

@@ -753,8 +753,10 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.text_states, std::size_t(s.text) * text_dim, setup, inputs);
   slots.add(b.cond_video, s.cond_video, setup, head);
   slots.add(b.cond_audio, s.cond_audio, setup, head);
-  slots.add(b.positions, std::size_t(s.rows) * 3, setup, s.has_dyn_layout ? head : setup);
-  slots.add(b.curve_t, std::size_t(s.steps) * s.timesteps, setup, setup);
+  slots.add(b.positions, std::size_t(s.rows) * 3, setup,
+            detail::slot_outlives_setup(s.has_dyn_layout, s.has_spectral) ? head : setup);
+  slots.add(b.curve_t, std::size_t(s.steps) * s.timesteps, setup,
+            detail::slot_outlives_setup(false, s.has_spectral) ? head : setup);
   slots.add(b.x, s.floats, setup, head);
   slots.add(b.x_in, s.floats, setup, head);
   slots.add(b.denoised, s.floats, setup, head);
@@ -1081,7 +1083,6 @@ void bind_spectral_size(Model& model, const Request& request, const plan::Settin
     sp.layout_uncond = layout::resize_video(request.layout_uncond, sp.h, sp.w);
     rebind_layout(model, attention, sp.layout_uncond, cfg.rope, cfg.plan, cfg.plan_state, stream);
   }
-  b.qkv_stats_valid.fill(false);
   if (model.graph_cache) model.graph_cache->clear();
 }
 
@@ -1184,8 +1185,45 @@ void grow_spectral(Buffers& b, const Request& request, SpectralRun& sp, int step
   sp.hist_reset = step + 1;
 }
 
+constexpr int k_x0_tail_max_t = 17;
+
+struct X0Tail {
+  Arena arena;
+  float* dev = nullptr;
+  int t = 0;
+  bool captured = false;
+
+  void reserve(const Request& request) {
+    if (!request.capture_x0_prev || request.sigmas.size() < 3) return;
+    t = std::min(request.video_t, k_x0_tail_max_t);
+    arena.resize(std::size_t(latent_channels) * t * request.video_h * request.video_w * sizeof(float));
+    dev = reinterpret_cast<float*>(arena.at(0));
+  }
+
+  void capture(const Request& request, const float* denoised, int h, int w, cudaStream_t stream) {
+    if (h != request.video_h || w != request.video_w) {
+      log("context", std::format("save-x0-tail: step N-1 ran at {}x{} (not full {}x{}), tail not captured", w * 16, h * 16,
+                                 request.video_w * 16, request.video_h * 16));
+      return;
+    }
+    const std::size_t plane = std::size_t(h) * w, run = std::size_t(t) * plane * sizeof(float);
+    CUDA_CHECK(cudaMemcpy2DAsync(dev, run, denoised + std::size_t(request.video_t - t) * plane,
+                                 std::size_t(request.video_t) * plane * sizeof(float), run, latent_channels,
+                                 cudaMemcpyDeviceToDevice, stream));
+    captured = true;
+  }
+
+  void download(const Request& request, Result& result, cudaStream_t stream) const {
+    if (!captured) return;
+    result.x0_prev_video.resize(std::size_t(latent_channels) * t * request.video_h * request.video_w);
+    CUDA_CHECK(cudaMemcpyAsync(result.x0_prev_video.data(), dev, result.x0_prev_video.size() * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream));
+    result.x0_prev_t = t, result.x0_prev_h = request.video_h, result.x0_prev_w = request.video_w;
+  }
+};
+
 void run_denoise_loop(Model& model, const Request& request, const plan::Settings& planned_attention, bool has_cfg, bool has_dwd,
-                      CfgState& cfg, Arena& dwd_cap_arena, DwdCapture& dwd_capture, Result& result,
+                      CfgState& cfg, Arena& dwd_cap_arena, DwdCapture& dwd_capture, X0Tail& x0_tail, Result& result,
                       const TimerEvents& timer, cudaStream_t stream) {
   // Spectral coarse stages share the full-resolution workspace. When that layout fell back to dense (no Spark scratch
   // carved), every stage must stay dense rather than launch Spark into a dense-only workspace.
@@ -1228,8 +1266,14 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       rebind(request.active_layout(request.sigmas[step]), b.rope, model.plan, b.plan_state);
       b.qkv_stats_valid.fill(false);
     }
+    const auto capture_x0 = [&] {
+      if (x0_tail.dev != nullptr && step == steps - 2)
+        x0_tail.capture(request, b.denoised, coarse_run ? coarse_run->h : request.video_h,
+                        coarse_run ? coarse_run->w : request.video_w, stream);
+    };
     if (skip) {
       cache.run_cached_step(attention, request, b, hist, step, steps, &noise_stage, stream);
+      capture_x0();
       return;
     }
     if (coarse_run) refresh_spectral_step(model, request, has_cfg, cfg, *coarse_run, step, stream);
@@ -1261,6 +1305,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       }
     }
     mask_output(request, b.latents, step, b.denoised, stream);
+    capture_x0();
     if (step + 1 < steps) cache.snapshot(b, stream);
     if (!coarse_run) {
       step_sampler_staged(request, b.latents, step, b.denoised, hist.d1(step), hist.d2(step), b.x, stream, &noise_stage);
@@ -1411,13 +1456,16 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
 
   Arena dwd_cap_arena;
   DwdCapture dwd_capture{};
-  run_denoise_loop(model, request, eff_attn, has_cfg, has_dwd, cfg, dwd_cap_arena, dwd_capture, result, timer, stream);
+  X0Tail x0_tail;
+  x0_tail.reserve(request);
+  run_denoise_loop(model, request, eff_attn, has_cfg, has_dwd, cfg, dwd_cap_arena, dwd_capture, x0_tail, result, timer, stream);
 
   result.video.resize(video_floats);
   result.audio.resize(floats - video_floats);
   {
     gpu::StreamSyncGuard d2h_guard{stream};
     CUDA_CHECK(cudaMemcpyAsync(result.video.data(), b.x, video_floats * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    x0_tail.download(request, result, stream);
     if (!result.audio.empty())
       CUDA_CHECK(cudaMemcpyAsync(result.audio.data(), b.x + video_floats, result.audio.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     plan::sync(model.plan);

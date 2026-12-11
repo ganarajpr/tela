@@ -24,7 +24,7 @@ struct Options;
 
 enum class OptionKind : std::uint8_t { flag, integer, number, text, model_asset, media_input, host_path };
 enum class HttpPolicy : std::uint8_t { deny, allow, bare_model_id, upload_only };
-enum class OptionRole : std::uint8_t { none, first_frame, last_frame, edit_canvas, edit_mask };
+enum class OptionRole : std::uint8_t { none, first_frame, last_frame, edit_canvas, edit_mask, context_video, context_audio };
 
 struct OptionDef {
   std::string_view key;

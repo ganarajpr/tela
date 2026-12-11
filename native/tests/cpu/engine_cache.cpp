@@ -374,6 +374,44 @@ int main() {
       }
     }
 
+    {
+      h3_inputs cx_in{};
+      cx_in.prompt = "x0 context cache";
+      cx_in.width = 64, cx_in.height = 64, cx_in.frames = 73;
+      engine::PackSettings cx_s;
+      cx_s.audio_mode = engine::AudioMode::none;
+      engine::KeyframeInputs cx{};
+      cx.context_video.frames = 22, cx.context_video.width = 64, cx.context_video.height = 64;
+      cx.context_video_latent.assign(std::size_t(24) * 7 * 4 * 4, 0.25f);
+      const engine::Geometry gx = engine::geometry(cx_in, cx_s, &cx);
+
+      int prompt_calls = 0, kf_calls = 0;
+      engine::Encoders enc{};
+      enc.prompt = [&](const h3_inputs&, const engine::Geometry&) {
+        ++prompt_calls;
+        engine::Prompt p;
+        p.tags.assign(4, 1);
+        p.states.resize(std::size_t(4) * model::text_dim);
+        return p;
+      };
+      enc.keyframes = [&](const engine::KeyframeInputs& kf, const engine::Geometry& g) {
+        ++kf_calls;
+        return std::vector<engine::Keyframe>{{0, kf.context_video_latent, g.context_video_t, g.height / 16, g.width / 16}};
+      };
+      engine::Cache xcache("x0-v1", std::move(enc));
+      bool is_hit = false;
+      std::string log = logged([&] { is_hit = xcache.refresh(cx_in, gx, false, &cx).is_hit; });
+      check::require(!is_hit && kf_calls == 1, "x0 context cold cache encodes keyframes");
+      log = logged([&] { is_hit = xcache.refresh(cx_in, gx, false, &cx).is_hit; });
+      check::require(is_hit && kf_calls == 1, "x0 context warm cache hits keyframes");
+      expect_log(log, "prompt=hit sheet=hit guide=hit sound=hit keyframes=hit");
+      cx.context_video_latent[37] += 0.5f;
+      log = logged([&] { is_hit = xcache.refresh(cx_in, gx, false, &cx).is_hit; });
+      check::require(!is_hit && kf_calls == 2 && prompt_calls == 1,
+                     "a different clip's x0 latent busts keyframes and keeps the prompt cached");
+      expect_log(log, "prompt=hit sheet=hit guide=hit sound=hit keyframes=miss");
+    }
+
     const auto run_clip_suite = [](const engine::Clip& clip, const engine::Picture& sheet,
                                    const engine::PackSettings& settings) {
       const std::string prompt = "<Subject 1> is the woman of <Picture 1>.";

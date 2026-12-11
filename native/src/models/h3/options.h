@@ -14,6 +14,7 @@
 #include "plan/plan.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <span>
 #include <string>
@@ -31,6 +32,11 @@ inline constexpr std::string_view k_vae_fp16_file = "minimax_h3_video_vae_fp16.s
 inline constexpr std::string_view k_vae_int8_file = "minimax_h3_video_vae_int8_convrot.safetensors";
 inline constexpr std::string_view k_ostris_image_vae_file = "ostris_h3_image_vae_fp16.safetensors";
 inline constexpr std::string_view k_minimax_image_vae_file = "minimax_h3_image_vae_fp16.safetensors";
+
+enum class ContextAudioMode : std::uint8_t { auto_, off, file };
+
+inline constexpr int k_context_default_frames = 22;
+inline constexpr bool is_context_frame_count(int frames) noexcept { return frames >= 5 && (frames - 5) % 17 == 0; }
 
 struct Options : engine::Options {
   Options() {
@@ -54,9 +60,17 @@ struct Options : engine::Options {
   bool is_pih3_f1_audio = false;
   std::filesystem::path pih3_f1_audio_donor;
   bool is_pih3_video_mlp = false;
+  std::filesystem::path pih3_split_b46_lora;
+  std::filesystem::path save_x0_tail;
+  std::filesystem::path context_x0;
   DwdRgbFold dwd_rgb_fold;
   std::filesystem::path first_frame;
   std::filesystem::path last_frame;
+  std::filesystem::path context_video;
+  int context_video_frames = 0;
+  ContextAudioMode context_audio_mode = ContextAudioMode::auto_;
+  std::filesystem::path context_audio;
+  int context_audio_frames = 0;
   std::filesystem::path canvas;
   std::filesystem::path init_latent;
   bool is_skip_decode = false;

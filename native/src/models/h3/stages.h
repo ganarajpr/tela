@@ -74,15 +74,29 @@ struct Keyframe {
   std::vector<float> latent;
   int t = 1, h = 0, w = 0;
 };
+struct AudioKeyframe {
+  double cursor_offset = 0.0;
+  std::vector<float> latent;
+  int steps = 0;
+};
 struct KeyframeInputs {
   h3_picture first{};
   h3_picture last{};
   std::vector<h3_picture> pinned;
+  h3_video context_video{};
+  std::vector<float> context_video_latent;
+  h3_audio_ref context_audio{};
+  int context_audio_frames = 0;
 
   bool has_first() const { return first.rgb != nullptr || first.width > 0 || first.height > 0; }
   bool has_last() const { return last.rgb != nullptr || last.width > 0 || last.height > 0; }
   bool has_pinned() const { return !pinned.empty(); }
-  bool empty() const { return !has_first() && !has_last() && !has_pinned(); }
+  bool has_context_latent() const { return !context_video_latent.empty(); }
+  bool has_context_video() const { return context_video.rgb != nullptr || context_video.frames > 0 || has_context_latent(); }
+  bool has_context_audio() const {
+    return context_audio.pcm != nullptr || (context_video.audio != nullptr && context_video.audio_samples > 0);
+  }
+  bool empty() const { return !has_first() && !has_last() && !has_pinned() && !has_context_video(); }
 };
 struct Canvas {
   std::vector<float> latent;
@@ -103,6 +117,7 @@ struct Encoded {
   std::vector<Guide> guides;
   Sound sound;
   std::vector<Keyframe> keyframes;
+  std::vector<AudioKeyframe> audio_keyframes;
   Canvas canvas;
   std::vector<RefModBlock> refmods;
 };
@@ -160,6 +175,8 @@ struct SheetGeometry {
 struct Geometry {
   int width = 0, height = 0, frames = 0;
   int video_t = 0, audio_t = 0;
+  int context_video_frames = 0, context_video_t = 0, context_audio_frames = 0, context_audio_t = 0;
+  bool context_from_latent = false;
   std::vector<GuideGeometry> guides;
   int sheet_width = 0, sheet_height = 0;
   std::vector<SheetGeometry> sheets;
@@ -174,7 +191,7 @@ struct Geometry {
   int target_audio_samples = 0;
 
   bool has_guides() const noexcept { return !guides.empty(); }
-  bool has_keyframes() const noexcept { return has_first_frame || has_last_frame || !pins.empty(); }
+  bool has_keyframes() const noexcept { return has_first_frame || has_last_frame || !pins.empty() || context_video_t > 0; }
   const AudioGeometry& forced_audio() const noexcept {
     static constexpr AudioGeometry k_empty{};
     if (guides.size() == 1 && standalone_audios.empty()) return guides[0].audio;
@@ -303,6 +320,8 @@ class Codecs {
   std::vector<Sheet> encode_sheets(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   std::vector<Keyframe> encode_keyframes(const KeyframeInputs& keyframes, const Geometry& geometry, Arena& arena,
                                          cudaStream_t stream);
+  std::vector<AudioKeyframe> encode_context_audio(const KeyframeInputs& keyframes, const Geometry& geometry,
+                                                  Arena& arena, cudaStream_t stream);
   std::vector<Guide> encode_guides(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   std::vector<float> encode_canvas(const std::uint8_t* rgb, int frames, int height, int width, Arena& arena,
                                    cudaStream_t stream);

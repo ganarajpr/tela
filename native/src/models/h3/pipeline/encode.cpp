@@ -226,6 +226,9 @@ engine::Encoders make_encoders(const model::Options& opts, model::Model& model, 
       .keyframes = [&model, &codecs, ctx](const engine::KeyframeInputs& kf, const engine::Geometry& g) {
         return codecs.encode_keyframes(kf, g, model.arena, ctx.stream);
       },
+      .context_audio = [&model, &codecs, ctx](const engine::KeyframeInputs& kf, const engine::Geometry& g) {
+        return codecs.encode_context_audio(kf, g, model.arena, ctx.stream);
+      },
   };
 }
 
@@ -371,6 +374,8 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
     model::spectral::check_request(s.request);
     s.request.dwd_rgb_fold = opts.dwd_rgb_fold;
     s.request.enable_video_mlp = opts.is_pih3_video_mlp;
+    s.request.enable_split_b46 = !opts.pih3_split_b46_lora.empty();
+    s.request.capture_x0_prev = !opts.save_x0_tail.empty() && int(s.request.sigmas.size()) - 1 >= 2;
     out.pack_ms = since_ms(mark);
     return;
   }
@@ -381,6 +386,7 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
   s.wpacked.base_request.dwd_adapter = opts.is_skip_decode ? std::filesystem::path{} : opts.dwd_adapter;
   s.wpacked.base_request.dwd_rgb_fold = opts.dwd_rgb_fold;
   s.wpacked.base_request.enable_video_mlp = opts.is_pih3_video_mlp;
+  s.wpacked.base_request.enable_split_b46 = !opts.pih3_split_b46_lora.empty();
   const int steps = std::max(1, int(s.wpacked.base_request.sigmas.size()) - 1);
   s.window_schedule = engine::resolve_window_schedule(opts.window_blend, steps, cond.has_guide);
   const std::string blend_label = format_window_blend(opts.window_blend);
@@ -461,6 +467,101 @@ void check_inputs(const h3_inputs& in) {
     throw std::runtime_error("inputs: cfg_scale must be finite and >= 0");
 }
 
+constexpr int k_latent_pixels = 16;
+
+void load_context_audio(const model::Options& opts, RenderState& s, int frames) {
+  s.keyframes.context_audio_frames = opts.context_audio_frames;
+  const int audio_frames = opts.context_audio_frames > 0 ? opts.context_audio_frames : frames;
+  const int need_samples = int(std::nearbyint(double(audio_frames) * (5.0 / 3.0))) * 800 + 800;
+  const bool from_file = opts.context_audio_mode == model::ContextAudioMode::file && !opts.context_audio.empty();
+  const bool from_clip_audio = opts.context_audio_mode == model::ContextAudioMode::auto_ &&
+                               s.eff_pack.audio_mode != engine::AudioMode::none && !opts.context_video.empty();
+  const std::filesystem::path& source = from_file ? opts.context_audio : opts.context_video;
+  if (!from_file && !from_clip_audio) return;
+  if (from_file) engine::check_file(opts.context_audio, "context_audio");
+  s.context_pcm = engine::read_pcm_tail(source, need_samples);
+  s.keyframes.context_audio = {s.context_pcm.samples.data(), s.context_pcm.count, s.context_pcm.rate, 2};
+}
+
+void load_context_x0(const model::Options& opts, RenderState& s) {
+  engine::check_file(opts.context_x0, "context_x0");
+  const int frames = opts.context_video_frames > 0 ? opts.context_video_frames : model::k_context_default_frames;
+  engine::Latent saved = engine::read_x0_tail(opts.context_x0);
+  const int need_t = engine::latent_frames(frames);
+  if (saved.c != model::latent_channels)
+    throw engine::ValidationError("context-x0: " + opts.context_x0.string() + " has " + std::to_string(saved.c) +
+                                      " channels, expected " + std::to_string(model::latent_channels),
+                                  "context-x0");
+  if (saved.t < need_t)
+    throw engine::ValidationError("context-x0: " + opts.context_x0.string() + " holds " + std::to_string(saved.t) +
+                                      " latent frames, " + std::to_string(frames) + " context frames need " +
+                                      std::to_string(need_t),
+                                  "context-x0");
+  s.keyframes.context_video_latent = engine::latent_tail(saved.data, saved.c, saved.t, saved.h, saved.w, need_t);
+  h3_video& cv = s.keyframes.context_video;
+  cv.frames = frames, cv.width = saved.w * k_latent_pixels, cv.height = saved.h * k_latent_pixels;
+  cv.fps = 24.f;
+  s.context_x0_h = saved.h, s.context_x0_w = saved.w, s.context_x0_saved_t = saved.t;
+  load_context_audio(opts, s, frames);
+}
+
+void load_context(const model::Options& opts, RenderState& s) {
+  if (!opts.context_x0.empty()) {
+    load_context_x0(opts, s);
+    return;
+  }
+  engine::check_file(opts.context_video, "context_video");
+  const bool want_clip_audio =
+      opts.context_audio_mode == model::ContextAudioMode::auto_ && s.eff_pack.audio_mode != engine::AudioMode::none;
+  s.context_clip = engine::read_clip_tail(opts.context_video, opts.context_video_frames, want_clip_audio);
+  if (s.context_clip.count < opts.context_video_frames)
+    throw engine::ValidationError("context-video: " + opts.context_video.string() + " yielded only " +
+                                      std::to_string(s.context_clip.count) + " frames at 24 fps, requested " +
+                                      std::to_string(opts.context_video_frames),
+                                  "context-video");
+  const int frames = opts.context_video_frames;
+  const std::size_t frame_bytes = std::size_t(s.context_clip.width) * s.context_clip.height * 3;
+  h3_video& cv = s.keyframes.context_video;
+  cv.rgb = s.context_clip.frames.data() + std::size_t(s.context_clip.count - frames) * frame_bytes;
+  cv.frames = frames, cv.width = s.context_clip.width, cv.height = s.context_clip.height;
+  cv.fps = float(s.context_clip.fps);
+  if (want_clip_audio && s.context_clip.audio_samples > 0) {
+    cv.audio = s.context_clip.audio.data();
+    cv.audio_samples = s.context_clip.audio_samples, cv.audio_rate = s.context_clip.audio_rate, cv.audio_channels = 2;
+  }
+  s.keyframes.context_audio_frames = opts.context_audio_frames;
+  if (opts.context_audio_mode == model::ContextAudioMode::file && !opts.context_audio.empty()) {
+    engine::check_file(opts.context_audio, "context_audio");
+    const int audio_frames = opts.context_audio_frames > 0 ? opts.context_audio_frames : frames;
+    const int need_samples = int(std::nearbyint(double(audio_frames) * (5.0 / 3.0))) * 800 + 800;
+    s.context_pcm = engine::read_pcm_tail(opts.context_audio, need_samples);
+    s.keyframes.context_audio = {s.context_pcm.samples.data(), s.context_pcm.count, s.context_pcm.rate, 2};
+  }
+}
+
+void check_context_x0_geometry(const model::Options& opts, const RenderState& s) {
+  if (opts.context_x0.empty()) return;
+  const engine::Geometry& g = s.geometry;
+  if (g.height / k_latent_pixels != s.context_x0_h || g.width / k_latent_pixels != s.context_x0_w)
+    throw engine::ValidationError(
+        "context-x0: " + opts.context_x0.string() + " is " + std::to_string(s.context_x0_w * k_latent_pixels) +
+            "x" + std::to_string(s.context_x0_h * k_latent_pixels) + " pixels, the render is " +
+            std::to_string(g.width) + "x" + std::to_string(g.height) + " (pass a matching --size)",
+        "context-x0");
+}
+
+void log_context(const engine::Geometry& g) {
+  if (g.context_video_t <= 0) return;
+  const double offset = std::nearbyint((5.0 / 3.0) * double(g.context_video_frames)) - double(g.context_audio_t);
+  if (g.context_from_latent) {
+    log("context", std::format("x0_latent frames={} latent_t={} audio_t={} offset={:.0f} (skipped video VAE encode)",
+                               g.context_video_frames, g.context_video_t, g.context_audio_t, offset));
+    return;
+  }
+  log("context", std::format("frames={} latent_t={} audio_t={} offset={:.0f}", g.context_video_frames, g.context_video_t,
+                             g.context_audio_t, offset));
+}
+
 void resolve_inputs(const model::Options& opts, const model::Model& model, RenderState& s) {
   if (!opts.first_frame.empty()) {
     engine::check_file(opts.first_frame, "first_frame");
@@ -480,6 +581,7 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
   prepare_canvas(opts, s.eff_pack, s.eff, s.canvas, cm);
   engine::resolve_render_audio(s.eff, s.eff_pack, opts.has_explicit_audio_mode, s.canvas.audio, cm, s.canvas.frames);
   if (s.eff_pack.audio_mode == engine::AudioMode::none) strip_audio(s);
+  if (!opts.context_video.empty() || !opts.context_x0.empty()) load_context(opts, s);
   if (!opts.refmods.empty()) {
     const bool allow_audio =
         model.weights.has_audio && s.eff_pack.audio_mode != engine::AudioMode::none && s.eff.frames != 1;
@@ -494,6 +596,8 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
       if (s.eff_pack.pins[i] >= 0) s.keyframes.pinned.push_back(sheets[i]);
   }
   s.geometry = engine::geometry(s.eff, s.eff_pack, s.keyframes.empty() ? nullptr : &s.keyframes);
+  check_context_x0_geometry(opts, s);
+  log_context(s.geometry);
   if (s.geometry.frames == 1) {
     s.eff_pack.audio_mode = engine::AudioMode::none;
     strip_audio(s);

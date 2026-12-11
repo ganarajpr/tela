@@ -189,6 +189,7 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   if (request.spectral.active()) return {false, "spectral_trace"};
   if (f1_audio_active(model.weights, request.audio_t, request.sigmas[step])) return {false, "f1_audio"};
   if (video_mlp_active(model.weights, request.enable_video_mlp, request.sigmas[step])) return {false, "video_mlp"};
+  if (model.weights.split_b46.enabled && request.enable_split_b46) return {false, "split_b46"};
 
   const layout::Layout& layout = request.layout;
   if (((plan::reuse_max_blocks(attention, block_count) > 0 && step >= attention.reuse_anchor) ||
