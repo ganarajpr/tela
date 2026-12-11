@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/arena.h"
+#include "models/h3/dwd_rgb_fold.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -30,7 +31,7 @@ class SolH3DWDHead {
   SolH3DWDHead& operator=(const SolH3DWDHead&) = delete;
 
   DwdOutput decode(const __nv_bfloat16* video_h, const float* t_emb, int video_t, int video_h_lat, int video_w_lat,
-                   Arena& scratch, cudaStream_t stream) const;
+                   Arena& scratch, const DwdRgbFold& fold, cudaStream_t stream) const;
 
  private:
   struct Impl;

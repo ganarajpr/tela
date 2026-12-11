@@ -681,7 +681,7 @@ void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weig
 }
 
 void load_f1_audio(Model& model, const detail::Load& base, const std::filesystem::path& donor,
-                   const std::vector<lora::Linear>& linears) {
+                   const std::vector<lora::Linear>& linears, bool load_audio_head, bool load_video_mlp) {
   using linear::Format;
   const Format target = model.profile.precision.weights;
   if (target != Format::int8 && target != Format::bf16)
@@ -696,9 +696,11 @@ void load_f1_audio(Model& model, const detail::Load& base, const std::filesystem
   F1AudioWeights& f1 = model.weights.f1_audio;
   const std::size_t heap_before = model.heap.used();
 
-  f1.head_adaln = detail::upload<__nv_bfloat16>(l, "final_layer.adaln_proj.linear.weight", {2 * hidden, curve_dim});
-  f1.head_adaln_bias = detail::upload_adaln_bias(l, "final_layer.adaln_proj.linear.bias", 2 * hidden);
-  load_output_head(l, "final_layer.audio_out", audio_in, 1, f1.audio_out_w, f1.audio_out_b, true);
+  if (load_audio_head) {
+    f1.head_adaln = detail::upload<__nv_bfloat16>(l, "final_layer.adaln_proj.linear.weight", {2 * hidden, curve_dim});
+    f1.head_adaln_bias = detail::upload_adaln_bias(l, "final_layer.adaln_proj.linear.bias", 2 * hidden);
+    load_output_head(l, "final_layer.audio_out", audio_in, 1, f1.audio_out_w, f1.audio_out_b, true);
+  }
 
   std::size_t value_bytes = 0, stage_bytes = 0;
   for (int k = 0; k < F1AudioWeights::k_block_count; ++k) {
@@ -724,9 +726,12 @@ void load_f1_audio(Model& model, const detail::Load& base, const std::filesystem
     gpu::sync_setup(base.stream);
     scratch.reset();
   }
-  f1.enabled = true;
-  log("f1_audio", std::format("loaded head + blocks {}..{} MLP from {} ({:.1f} MB)", F1AudioWeights::k_first_block,
-                              F1AudioWeights::k_first_block + F1AudioWeights::k_block_count - 1,
+  f1.enabled = load_audio_head;
+  f1.video_mlp_enabled = load_video_mlp;
+  log("f1_audio", std::format("loaded {}blocks {}..{} MLP (audio={}, video_mlp={}) from {} ({:.1f} MB)",
+                              load_audio_head ? "head + " : "", F1AudioWeights::k_first_block,
+                              F1AudioWeights::k_first_block + F1AudioWeights::k_block_count - 1, load_audio_head,
+                              load_video_mlp,
                               src_path.filename().string(), double(model.heap.used() - heap_before) / (1024.0 * 1024.0)));
 }
 
@@ -885,9 +890,11 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   const ResidencyPlan plan =
       plan_dit_residency(model, l, linears, stack, w4a4, self_contained_w4a4 || self_contained_nvfp4);
   load_non_block_weights(file, l, w);
-  if (w4a4.enable_f1_audio) {
-    if (!w4a4.adapter_overlay.empty() && w.has_audio) load_f1_audio(model, l, w4a4.f1_audio_donor, linears);
-    else log("f1_audio", "skipped: needs a pi-H3 adapter overlay and an audio stream");
+  if (w4a4.enable_f1_audio || w4a4.enable_video_mlp) {
+    const bool audio_head = w4a4.enable_f1_audio && w.has_audio;
+    if (!w4a4.adapter_overlay.empty() && (audio_head || w4a4.enable_video_mlp))
+      load_f1_audio(model, l, w4a4.f1_audio_donor, linears, audio_head, w4a4.enable_video_mlp);
+    else log("f1_audio", "skipped: needs a pi-H3 adapter overlay (and an audio stream for --pih3-f1-audio)");
   }
 
   Heap scratch;

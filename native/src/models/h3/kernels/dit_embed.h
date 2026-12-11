@@ -27,9 +27,12 @@ void run_head(const __nv_bfloat16* x, int n, const __nv_bfloat16* norm_weight, f
 
 void shift_ranges(const norm::Range* src, int count, int delta_rows, int rows, norm::Range* dst, cudaStream_t stream);
 
-void f1_blend_audio_mlp(__nv_bfloat16* h, const __nv_bfloat16* h_pre, const __nv_bfloat16* m_ref, int row_begin,
-                        int rows, const float* gate, int stride, const norm::Range* ranges, int count,
-                        const std::int32_t* row_mod, cudaStream_t stream);
+inline constexpr float k_f1_audio_pi_weight = -0.15f;
+inline constexpr float k_f1_audio_ref_weight = 1.15f;
+
+void f1_blend_mlp(__nv_bfloat16* h, const __nv_bfloat16* h_pre, const __nv_bfloat16* m_ref, int row_begin,
+                  int rows, const float* gate, int stride, const norm::Range* ranges, int count,
+                  const std::int32_t* row_mod, float pi_weight, float ref_weight, cudaStream_t stream);
 
 void blend_bf16(__nv_bfloat16* y, const __nv_bfloat16* y_ref, std::size_t elems, float weight_y, float weight_ref,
                 cudaStream_t stream);

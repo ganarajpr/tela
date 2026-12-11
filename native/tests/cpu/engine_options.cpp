@@ -1076,6 +1076,82 @@ int main() {
         }
         require(parse({"pih3-f1-audio=on"}, f1_donor).pih3_f1_audio_donor.empty(), "pih3-f1-audio=on drops a prior donor");
         expect_rejected("pih3-f1-audio=", "pih3-f1-audio");
+
+        require(!f1_default.is_pih3_video_mlp, "pih3-video-mlp defaults to off");
+        for (const char* word : {"on", "1", "true", "ON"})
+          require(parse({std::string("pih3-video-mlp=") + word}).is_pih3_video_mlp,
+                  std::string("pih3-video-mlp=") + word + " enables the video MLP mix");
+        for (const char* word : {"off", "0", "false"})
+          require(!parse({std::string("pih3-video-mlp=") + word}, parse({"pih3-video-mlp=on"})).is_pih3_video_mlp,
+                  std::string("pih3-video-mlp=") + word + " disables the video MLP mix");
+        {
+          const model::Options both = parse({"pih3-f1-audio=on", "pih3-video-mlp=on"});
+          require(both.is_pih3_f1_audio && both.is_pih3_video_mlp, "pih3-f1-audio and pih3-video-mlp combine");
+        }
+        expect_rejected("pih3-video-mlp=maybe", "pih3-video-mlp");
+
+        require(f1_default.dwd_rgb_fold.is_identity(), "dwd-rgb-fold defaults to identity");
+        {
+          const model::Options fold = parse({"dwd-rgb-fold=0.96,0.0,0.96"});
+          require(fold.dwd_rgb_fold.contrast == 0.96f && fold.dwd_rgb_fold.lift == 0.0f && fold.dwd_rgb_fold.sat == 0.96f &&
+                      !fold.dwd_rgb_fold.is_identity(),
+                  "dwd-rgb-fold=0.96,0.0,0.96 parses");
+          const model::Options spaced = parse({"dwd-rgb-fold= 1.1 , -0.02 , 0.9 "});
+          require(spaced.dwd_rgb_fold.contrast == 1.1f && spaced.dwd_rgb_fold.lift == -0.02f && spaced.dwd_rgb_fold.sat == 0.9f,
+                  "dwd-rgb-fold tolerates spaces and a negative lift");
+          for (const char* word : {"off", "none", "OFF"})
+            require(parse({std::string("dwd-rgb-fold=") + word}, fold).dwd_rgb_fold.is_identity(),
+                    std::string("dwd-rgb-fold=") + word + " restores identity");
+          require(parse({"dwd-rgb-fold=1,0,1"}, fold).dwd_rgb_fold.is_identity(), "dwd-rgb-fold=1,0,1 is identity");
+          const model::Options edge = parse({"dwd-rgb-fold=0.2,-0.5,0"});
+          require(edge.dwd_rgb_fold.contrast == 0.2f && edge.dwd_rgb_fold.lift == -0.5f && edge.dwd_rgb_fold.sat == 0.f,
+                  "dwd-rgb-fold accepts the range edges");
+        }
+        for (const char* bad : {"0.96", "0.96,0.0", "1,0,1,1", "0.19,0,1", "2.01,0,1", "1,-0.51,1", "1,0.51,1", "1,0,-0.1",
+                                "1,0,2.01", "a,b,c", "nan,0,1", "1,,1"})
+          expect_rejected((std::string("dwd-rgb-fold=") + bad).c_str(), "dwd-rgb-fold");
+
+        {
+          model::Weights w;
+          w.f1_audio.video_mlp_enabled = true;
+          require(model::video_mlp_active(w, true, 0.70f) && model::video_mlp_active(w, true, 0.2f) &&
+                      !model::video_mlp_active(w, true, 0.71f) && !model::video_mlp_active(w, false, 0.2f),
+                  "video_mlp_active gates on request flag and sigma <= 0.70");
+          w.f1_audio.video_mlp_enabled = false;
+          require(!model::video_mlp_active(w, true, 0.2f), "video_mlp_active needs the loaded weights");
+        }
+
+        {
+          const auto reference = [](double r, double g, double b, double c, double lift, double sat) {
+            const double lw[3] = {0.2126, 0.7152, 0.0722};
+            const double in[3] = {r, g, b};
+            double out[3];
+            for (int i = 0; i < 3; ++i) {
+              double m_row_dot_d = 0.0;
+              for (int j = 0; j < 3; ++j) m_row_dot_d += (sat * (i == j) + (1.0 - sat) * lw[j]) * (in[j] - 0.5);
+              out[i] = c * m_row_dot_d + 0.5 + lift;
+            }
+            return std::array<double, 3>{out[0], out[1], out[2]};
+          };
+          const double cases[][6] = {{0.8, 0.3, 0.1, 0.96, 0.0, 0.96}, {0.05, 0.95, 0.5, 1.3, 0.04, 1.4},
+                                     {0.2, 0.4, 0.9, 0.5, -0.1, 0.0},  {0.7, 0.2, 0.6, 2.0, 0.5, 2.0}};
+          for (const auto& k : cases) {
+            float r = float(k[0]), g = float(k[1]), b = float(k[2]);
+            model::fold_rgb(r, g, b, float(k[3]), float(k[4]), float(k[5]));
+            const auto want = reference(float(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5]));
+            require(std::abs(r - want[0]) < 1e-5 && std::abs(g - want[1]) < 1e-5 && std::abs(b - want[2]) < 1e-5,
+                    "fold_rgb matches the pdd_pure_engine affine fold");
+          }
+          float r = 0.8f, g = 0.3f, b = 0.1f;
+          model::fold_rgb(r, g, b, 1.f, 0.f, 1.f);
+          require(std::abs(r - 0.8f) < 1e-6f && std::abs(g - 0.3f) < 1e-6f && std::abs(b - 0.1f) < 1e-6f,
+                  "fold_rgb with identity parameters is a no-op");
+          r = 0.8f, g = 0.3f, b = 0.1f;
+          model::fold_rgb(r, g, b, 1.f, 0.f, 0.f);
+          require(std::abs(r - g) < 1e-6f && std::abs(g - b) < 1e-6f &&
+                      std::abs(r - (0.5f + 0.2126f * 0.3f + 0.7152f * -0.2f + 0.0722f * -0.4f)) < 1e-6f,
+                  "sat=0 collapses to Rec.709 luma");
+        }
         expect_rejected("cfg=-0.5", "cfg");
         expect_rejected("cfg=nan", "cfg");
         expect_rejected("sampler=bogus", "sampler");

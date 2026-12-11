@@ -223,6 +223,26 @@ void apply_pih3_f1_audio(Options& options, std::string_view key, std::string_vie
   set_path(options.pih3_f1_audio_donor, key, trim(value));
 }
 
+void set_dwd_rgb_fold(Options& options, std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(trim(value));
+  if (low == "off" || low == "none") {
+    options.dwd_rgb_fold = {};
+    return;
+  }
+  const std::vector<std::string_view> parts = split(low, ',');
+  if (parts.size() != 3) fail(key, value, "wanted off or <contrast>,<lift>,<sat>");
+  DwdRgbFold fold{.contrast = number<float>(key, value, trim(parts[0])),
+                  .lift = number<float>(key, value, trim(parts[1])),
+                  .sat = number<float>(key, value, trim(parts[2]))};
+  if (!(fold.contrast >= k_dwd_fold_contrast_min && fold.contrast <= k_dwd_fold_contrast_max))
+    fail(key, value, "contrast must be in [0.2, 2.0]");
+  if (!(fold.lift >= k_dwd_fold_lift_min && fold.lift <= k_dwd_fold_lift_max))
+    fail(key, value, "lift must be in [-0.5, 0.5]");
+  if (!(fold.sat >= k_dwd_fold_sat_min && fold.sat <= k_dwd_fold_sat_max))
+    fail(key, value, "sat must be in [0.0, 2.0]");
+  options.dwd_rgb_fold = fold;
+}
+
 bool apply_h3_only_option(Options& options, std::string_view key, std::string_view value, ParseState& state) {
   if (key == "video-vae") {
     set_path(options.video_vae, key, value);
@@ -246,6 +266,10 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     set_opt_path(options.dwd_adapter, key, value);
   } else if (key == "pih3-f1-audio") {
     apply_pih3_f1_audio(options, key, value);
+  } else if (key == "pih3-video-mlp") {
+    options.is_pih3_video_mlp = toggle(key, ascii_lower(trim(value)));
+  } else if (key == "dwd-rgb-fold") {
+    set_dwd_rgb_fold(options, key, value);
   } else if (key == "window-frames") {
     options.window_frames = parse_nonneg_int(key, value);
   } else if (key == "window-overlap") {
@@ -423,6 +447,8 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"refmod", K::model_asset, H::bare_model_id, R::none, "refmods", true},
       {"dwd-adapter", K::model_asset, H::deny, R::none, "diffusion_models"},
       {"pih3-f1-audio", K::text, H::bare_model_id},
+      {"pih3-video-mlp", K::text, H::allow},
+      {"dwd-rgb-fold", K::text, H::allow},
       {"window-frames", K::integer, H::allow},
       {"window-overlap", K::integer, H::allow},
       {"window-rope", K::text, H::allow},

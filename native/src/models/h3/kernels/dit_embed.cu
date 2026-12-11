@@ -196,12 +196,10 @@ __global__ void shift_ranges_kernel(const norm::Range* src, int count, int delta
   dst[i] = {min(max(r.begin - delta, 0), rows), min(max(r.end - delta, 0), rows), r.mod};
 }
 
-constexpr float k_f1_pi_weight = -0.15f;
-constexpr float k_f1_ref_weight = 1.15f;
-
-__global__ void f1_blend_audio_mlp_kernel(__nv_bfloat16* h, const __nv_bfloat16* h_pre, const __nv_bfloat16* m_ref,
+__global__ void f1_blend_mlp_kernel(__nv_bfloat16* h, const __nv_bfloat16* h_pre, const __nv_bfloat16* m_ref,
                                           int row_begin, std::size_t elems, const float* gate, int stride,
-                                          const norm::Range* ranges, int count, const std::int32_t* row_mod) {
+                                          const norm::Range* ranges, int count, const std::int32_t* row_mod,
+                                          float pi_weight, float ref_weight) {
   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= elems) return;
   const int row = int(i / hidden), col = int(i % hidden);
@@ -209,7 +207,7 @@ __global__ void f1_blend_audio_mlp_kernel(__nv_bfloat16* h, const __nv_bfloat16*
   const std::size_t at = std::size_t(row_begin) * hidden + i;
   const float pre = __bfloat162float(h_pre[i]);
   const float delta_pi = __bfloat162float(h[at]) - pre;
-  h[at] = __float2bfloat16_rn(pre + k_f1_pi_weight * delta_pi + k_f1_ref_weight * (g * __bfloat162float(m_ref[i])));
+  h[at] = __float2bfloat16_rn(pre + pi_weight * delta_pi + ref_weight * (g * __bfloat162float(m_ref[i])));
 }
 
 __global__ void blend_bf16_kernel(__nv_bfloat16* y, const __nv_bfloat16* y_ref, std::size_t elems, float weight_y,
@@ -316,14 +314,15 @@ void shift_ranges(const norm::Range* src, int count, int delta_rows, int rows, n
   CUDA_CHECK(cudaGetLastError());
 }
 
-void f1_blend_audio_mlp(__nv_bfloat16* h, const __nv_bfloat16* h_pre, const __nv_bfloat16* m_ref, int row_begin,
+void f1_blend_mlp(__nv_bfloat16* h, const __nv_bfloat16* h_pre, const __nv_bfloat16* m_ref, int row_begin,
                         int rows, const float* gate, int stride, const norm::Range* ranges, int count,
-                        const std::int32_t* row_mod, cudaStream_t stream) {
+                        const std::int32_t* row_mod, float pi_weight, float ref_weight, cudaStream_t stream) {
   require(rows > 0 && row_begin >= 0 && (ranges != nullptr || row_mod != nullptr),
-          "f1_blend_audio_mlp needs audio rows and a modulation source");
+          "f1_blend_mlp needs rows and a modulation source");
   const std::size_t elems = std::size_t(rows) * hidden;
-  f1_blend_audio_mlp_kernel<<<blocks_for(elems, k_block), k_block, 0, stream>>>(h, h_pre, m_ref, row_begin, elems,
-                                                                                gate, stride, ranges, count, row_mod);
+  f1_blend_mlp_kernel<<<blocks_for(elems, k_block), k_block, 0, stream>>>(h, h_pre, m_ref, row_begin, elems,
+                                                                                gate, stride, ranges, count, row_mod,
+                                                                                pi_weight, ref_weight);
   CUDA_CHECK(cudaGetLastError());
 }
 

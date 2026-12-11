@@ -154,7 +154,7 @@ model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& o
                                       model::CalibrateProgress on_cal = {}) {
   return {.act_scales = o.act_scales, .hessians_dir = o.hessians, .adapter_overlay = overlay,
           .explicit_models_dir = o.has_explicit_models ? o.models : fs::path{}, .spill_dir = o.spill_dir,
-          .f1_audio_donor = o.pih3_f1_audio_donor, .enable_f1_audio = o.is_pih3_f1_audio, .vram_budget = o.vram_budget_bytes, .nvfp4_hadamard = o.is_nvfp4_hadamard, .on_calibrate = std::move(on_cal)};
+          .f1_audio_donor = o.pih3_f1_audio_donor, .enable_f1_audio = o.is_pih3_f1_audio, .enable_video_mlp = o.is_pih3_video_mlp, .vram_budget = o.vram_budget_bytes, .nvfp4_hadamard = o.is_nvfp4_hadamard, .on_calibrate = std::move(on_cal)};
 }
 
 void build_default_knots(model::Options& options, const char* head_source = nullptr) {
@@ -953,7 +953,8 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
                          const std::vector<lora::File>& next_eff) {
   return !is_ready || next.checkpoint != cur.checkpoint || next.device != cur.device ||
          next.dwd_adapter != cur.dwd_adapter || resolve_adapter_overlay(next) != resolve_adapter_overlay(cur) ||
-         next.is_pih3_f1_audio != cur.is_pih3_f1_audio || next.pih3_f1_audio_donor != cur.pih3_f1_audio_donor ||
+         next.is_pih3_f1_audio != cur.is_pih3_f1_audio || next.is_pih3_video_mlp != cur.is_pih3_video_mlp ||
+         next.pih3_f1_audio_donor != cur.pih3_f1_audio_donor ||
          next.vram_budget_bytes != cur.vram_budget_bytes || next.ram_budget_bytes != cur.ram_budget_bytes ||
          next.spill_dir != cur.spill_dir || next.act_scales != cur.act_scales ||
          next.hessians != cur.hessians || next.is_nvfp4_hadamard != cur.is_nvfp4_hadamard ||

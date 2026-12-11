@@ -1,5 +1,7 @@
 #pragma once
 
+#include "models/h3/dwd_rgb_fold.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime_api.h>
 
@@ -58,6 +60,6 @@ void indexed_attend(const __nv_bfloat16* q_ring, const __nv_bfloat16* k_ring,
                     int total_tiles, __nv_bfloat16* out_ring, cudaStream_t stream);
 
 void unpatchify_rgb(const __nv_bfloat16* patches, int n_lat, int h, int w, int pt,
-                    std::uint8_t* rgb_out, cudaStream_t stream);
+                    std::uint8_t* rgb_out, const DwdRgbFold& fold, cudaStream_t stream);
 
 }
