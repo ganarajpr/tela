@@ -68,6 +68,7 @@ struct ModelSpec {
   bool supports_controlnet = false;
   bool supports_dials = false;
   bool supports_prompt_refs = false;
+  bool supports_spectral_trace = false;
   std::size_t min_vram_bytes = 0;
 };
 

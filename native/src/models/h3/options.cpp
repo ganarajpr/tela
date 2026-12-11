@@ -670,6 +670,39 @@ engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
   };
 }
 
+void check_spectral(const Options& options) {
+  const spectral::Config& cfg = options.spectral;
+  if (!cfg.active()) {
+    if (!cfg.schedule_spec.empty())
+      throw engine::ValidationError("spectral-schedule: requires --spectral-trace fixed", "spectral-schedule");
+    return;
+  }
+  if (cfg.mode == spectral::Mode::fixed && cfg.schedule_spec.empty())
+    throw engine::ValidationError("spectral-trace: fixed requires --spectral-schedule <spec>", "spectral-schedule");
+  if (cfg.mode != spectral::Mode::fixed && !cfg.schedule_spec.empty())
+    throw engine::ValidationError("spectral-schedule: only valid with --spectral-trace fixed", "spectral-schedule");
+  const auto conflict = [](const char* flag) {
+    throw engine::ValidationError(std::string("spectral-trace: cannot be combined with --") + flag, flag);
+  };
+  if (options.window_frames > 0) conflict("window-frames");
+  if (options.pack.is_remake) conflict("remake");
+  if (options.pack.diff_diffusion == engine::DiffDiffusion::on) conflict("diff-diffusion");
+  if (!options.canvas.empty()) conflict("canvas");
+  if (!options.mask.empty()) conflict("mask");
+  if (options.pack.is_facefix) conflict("facefix");
+  if (options.stop_after_step > 0) conflict("stop-after-step");
+  if (options.pack.resume_step > 0) conflict("resume-step");
+  if (!options.controlnet.empty()) conflict("controlnet");
+  if (options.latent_upscaler.active()) conflict("latent-upscaler");
+  if (options.pack.keyframe_until > 0.f) conflict("keyframe-until");
+  if (options.pack.denoise < 1.f) conflict("denoise");
+  if (!supports_spectral_trace(options.pack.sampler))
+    throw engine::ValidationError(
+        "spectral-trace: needs a supported single-stage sampler (lcm, euler, piflow, res_multistep or dpmpp_2m), got --sampler " +
+            options.sampler_name,
+        "sampler");
+}
+
 Options parse(const engine::Options& common, bool dedupe_loras) {
   Options opts;
   ParseState state;
@@ -708,6 +741,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
   if (!common.has_explicit_spill_dir && !common.spill_dir.empty()) opts.spill_dir = common.spill_dir;
   if (!common.has_explicit_gpu_limit) opts.gpu_limit = common.gpu_limit;
   if (!common.has_explicit_preload_codecs) opts.is_preload_codecs = common.is_preload_codecs;
+  check_spectral(opts);
   return opts;
 }
 

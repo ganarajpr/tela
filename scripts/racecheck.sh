@@ -84,6 +84,7 @@ TESTS=(
   "test_relayvsr_dit_and_flash_vae"
   "test_h3_latent_upscaler"
   "test_kernels_controlnet"
+  "test_kernels_spectral"
 )
 
 START_S=$(date +%s.%N)

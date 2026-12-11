@@ -68,6 +68,31 @@ void apply_dial(Options& opts, std::string_view key, std::string_view value, boo
   else opts.dials.push_back(spec);
 }
 
+void apply_spectral_trace(Options& opts, std::string_view key, std::string_view value, const RepeatState& seen) {
+  static constexpr std::pair<std::string_view, spectral::Mode> k_modes[] = {
+      {"off", spectral::Mode::off}, {"on", spectral::Mode::online}, {"fixed", spectral::Mode::fixed}};
+  opts.spectral.mode = named(key, value, k_modes, ascii_lower(trim(value)));
+  if (opts.spectral.mode != spectral::Mode::fixed && !seen.has_spectral_schedule) opts.spectral.schedule_spec.clear();
+}
+
+void apply_spectral_delta(Options& opts, std::string_view key, std::string_view value) {
+  const float delta = number<float>(key, value, value);
+  if (!(delta > 0.f && delta < 1.f)) fail(key, value, "must be in (0, 1)");
+  opts.spectral.delta = delta;
+}
+
+void apply_spectral_min_scale(Options& opts, std::string_view key, std::string_view value) {
+  const float scale = number<float>(key, value, value);
+  if (!(scale == 0.f || (scale > 0.f && scale <= 1.f))) fail(key, value, "must be 0 (auto) or in (0, 1]");
+  opts.spectral.min_scale = scale;
+}
+
+void apply_spectral_schedule(Options& opts, std::string_view key, std::string_view value, RepeatState& seen) {
+  seen.has_spectral_schedule = true;
+  opts.spectral.schedule_spec = std::string(trim(value));
+  if (opts.spectral.schedule_spec.empty()) fail(key, value, "is empty");
+}
+
 void apply_quant(Options& opts, std::string_view value) {
   const std::size_t eq = value.find('=');
   if (eq == std::string_view::npos || eq == 0 || eq + 1 == value.size() ||
@@ -221,6 +246,11 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
   if (norm == "capture-hessians") { set_path(opts.capture_hessians, norm, value); return true; }
   if (norm == "lora") { apply_lora(opts, norm, value, seen.has_loras); return true; }
   if (norm == "dial") { apply_dial(opts, norm, value, seen.has_dials); return true; }
+  if (norm == "spectral-trace") { apply_spectral_trace(opts, norm, value, seen); return true; }
+  if (norm == "spectral-delta") { apply_spectral_delta(opts, norm, value); return true; }
+  if (norm == "spectral-min-scale") { apply_spectral_min_scale(opts, norm, value); return true; }
+  if (norm == "spectral-calib") { parse::set_opt_path(opts.spectral.calib_path, norm, value); return true; }
+  if (norm == "spectral-schedule") { apply_spectral_schedule(opts, norm, value, seen); return true; }
   if (norm == "format") {
     static constexpr std::pair<std::string_view, linear::Format> k_formats[] = {
         {"int4", linear::Format::int4}, {"int8", linear::Format::int8}, {"nvfp4", linear::Format::nvfp4},
@@ -348,6 +378,11 @@ std::span<const OptionDef> option_defs() noexcept {
       {"capture-hessians", OptionKind::host_path, HttpPolicy::deny},
       {"lora", OptionKind::model_asset, HttpPolicy::deny, OptionRole::none, "loras", true},
       {"dial", OptionKind::model_asset, HttpPolicy::bare_model_id, OptionRole::none, "dials", true, false, true},
+      {"spectral-trace", OptionKind::text, HttpPolicy::allow},
+      {"spectral-delta", OptionKind::number, HttpPolicy::allow},
+      {"spectral-min-scale", OptionKind::number, HttpPolicy::allow},
+      {"spectral-calib", OptionKind::host_path, HttpPolicy::deny},
+      {"spectral-schedule", OptionKind::text, HttpPolicy::allow},
       {"format", OptionKind::text, HttpPolicy::deny},
       {"hadamard", OptionKind::flag, HttpPolicy::deny},
       {"device", OptionKind::integer, HttpPolicy::deny},
@@ -634,6 +669,12 @@ void validate_prompt_refs(const Options& opts, const ModelSpec& spec) {
   if (opts.prompt_refs.empty() || spec.supports_prompt_refs) return;
   const std::string family = (spec.family && *spec.family) ? std::string(spec.family) : std::string("this model");
   throw ValidationError("refs: " + family + " does not support :prompt references", "refs");
+}
+
+void validate_spectral_trace(const Options& opts, const ModelSpec& spec) {
+  if (!opts.spectral.active() || spec.supports_spectral_trace) return;
+  const std::string family = (spec.family && *spec.family) ? std::string(spec.family) : std::string("this model");
+  throw ValidationError("spectral-trace: " + family + " does not support --spectral-trace", "spectral-trace");
 }
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& opts) {

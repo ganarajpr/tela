@@ -5,6 +5,7 @@
 #include "gpu/profile.h"
 #include "lora/lora.h"
 #include "models/common/dial.h"
+#include "models/common/spectral.h"
 #include "plan/plan.h"
 
 #include <cmath>
@@ -97,6 +98,7 @@ struct Options {
   std::string text_quant;
   std::optional<UpscalerSpec> upscaler;
   ControlSpec controlnet;
+  tela::spectral::Config spectral;
   std::filesystem::path control;
   PromptRefs prompt_refs;
   std::vector<std::string> extra;
@@ -125,6 +127,7 @@ std::string preset_label(const Options& opts);
 struct RepeatState {
   bool has_loras = false;
   bool has_dials = false;
+  bool has_spectral_schedule = false;
 };
 
 bool apply_option(Options& opts, std::string_view normalized_key, std::string_view value, RepeatState& seen);
@@ -141,6 +144,7 @@ ControlSpec parse_control_spec(std::string_view key, std::string_view value);
 void validate_control(const Options& opts, const ModelSpec& spec, bool require_media = true);
 void validate_dials(const Options& opts, const ModelSpec& spec);
 void validate_prompt_refs(const Options& opts, const ModelSpec& spec);
+void validate_spectral_trace(const Options& opts, const ModelSpec& spec);
 using parse::ValidationError;
 
 std::span<const OptionDef> option_defs() noexcept;

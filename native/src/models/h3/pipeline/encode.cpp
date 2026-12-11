@@ -6,11 +6,13 @@
 #include "engine/media.h"
 #include "models/common/vram.h"
 #include "models/h3/codecopsd.h"
+#include "models/h3/dit_spectral.h"
 #include "models/h3/pack.h"
 #include "models/h3/prompt_format.h"
 #include "models/h3/refmod.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <format>
@@ -27,6 +29,8 @@ namespace tela::models::h3 {
 namespace {
 
 namespace fs = std::filesystem;
+
+constexpr std::array<std::string_view, 2> k_h3_default_calib_names = {"h3-spectral-calib.json", "h3-spectral-calib-720p.json"};
 
 struct EncodeContext {
   cudaStream_t stream = nullptr;
@@ -384,9 +388,12 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
                                  : engine::pack(*src_encoded, s.eff, s.eff_pack));
     s.request.control_latent = std::move(s.control_latent);
     s.request.control = opts.controlnet.schedule;
+    s.request.spectral = spectral::resolve_config(opts.spectral, opts.models, opts.has_explicit_models, k_h3_default_calib_names);
+    model::coarse::check_request(s.request);
     out.pack_ms += since_ms(mark);
     return;
   }
+  if (opts.spectral.active()) throw std::runtime_error("spectral-trace: is incompatible with windowed mode");
 
   const std::vector<engine::Prompt> win_prompts = window_prompts(opts, model, codecs, s, stream, out);
   s.wpacked = engine::pack_windows(*src_encoded, s.eff, s.eff_pack, s.wplan, opts.is_window_rope_global, win_prompts);

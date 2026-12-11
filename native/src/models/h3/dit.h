@@ -12,6 +12,7 @@
 #include "models/h3/ref_lora.h"
 #include "models/common/sampler.h"
 #include "models/h3/config.h"
+#include "models/common/spectral.h"
 #include "models/h3/step_head.h"
 #include "plan/plan.h"
 
@@ -70,10 +71,12 @@ struct Request {
   bool force_row_mod = false, force_video_head_t = false;
   int stop_after_step = 0;
   std::vector<layout::Layout> extra_layouts;
+  tela::spectral::Config spectral;
   std::vector<float> control_latent;
   std::vector<float> dial_shift;
   engine::ControlSchedule control;
 
+  bool has_cfg() const noexcept { return cfg_scale > 1.0f && !text_uncond.empty() && layout_uncond.rows > 0; }
   bool use_no_kf_layout(float sigma) const noexcept {
     return layout_no_kf.rows > 0 && keyframe_until > 0.f && sigma < keyframe_until;
   }
@@ -81,6 +84,21 @@ struct Request {
     return use_no_kf_layout(sigma) ? layout_no_kf : layout;
   }
 };
+
+struct StepSigmas {
+  float video = 0.f;
+  float audio = 0.f;
+  float next_video = 0.f;
+  float next_audio = 0.f;
+};
+
+struct StepView {
+  const layout::Layout* layout = nullptr;
+  int video_h = 0, video_w = 0;
+  StepSigmas sigmas;
+};
+
+StepView step_view(const Request& request, const EvalPoint& eval);
 
 struct Result {
   std::vector<float> video, audio;
@@ -211,6 +229,11 @@ struct Buffers {
   std::int32_t* video_head_t = nullptr;
   int video_head_stride = 0;
   bool use_step_staging = false;
+  float* spectral_eps = nullptr;
+  void* spectral_scratch = nullptr;
+  double *ring_cross = nullptr, *ring_power = nullptr;
+  int* ring_counts = nullptr;
+  int ring_capacity = 0;
   float* control_latent = nullptr;
   __nv_bfloat16* control_c = nullptr;
 };
@@ -325,6 +348,7 @@ struct Modulation {
 };
 float diff_threshold_for_step(const Request& request, int step, bool for_output = false) noexcept;
 Modulation assign_modulation(const Request& request, float sigma, float diff_threshold = -1.f);
+Modulation assign_modulation(const Request& request, const StepView& view, float diff_threshold = -1.f);
 
 void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloat16* text, cudaStream_t stream,
                  bool apply_dial = true);
@@ -340,7 +364,7 @@ void run_block(Model& model, const plan::Position& at, const Modulation& mod, co
                __nv_bfloat16* h, cudaStream_t stream, const layout::Layout* h3_layout = nullptr);
 
 void evaluate(Model& model, const Request& request, int step, const plan::Settings& attention, const float* x_in,
-              float* denoised, cudaStream_t stream);
+              float* denoised, cudaStream_t stream, const StepView* view = nullptr);
 
 void mask_input(const Request& request, const Latents& latents, int step, const float* x, float* x_in, cudaStream_t stream);
 void mask_output(const Latents& latents, float* denoised, cudaStream_t stream);
