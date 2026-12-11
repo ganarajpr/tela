@@ -38,10 +38,6 @@ void conv1d_silu(const __nv_bfloat16* x, const float* weight, const float* state
                  float* state_out, __nv_bfloat16* out, int tokens, int channels, int conv_k,
                  cudaStream_t stream, int x_row_stride = 0);
 
-void conv1d_silu(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* state_in,
-                 float* state_out, __nv_bfloat16* out, int tokens, int channels, int conv_k,
-                 cudaStream_t stream, int x_row_stride = 0);
-
 void compute_gates(const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log,
                    const float* dt_bias, int tokens, int v_heads, float* g_out, float* beta_out,
                    cudaStream_t stream, bool a_is_neg_exp = false);
@@ -65,16 +61,6 @@ void recurrent_step_fused(const Shape& shape, const __nv_bfloat16* q, const __nv
                           const float* dt_bias, bool a_is_neg_exp, const float* state_in,
                           float* state_out, float* out, int tokens, cudaStream_t stream,
                           int ba_stride = 0);
-
-void recurrent_step_fused(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
-                          const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
-                          const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log,
-                          const float* dt_bias, bool a_is_neg_exp, const float* state_in,
-                          float* state_out, __nv_bfloat16* out, int tokens, cudaStream_t stream,
-                          int ba_stride = 0);
-
-void rms_norm_gated_silu(const float* x, const __nv_bfloat16* z, const float* weight, int rows,
-                         int head_dim, float eps, __nv_bfloat16* out, cudaStream_t stream);
 
 void rms_norm_gated_silu(const __nv_bfloat16* x, const __nv_bfloat16* z, const float* weight,
                          int rows, int head_dim, float eps, __nv_bfloat16* out,

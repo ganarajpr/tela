@@ -304,15 +304,49 @@ void test_swiglu7() {
 
 void test_patch_block_gate_sinusoid_snake() {
   {
-    constexpr int k_c = 4, k_t = 2, k_h = 4, k_w = 6;
+    constexpr int k_c = 6, k_t = 4, k_h = 4, k_w = 6, k_pt = 2, k_ph = 2, k_pw = 2;
     std::vector<float> src(static_cast<std::size_t>(k_c * k_t * k_h * k_w));
     for (std::size_t i = 0; i < src.size(); ++i) src[i] = static_cast<float>(i + 1);
     DeviceBuf<float> d_src(src.size()), d_tok(src.size()), d_back(src.size());
     d_src.upload(src);
-    patchify_3d_f32(d_src.ptr, d_tok.ptr, k_c, k_t, k_h, k_w, 1, 2, 2, nullptr);
-    unpatchify_3d_f32(d_tok.ptr, d_back.ptr, k_c, k_t, k_h, k_w, 1, 2, 2, nullptr);
+    patchify_3d_f32(d_src.ptr, d_tok.ptr, k_c, k_t, k_h, k_w, k_pt, k_ph, k_pw, nullptr);
+    unpatchify_3d_f32(d_tok.ptr, d_back.ptr, k_c, k_t, k_h, k_w, k_pt, k_ph, k_pw, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
-    require(check::rel_l2(d_back.download(), src) == 0.0, "patchify_3d/unpatchify_3d round-trip mismatch");
+    require(check::rel_l2(d_back.download(), src) == 0.0, "patchify_3d/unpatchify_3d (2x2x2) round-trip mismatch");
+
+    // Verify exact ((lpt * ph + lph) * pw + lpw) * c_raw + ci column order (matching PreviewDit ref packing).
+    const std::vector<float> got_tok = d_tok.download();
+    const int pdim = k_pt * k_ph * k_pw * k_c;
+    for (int ti = 0; ti < k_t / k_pt; ++ti) {
+      for (int hi = 0; hi < k_h / k_ph; ++hi) {
+        for (int wi = 0; wi < k_w / k_pw; ++wi) {
+          const std::size_t tok = (std::size_t(ti) * (k_h / k_ph) + hi) * (k_w / k_pw) + wi;
+          int col = 0;
+          for (int lpt = 0; lpt < k_pt; ++lpt) {
+            for (int lph = 0; lph < k_ph; ++lph) {
+              for (int lpw = 0; lpw < k_pw; ++lpw) {
+                for (int ci = 0; ci < k_c; ++ci) {
+                  const std::size_t s_idx =
+                      ((std::size_t(ci) * k_t + (ti * k_pt + lpt)) * k_h + (hi * k_ph + lph)) * k_w +
+                      (wi * k_pw + lpw);
+                  require(got_tok[tok * std::size_t(pdim) + std::size_t(col++)] == src[s_idx],
+                          "patchify_3d_f32 column packing order mismatch");
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    DeviceBuf<float> d_ts(20);
+    fill_preview_timesteps(d_ts.ptr, 20, 6, 10, 4, 0.75f, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const std::vector<float> got_ts = d_ts.download();
+    for (int i = 0; i < 20; ++i) {
+      const float exp_t = (i < 6 || (i >= 10 && i < 14)) ? 0.75f : 0.0f;
+      require(got_ts[static_cast<std::size_t>(i)] == exp_t, "fill_preview_timesteps mismatch");
+    }
   }
 
   {

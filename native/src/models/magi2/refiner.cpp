@@ -10,7 +10,6 @@
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
-#include "core/spill_file.h"
 #include "gpu/profile.h"
 #include "kernels/attn/phases.h"
 #include "kernels/linear/blas.h"
@@ -19,7 +18,7 @@
 #include "models/common/linear_slot.h"
 #include "models/common/vram.h"
 #include "models/magi2/kernels/patch.h"
-#include "models/magi2/preview.h"
+#include "models/magi2/weights.h"
 #include "nn/ctx.h"
 
 #include <cuda_bf16.h>
@@ -70,12 +69,16 @@ struct DeviceCsr {
 };
 
 struct WarmShapeKey {
+  int device = 0;
+  int attn_path = 0;
   int video_t = 0, video_h = 0, video_w = 0;
   int audio_len = 0, text_len = 0;
   bool operator==(const WarmShapeKey&) const = default;
 };
 
 struct GraphKey {
+  int device = 0;
+  cudaStream_t stream = nullptr;
   int video_t = 0, video_h = 0, video_w = 0;
   int audio_len = 0, text_len = 0;
   int attn_path = 0;
@@ -122,9 +125,9 @@ void run_refiner_layer(nn::Ctx& c, const BackboneConfig& cfg, const detail::Refi
   const auto f32_at = [&](std::size_t off) -> const float* {
     return base ? reinterpret_cast<const float*>(base + off) : nullptr;
   };
-  const model::LinearSlot qkv_slot = detail::bind_linear_slot(base, lay.linear_qkv);
-  const model::LinearSlot g_slot = cfg.has_attn_gate ? detail::bind_linear_slot(base, lay.linear_g) : model::LinearSlot{};
-  const model::LinearSlot proj_slot = detail::bind_linear_slot(base, lay.linear_proj);
+  const model::LinearSlot qkv_slot = model::bind_linear_slot(base, lay.linear_qkv);
+  const model::LinearSlot g_slot = cfg.has_attn_gate ? model::bind_linear_slot(base, lay.linear_g) : model::LinearSlot{};
+  const model::LinearSlot proj_slot = model::bind_linear_slot(base, lay.linear_proj);
 
   {
     auto attn_scope = c.scope();
@@ -151,9 +154,9 @@ void run_refiner_layer(nn::Ctx& c, const BackboneConfig& cfg, const detail::Refi
           }
           __nv_bfloat16* km = k_buf.data ? (k_buf.data + std::size_t(glob) * std::size_t(kv_size)) : nullptr;
           __nv_bfloat16* vm = v_buf.data ? (v_buf.data + std::size_t(glob) * std::size_t(kv_size)) : nullptr;
-          model::linear_forward(c, detail::slice_linear_rows(qkv_slot, base_row + q_size, kv_size), {xn, cnt, H},
+          model::linear_forward(c, model::slice_linear_rows(qkv_slot, base_row + q_size, kv_size), {xn, cnt, H},
                                 {km, cnt, kv_size});
-          model::linear_forward(c, detail::slice_linear_rows(qkv_slot, base_row + q_size + kv_size, kv_size),
+          model::linear_forward(c, model::slice_linear_rows(qkv_slot, base_row + q_size + kv_size, kv_size),
                                 {xn, cnt, H}, {vm, cnt, kv_size});
           if (!c.is_measuring()) {
             norm::rms_norm(km, f32_at(lay.k_norm) + std::size_t(m) * D, cnt * KV, D, k_rms_eps, km, c.stream);
@@ -202,12 +205,12 @@ void run_refiner_layer(nn::Ctx& c, const BackboneConfig& cfg, const detail::Refi
           if (!c.is_measuring()) {
             norm::rms_norm(xm, f32_at(lay.attn_pre_norm) + std::size_t(m) * H, cnt, H, k_rms_eps, xn, c.stream);
           }
-          model::linear_forward(c, detail::slice_linear_rows(qkv_slot, base_row, q_size), {xn, cnt, H},
+          model::linear_forward(c, model::slice_linear_rows(qkv_slot, base_row, q_size), {xn, cnt, H},
                                 {qm, cnt, q_size});
           if (cfg.has_attn_gate) {
             __nv_bfloat16* gm = g_chunk.data ? (g_chunk.data + std::size_t(loc) * std::size_t(gate_dim)) : nullptr;
             const model::LinearSlot g_m =
-                (lay.attn_mod == 1) ? g_slot : detail::slice_linear_rows(g_slot, m * gate_dim, gate_dim);
+                (lay.attn_mod == 1) ? g_slot : model::slice_linear_rows(g_slot, m * gate_dim, gate_dim);
             model::linear_forward(c, g_m, {xn, cnt, H}, {gm, cnt, gate_dim});
           }
           if (!c.is_measuring()) {
@@ -252,7 +255,7 @@ void run_refiner_layer(nn::Ctx& c, const BackboneConfig& cfg, const detail::Refi
 
         for_each_chunk_mod(segs, lay.attn_mod, q_row0, rows, [&](int m, int loc, int glob, int cnt) {
           const model::LinearSlot p_m =
-              (lay.attn_mod == 1) ? proj_slot : detail::slice_linear_rows(proj_slot, m * H, H);
+              (lay.attn_mod == 1) ? proj_slot : model::slice_linear_rows(proj_slot, m * H, H);
           const __nv_bfloat16* am = attn_out.data ? (attn_out.data + std::size_t(loc) * std::size_t(q_size)) : nullptr;
           __nv_bfloat16* pm = proj_out.data ? (proj_out.data + std::size_t(loc) * std::size_t(H)) : nullptr;
           model::linear_forward(c, p_m, {am, cnt, q_size}, {pm, cnt, H});
@@ -273,15 +276,15 @@ void run_refiner_layer(nn::Ctx& c, const BackboneConfig& cfg, const detail::Refi
     auto act_buf = c.alloc<__nv_bfloat16>(max_m, inter);
     auto dn_buf = c.alloc<__nv_bfloat16>(max_m, H);
 
-    const model::LinearSlot up_slot = detail::bind_linear_slot(base, lay.up_gate_proj);
-    const model::LinearSlot dn_slot = detail::bind_linear_slot(base, lay.down_proj);
+    const model::LinearSlot up_slot = model::bind_linear_slot(base, lay.up_gate_proj);
+    const model::LinearSlot dn_slot = model::bind_linear_slot(base, lay.down_proj);
     for (int m = 0; m < lay.mlp_mod; ++m) {
       const int beg = (lay.mlp_mod == 1) ? 0 : detail::seg_range(segs, m).first;
       const int cnt = (lay.mlp_mod == 1) ? segs.total : detail::seg_range(segs, m).second;
       if (cnt <= 0) continue;
       const model::LinearSlot up_m =
-          (lay.mlp_mod == 1) ? up_slot : detail::slice_linear_rows(up_slot, m * (2 * inter), 2 * inter);
-      const model::LinearSlot dn_m = (lay.mlp_mod == 1) ? dn_slot : detail::slice_linear_rows(dn_slot, m * H, H);
+          (lay.mlp_mod == 1) ? up_slot : model::slice_linear_rows(up_slot, m * (2 * inter), 2 * inter);
+      const model::LinearSlot dn_m = (lay.mlp_mod == 1) ? dn_slot : model::slice_linear_rows(dn_slot, m * H, H);
       const float* nw = f32_at(lay.mlp_pre_norm) ? (f32_at(lay.mlp_pre_norm) + std::size_t(m) * H) : nullptr;
       for (int off = 0; off < cnt; off += k_mlp_chunk) {
         const int rows = std::min(k_mlp_chunk, cnt - off);
@@ -307,7 +310,7 @@ struct RefinerStepCacheKey {
   int s_pad_c = 0, s_pad_u = 0;
   bool uncond_only = false, cfg_dual = false;
   const Conditioning* cond = nullptr;
-  std::size_t txt_c_size = 0, txt_u_size = 0;
+  std::uint64_t cond_hash = 0;
   bool operator==(const RefinerStepCacheKey&) const = default;
 };
 
@@ -321,7 +324,6 @@ struct RefinerDit::Impl {
   bool allow_cuda_graph = true;
   std::size_t vram_budget_bytes = 0;
   std::size_t slot_bytes = 0;
-  bool direct_stream = false;
   bool quant_fallback_noted = false;
   bool q_chunk_noted = false;
   bool ring_noted = false;
@@ -338,7 +340,6 @@ struct RefinerDit::Impl {
   std::vector<std::vector<std::byte>> direct_meta;
   std::vector<std::vector<Copy>> direct_copies;
 
-  LayerTable table;
   PinnedUploader uploader{"magi2_refiner_upload"};
   Heap weights_heap;
   Arena scratch_arena;
@@ -404,9 +405,9 @@ struct RefinerDit::Impl {
     attn::validate_listed_tiles(csr.tile_offsets, csr.tile_keys, csr.q_tiles, csr.kv_tiles);
 
     Bump b = Bump::measure();
-    const std::size_t off_o = detail::bump_alloc_off(b, csr.tile_offsets.size() * sizeof(std::int32_t));
-    const std::size_t off_k = detail::bump_alloc_off(b, csr.tile_keys.size() * sizeof(std::int32_t));
-    const std::size_t off_m = detail::bump_alloc_off(b, csr.tile_valid_mask.size() * sizeof(std::uint64_t));
+    const std::size_t off_o = model::bump_align_off(b, csr.tile_offsets.size() * sizeof(std::int32_t));
+    const std::size_t off_k = model::bump_align_off(b, csr.tile_keys.size() * sizeof(std::int32_t));
+    const std::size_t off_m = model::bump_align_off(b, csr.tile_valid_mask.size() * sizeof(std::uint64_t));
     const std::size_t total = round_up(b.bytes(), detail::k_magi2_align_bytes);
 
     graph_cache.clear();
@@ -490,20 +491,18 @@ struct RefinerDit::Impl {
   void ensure_step_cache(const RefinerStepInput& in, int t_tok, int h_tok, int w_tok, int n_aud, int n_txt_primary,
                          int n_txt_uncond, int s_pad_c, int s_pad_u, bool uncond_only, bool cfg_dual,
                          cudaStream_t stream) {
-    const std::size_t tc_sz = in.cond ? (uncond_only ? in.cond->neg_text_embeds.size() : in.cond->text_embeds.size()) : 0;
-    const std::size_t tu_sz = (cfg_dual && in.cond) ? in.cond->neg_text_embeds.size() : 0;
     const RefinerStepCacheKey key{t_tok,       h_tok,   w_tok,   n_aud,   n_txt_primary, n_txt_uncond, s_pad_c,
-                                  s_pad_u,     uncond_only, cfg_dual, in.cond, tc_sz,         tu_sz};
+                                  s_pad_u,     uncond_only, cfg_dual, in.cond, detail::hash_cond(in.cond)};
     if (step_cache_arena.capacity() > 0 && step_cache_key == key) return;
 
     Bump b = Bump::measure();
-    sc_pos_c = detail::bump_alloc_off(b, std::size_t(s_pad_c) * 3u * sizeof(float));
-    sc_pos_u = cfg_dual ? detail::bump_alloc_off(b, std::size_t(s_pad_u) * 3u * sizeof(float)) : 0;
+    sc_pos_c = model::bump_align_off(b, std::size_t(s_pad_c) * 3u * sizeof(float));
+    sc_pos_u = cfg_dual ? model::bump_align_off(b, std::size_t(s_pad_u) * 3u * sizeof(float)) : 0;
     sc_txt_c = (n_txt_primary > 0)
-                   ? detail::bump_alloc_off(b, std::size_t(n_txt_primary) * std::size_t(cfg.text_ch) * sizeof(float))
+                   ? model::bump_align_off(b, std::size_t(n_txt_primary) * std::size_t(cfg.text_ch) * sizeof(float))
                    : 0;
     sc_txt_u = (cfg_dual && n_txt_uncond > 0)
-                   ? detail::bump_alloc_off(b, std::size_t(n_txt_uncond) * std::size_t(cfg.text_ch) * sizeof(float))
+                   ? model::bump_align_off(b, std::size_t(n_txt_uncond) * std::size_t(cfg.text_ch) * sizeof(float))
                    : 0;
     const std::size_t total = round_up(b.bytes(), detail::k_magi2_align_bytes);
     if (step_cache_arena.capacity() < total) {
@@ -551,7 +550,12 @@ struct RefinerDit::Impl {
     if (plan.resident_layers != resident_layers || plan.ring_slots != ring_slots || weights_heap.mapped_bytes() == 0) {
       graph_cache.clear();
       stream_ring.reset();
+      stream_pieces = {};
+      host_pin_cache.reset();
       uploader.drain();
+      resident_bytes = 0;
+      resident_layers = 0;
+      ring_slots = 0;
       weights_heap.reset();
 
       std::size_t res_bytes = 0;
@@ -562,26 +566,20 @@ struct RefinerDit::Impl {
       auto* wbase = static_cast<std::byte*>(weights_heap.base());
       std::size_t off = 0;
       for (int i = 0; i < plan.resident_layers; ++i) {
-        if (direct_stream) detail::upload_layer_direct(uploader, direct_copies[static_cast<std::size_t>(i)], wbase + off, stream);
-        else uploader.upload(wbase + off, table.source(i), stream);
+        model::upload_layer_direct(uploader, direct_copies[static_cast<std::size_t>(i)], wbase + off, stream);
         off += layer_bytes[static_cast<std::size_t>(i)];
+      }
+      if (plan.resident_layers < cfg.layers) {
+        stream_pieces = detail::build_stream_pieces(plan.resident_layers, cfg.layers, slot_bytes, true, direct_copies);
+        (void)detail::build_pinned_host_cache(stream_pieces, host_pin_cache, uploader, st_direct.get(), device);
+        if (!ring_noted) {
+          perf::state().note("magi2.ring_stream", "refiner_direct_ring");
+          ring_noted = true;
+        }
       }
       resident_bytes = res_bytes;
       resident_layers = plan.resident_layers;
       ring_slots = plan.ring_slots;
-
-      if (resident_layers < cfg.layers) {
-        stream_pieces = detail::build_stream_pieces(resident_layers, cfg.layers, slot_bytes, direct_stream,
-                                                    direct_copies, table);
-        (void)detail::build_pinned_host_cache(stream_pieces, host_pin_cache, uploader, st_direct.get(), device);
-        if (!ring_noted) {
-          perf::state().note("magi2.ring_stream", direct_stream ? "refiner_direct_ring" : "refiner_table_ring");
-          ring_noted = true;
-        }
-      } else {
-        stream_pieces = {};
-        host_pin_cache.reset();
-      }
     }
     if (scratch_arena.capacity() < scratch_need) {
       graph_cache.clear();
@@ -597,8 +595,9 @@ struct RefinerDit::Impl {
     const auto f32_a = [&](std::size_t off) { return reinterpret_cast<const float*>(abase + off); };
     auto scope = c.scope();
 
+    const int c_raw = cfg.video_ch / (cfg.patch_t * cfg.patch_h * cfg.patch_w);
     auto vid_toks = c.alloc<float>(n_vid_raw, cfg.video_ch);
-    kernels::patchify_3d_f32(in.video_latent, vid_toks.data, cfg.video_ch, in.video_t, in.video_h, in.video_w,
+    kernels::patchify_3d_f32(in.video_latent, vid_toks.data, c_raw, in.video_t, in.video_h, in.video_w,
                              cfg.patch_t, cfg.patch_h, cfg.patch_w, c.stream);
 
     auto vid_bf16 = c.alloc<__nv_bfloat16>(n_vid_raw, H);
@@ -664,7 +663,8 @@ struct RefinerDit::Impl {
                              vid_toks.data + std::size_t(r0) * std::size_t(cfg.video_ch), nullptr, rows, cfg.video_ch,
                              H, c.stream);
     }
-    kernels::unpatchify_3d_f32(vid_toks.data, vid_out, cfg.video_ch, video_t, video_h, video_w, cfg.patch_t, cfg.patch_h,
+    const int c_raw = cfg.video_ch / (cfg.patch_t * cfg.patch_h * cfg.patch_w);
+    kernels::unpatchify_3d_f32(vid_toks.data, vid_out, c_raw, video_t, video_h, video_w, cfg.patch_t, cfg.patch_h,
                                cfg.patch_w, c.stream);
 
     if (segs.audio_count > 0 && aud_out != nullptr) {
@@ -720,43 +720,22 @@ std::unique_ptr<RefinerDit> RefinerDit::open(const fs::path& checkpoint, const R
     impl->quant_fallback_noted = true;
   }
 
-  impl->direct_stream = true;
-  if (impl->direct_stream) {
-    impl->direct_meta.resize(static_cast<std::size_t>(impl->cfg.layers));
-    impl->direct_copies.resize(static_cast<std::size_t>(impl->cfg.layers));
-    for (int i = 0; i < impl->cfg.layers; ++i) {
-      const auto& lay = impl->layouts[static_cast<std::size_t>(i)];
-      auto& meta = impl->direct_meta[static_cast<std::size_t>(i)];
-      meta.assign(lay.meta_bytes, std::byte{0});
-      detail::stage_refiner_layer_meta(*st, impl->uploader, impl->cfg, lay, i, meta.data());
+  impl->direct_meta.resize(static_cast<std::size_t>(impl->cfg.layers));
+  impl->direct_copies.resize(static_cast<std::size_t>(impl->cfg.layers));
+  for (int i = 0; i < impl->cfg.layers; ++i) {
+    const auto& lay = impl->layouts[static_cast<std::size_t>(i)];
+    auto& meta = impl->direct_meta[static_cast<std::size_t>(i)];
+    meta.assign(lay.meta_bytes, std::byte{0});
+    detail::stage_refiner_layer_meta(*st, impl->uploader, impl->cfg, lay, i, meta.data());
 
-      auto& cps = impl->direct_copies[static_cast<std::size_t>(i)];
-      cps.push_back(Copy{meta.data(), 0, meta.size(), nullptr});
-      std::vector<std::pair<std::size_t, ByteSource>> slices;
-      detail::collect_refiner_layer_slices(*st, impl->cfg, lay, i, slices);
-      for (const auto& [off, src] : slices) cps.push_back(Copy{src.ptr(), off, src.bytes, src.file});
-    }
-    st->drop_pages();
-    impl->st_direct = std::move(st);
-  } else {
-    impl->table = LayerTable::open(impl->layer_bytes, opts.spill_dir);
-    for (int i = 0; i < impl->cfg.layers; ++i) {
-      const auto& lay = impl->layouts[static_cast<std::size_t>(i)];
-      std::byte* dst = impl->table.stage(i);
-      std::memset(dst, 0, lay.meta_bytes);
-      detail::stage_refiner_layer_meta(*st, impl->uploader, impl->cfg, lay, i, dst);
-
-      std::vector<std::pair<std::size_t, ByteSource>> slices;
-      detail::collect_refiner_layer_slices(*st, impl->cfg, lay, i, slices);
-      std::vector<HostCopy> host_copies;
-      host_copies.reserve(slices.size());
-      for (const auto& [off, src] : slices) host_copies.push_back({dst + off, src});
-      if (!host_copies.empty()) impl->uploader.read_host_batch(host_copies);
-      impl->table.commit(i);
-      st->drop_pages();
-    }
-    if (!impl->table.spilled()) (void)impl->table.pin(0, "magi2.host_pin_fallback");
+    auto& cps = impl->direct_copies[static_cast<std::size_t>(i)];
+    cps.push_back(Copy{meta.data(), 0, meta.size(), nullptr});
+    std::vector<std::pair<std::size_t, ByteSource>> slices;
+    detail::collect_refiner_layer_slices(*st, impl->cfg, lay, i, slices);
+    for (const auto& [off, src] : slices) cps.push_back(Copy{src.ptr(), off, src.bytes, src.file});
   }
+  st->drop_pages();
+  impl->st_direct = std::move(st);
 
   return std::unique_ptr<RefinerDit>(new RefinerDit(std::move(impl)));
 }
@@ -765,7 +744,7 @@ const BackboneConfig& RefinerDit::config() const noexcept { return impl_->cfg; }
 int RefinerDit::device() const noexcept { return impl_->device; }
 int RefinerDit::resident_layers() const noexcept { return impl_->resident_layers; }
 int RefinerDit::ring_slots() const noexcept { return impl_->ring_slots; }
-bool RefinerDit::is_direct_stream() const noexcept { return impl_->direct_stream; }
+bool RefinerDit::is_direct_stream() const noexcept { return true; }
 std::size_t RefinerDit::vram_budget_bytes() const noexcept { return impl_->vram_budget_bytes; }
 std::size_t RefinerDit::graph_cache_size() const noexcept { return impl_->graph_cache.entries.size(); }
 
@@ -853,8 +832,11 @@ void RefinerDit::step_cfg(const RefinerStepInput& in, const RefinerStepOutput& o
     auto run_stack_graph = [&](bool is_uncond_pass, const detail::ModSegs& segs, int s_pad, const float* pos_ptr,
                                const DeviceCsr& csr, __nv_bfloat16* x_ptr, int txt_len) {
       if (cancel && cancel->load(std::memory_order_acquire)) throw std::runtime_error("magi2: render cancelled");
-      const WarmShapeKey wkey{in.video_t, in.video_h, in.video_w, n_aud, txt_len};
-      const GraphKey gkey{in.video_t,
+      const WarmShapeKey wkey{impl_->device, static_cast<int>(impl_->attn_path), in.video_t, in.video_h, in.video_w,
+                              n_aud, txt_len};
+      const GraphKey gkey{impl_->device,
+                          stream,
+                          in.video_t,
                           in.video_h,
                           in.video_w,
                           n_aud,
@@ -951,8 +933,7 @@ void RefinerDit::step_cfg(const RefinerStepInput& in, const RefinerStepOutput& o
   if (cfg_dual) {
     impl_->run_post_adapter(c, x_u.data, t_tok, h_tok, w_tok, seg_u, in.video_t, in.video_h, in.video_w,
                             uncond_vid.data, n_aud > 0 ? uncond_aud.data : nullptr);
-    const std::size_t vid_floats =
-        std::size_t(cfg.video_ch) * std::size_t(in.video_t) * std::size_t(in.video_h) * std::size_t(in.video_w);
+    const std::size_t vid_floats = std::size_t(n_vid_raw) * std::size_t(cfg.video_ch);
     detail::finish_cfg_combine(out.video_velocity, uncond_vid.data, in.video_cfg, vid_floats, out.audio_velocity,
                                uncond_aud.data, in.audio_cfg, std::size_t(n_aud) * std::size_t(cfg.audio_ch), stream);
   }

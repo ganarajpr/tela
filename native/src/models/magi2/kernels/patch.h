@@ -158,10 +158,6 @@ void patchify_3d_f32(const float* src_cthw, float* dst_tokens, int c, int t, int
 void unpatchify_3d_f32(const float* src_tokens, float* dst_cthw, int c, int t, int h, int w, int pt, int ph, int pw,
                        cudaStream_t stream);
 
-void patchify_1d_f32(const float* src_cl, float* dst_tokens, int c, int l, int pl, cudaStream_t stream);
-
-void unpatchify_1d_f32(const float* src_tokens, float* dst_cl, int c, int l, int pl, cudaStream_t stream);
-
 void block_reorder_pad_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst, int t, int h, int w, int block_t, int block_h,
                             int block_w, int cols, cudaStream_t stream);
 
@@ -191,6 +187,7 @@ void sinusoidal_embedding_1d(const float* positions, float* out, int rows, int d
 void apply_3d_fourier_rope_bf16(__nv_bfloat16* q, __nv_bfloat16* k, int tokens, int q_heads, int kv_heads, int head_dim,
                                 const float* pos_3d, float theta, cudaStream_t stream);
 
-void fill_normal_f32(float* dst, std::size_t count, std::uint64_t seed, cudaStream_t stream);
+void fill_preview_timesteps(float* dst, int total, int n_vid_main, int aud_begin, int aud_count, float timestep,
+                            cudaStream_t stream);
 
 }  // namespace tela::magi2::kernels

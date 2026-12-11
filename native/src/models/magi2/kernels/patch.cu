@@ -3,7 +3,6 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/convert.cuh"
-#include "kernels/common/philox.cuh"
 
 #include <cmath>
 #include <cstddef>
@@ -82,32 +81,12 @@ unpatchify_3d_kernel(const float* __restrict__ src, float* __restrict__ dst, int
 }
 
 __global__ void __launch_bounds__(k_block, 4)
-patchify_1d_kernel(const float* __restrict__ src, float* __restrict__ dst, int c, int l, int pl) {
-  const std::size_t total = std::size_t(c) * std::size_t(l);
-  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+fill_preview_timesteps_kernel(float* __restrict__ dst, int total, int n_vid_main, int aud_begin, int aud_end,
+                              float timestep) {
+  const int idx = int(blockIdx.x) * k_block + int(threadIdx.x);
   if (idx >= total) return;
-
-  const int pdim = pl * c;
-  const std::size_t tok = idx / std::size_t(pdim);
-  const int col = int(idx % std::size_t(pdim));
-  const int lpl = col / c;
-  const int ci = col % c;
-  const std::size_t gl = tok * std::size_t(pl) + std::size_t(lpl);
-  dst[idx] = src[std::size_t(ci) * std::size_t(l) + gl];
-}
-
-__global__ void __launch_bounds__(k_block, 4)
-unpatchify_1d_kernel(const float* __restrict__ src, float* __restrict__ dst, int c, int l, int pl) {
-  const std::size_t total = std::size_t(c) * std::size_t(l);
-  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
-  if (idx >= total) return;
-
-  const int ci = int(idx / std::size_t(l));
-  const int gl = int(idx % std::size_t(l));
-  const int tok = gl / pl;
-  const int lpl = gl % pl;
-  const int pdim = pl * c;
-  dst[idx] = src[std::size_t(tok) * std::size_t(pdim) + std::size_t(lpl * c + ci)];
+  const bool active = (idx < n_vid_main) || (idx >= aud_begin && idx < aud_end);
+  dst[idx] = active ? timestep : 0.0f;
 }
 
 template <class T>
@@ -343,24 +322,6 @@ void unpatchify_3d_f32(const float* src_tokens, float* dst_cthw, int c, int t, i
   CUDA_CHECK(cudaGetLastError());
 }
 
-void patchify_1d_f32(const float* src_cl, float* dst_tokens, int c, int l, int pl, cudaStream_t stream) {
-  TELA_CHECK(src_cl != nullptr && dst_tokens != nullptr, "patchify_1d_f32: null pointer");
-  TELA_CHECK(src_cl != dst_tokens, "patchify_1d_f32: src and dst must not alias");
-  TELA_CHECK(c > 0 && l > 0 && pl > 0 && (l % pl) == 0, "patchify_1d_f32: invalid shape");
-  const std::size_t total = std::size_t(c) * std::size_t(l);
-  patchify_1d_kernel<<<tela::blocks_for(total, k_block), k_block, 0, stream>>>(src_cl, dst_tokens, c, l, pl);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void unpatchify_1d_f32(const float* src_tokens, float* dst_cl, int c, int l, int pl, cudaStream_t stream) {
-  TELA_CHECK(src_tokens != nullptr && dst_cl != nullptr, "unpatchify_1d_f32: null pointer");
-  TELA_CHECK(src_tokens != dst_cl, "unpatchify_1d_f32: src and dst must not alias");
-  TELA_CHECK(c > 0 && l > 0 && pl > 0 && (l % pl) == 0, "unpatchify_1d_f32: invalid shape");
-  const std::size_t total = std::size_t(c) * std::size_t(l);
-  unpatchify_1d_kernel<<<tela::blocks_for(total, k_block), k_block, 0, stream>>>(src_tokens, dst_cl, c, l, pl);
-  CUDA_CHECK(cudaGetLastError());
-}
-
 void block_reorder_pad_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst, int t, int h, int w, int block_t, int block_h,
                             int block_w, int cols, cudaStream_t stream) {
   launch_block_reorder_pad(src, dst, t, h, w, block_t, block_h, block_w, cols, stream);
@@ -455,9 +416,13 @@ void apply_3d_fourier_rope_bf16(__nv_bfloat16* q, __nv_bfloat16* k, int tokens, 
   CUDA_CHECK(cudaGetLastError());
 }
 
-void fill_normal_f32(float* dst, std::size_t count, std::uint64_t seed, cudaStream_t stream) {
-  if (count == 0) return;
-  tela::kernels::fill_normal_philox(dst, count, seed, 0, stream);
+void fill_preview_timesteps(float* dst, int total, int n_vid_main, int aud_begin, int aud_count, float timestep,
+                            cudaStream_t stream) {
+  if (total <= 0) return;
+  TELA_CHECK(dst != nullptr, "fill_preview_timesteps: null dst");
+  fill_preview_timesteps_kernel<<<tela::blocks_for(static_cast<std::size_t>(total), k_block), k_block, 0, stream>>>(
+      dst, total, n_vid_main, aud_begin, aud_begin + aud_count, timestep);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace tela::magi2::kernels

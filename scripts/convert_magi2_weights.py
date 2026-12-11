@@ -218,7 +218,7 @@ def _plan_output_specs(
 
         stem = st.name[: -len(".weight")] if st.name.endswith(".weight") else st.name
         cols = eff_shape[-1]
-        if quant == "int8" and (cols % 256 != 0):
+        if quant == "int8" and ((len(eff_shape) == 2 and cols % 256 != 0) or (len(eff_shape) == 3 and cols % 64 != 0)):
             n_elems = 1
             for d in eff_shape:
                 n_elems *= d
@@ -319,7 +319,8 @@ def _convrot256(wf: Any, torch: Any) -> Any:
 
 
 def _quantize_int8_per_row(w: Any, torch: Any) -> list[Any]:
-    wf = _convrot256(w.float(), torch)
+    # 2D linears use convrot256 activation rotation in linear::int8; 3D MoE weights run unrotated in moe::wgemm.
+    wf = _convrot256(w.float(), torch) if w.ndim == 2 else w.float()
     scale = wf.abs().amax(dim=-1, keepdim=True).clamp(min=1e-30) / 127.0
     q = (wf / scale).round().clamp(-127, 127).to(torch.int8)
     return [q, scale.to(torch.float32)]

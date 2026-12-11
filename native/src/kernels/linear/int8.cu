@@ -1692,6 +1692,15 @@ void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t st
   else launch_multiply<8>(x, w, y, stream);
 }
 
+void multiply(const Coded& x, const Coded& w, const __nv_bfloat16* bias, __nv_bfloat16* y, cudaStream_t stream) {
+  const Weight lw{.codes = const_cast<void*>(w.codes),
+                  .scale = const_cast<float*>(w.scale),
+                  .bias = bias,
+                  .rows = w.rows,
+                  .cols = w.cols};
+  multiply(x, lw, y, stream);
+}
+
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream) {
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply_gate: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
   if (w.rows % 8 != 0 || gate.stride % 8 != 0) throw std::invalid_argument("int8 multiply_gate: width and table stride must be multiples of 8");

@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "core/perf.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/launch.cuh"
@@ -833,6 +834,7 @@ void launch_prefill(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloa
     });
     return;
   }
+  perf::state().note("qwen35.gdn_recurrent_fallback", "head_dim_or_workspace_fallback");
   launch_recurrent<OutT, false>(shape, q, k, v, q_stride, k_stride, v_stride, g, beta, nullptr, nullptr,
                                 nullptr, nullptr, false, 0, state_in, state_out, out, tokens, stream);
 }
@@ -919,10 +921,6 @@ void conv1d_silu(const __nv_bfloat16* x, const float* weight, const float* state
                  __nv_bfloat16* out, int tokens, int channels, int conv_k, cudaStream_t stream, int x_row_stride) {
   launch_conv1d<float>(x, x_row_stride, weight, state_in, state_out, out, tokens, channels, conv_k, stream);
 }
-void conv1d_silu(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* state_in, float* state_out,
-                 __nv_bfloat16* out, int tokens, int channels, int conv_k, cudaStream_t stream, int x_row_stride) {
-  launch_conv1d<__nv_bfloat16>(x, x_row_stride, weight, state_in, state_out, out, tokens, channels, conv_k, stream);
-}
 void compute_gates(const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log, const float* dt_bias,
                    int tokens, int v_heads, float* g_out, float* beta_out, cudaStream_t stream, bool a_is_neg_exp) {
   TELA_CHECK(tokens >= 0 && v_heads > 0, "gdn::compute_gates: invalid dims");
@@ -953,17 +951,6 @@ void recurrent_step_fused(const Shape& shape, const __nv_bfloat16* q, const __nv
                           float* state_out, float* out, int tokens, cudaStream_t stream, int ba_stride) {
   launch_recurrent<float, true>(shape, q, k, v, q_stride, k_stride, v_stride, nullptr, nullptr, a, b, a_log, dt_bias,
                                 a_is_neg_exp, ba_stride, state_in, state_out, out, tokens, stream);
-}
-void recurrent_step_fused(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
-                          int q_stride, int k_stride, int v_stride, const __nv_bfloat16* a, const __nv_bfloat16* b,
-                          const float* a_log, const float* dt_bias, bool a_is_neg_exp, const float* state_in,
-                          float* state_out, __nv_bfloat16* out, int tokens, cudaStream_t stream, int ba_stride) {
-  launch_recurrent<__nv_bfloat16, true>(shape, q, k, v, q_stride, k_stride, v_stride, nullptr, nullptr, a, b, a_log,
-                                        dt_bias, a_is_neg_exp, ba_stride, state_in, state_out, out, tokens, stream);
-}
-void rms_norm_gated_silu(const float* x, const __nv_bfloat16* z, const float* weight, int rows, int head_dim,
-                         float eps, __nv_bfloat16* out, cudaStream_t stream) {
-  launch_rms_norm_gated_silu<float>(x, z, weight, rows, head_dim, eps, out, stream);
 }
 void rms_norm_gated_silu(const __nv_bfloat16* x, const __nv_bfloat16* z, const float* weight, int rows, int head_dim,
                          float eps, __nv_bfloat16* out, cudaStream_t stream) {

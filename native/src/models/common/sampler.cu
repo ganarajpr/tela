@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/common/philox.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -464,6 +465,11 @@ void cfg_combine(float* cond_in_out, const float* uncond, float cfg_scale, std::
   if (floats == 0 || cfg_scale <= 1.f) return;
   cfg_combine_kernel<<<blocks_for(floats, k_threads), k_threads, 0, stream>>>(cond_in_out, uncond, cfg_scale, floats);
   CUDA_CHECK(cudaGetLastError());
+}
+
+void fill_normal(float* dst, std::size_t floats, std::uint64_t seed, cudaStream_t stream) {
+  if (floats == 0) return;
+  tela::kernels::fill_normal_philox(dst, floats, seed, 0, stream);
 }
 
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/safetensors.h"
+#include "models/common/linear_slot.h"
 #include "models/common/tokenizer.h"
 
 #include <cuda_bf16.h>
@@ -21,12 +22,7 @@ enum class LayerKind : std::uint8_t {
   full_gqa = 1,
 };
 
-enum class WeightKind : std::uint8_t {
-  bf16 = 0,
-  int8_per_row = 1,
-  int8_groupwise = 2,
-  w4a8_signmag = 3,
-};
+using WeightKind = model::WeightKind;
 
 enum class KeyPrefix : std::uint8_t {
   model_language_model = 0,
@@ -80,7 +76,6 @@ struct OpenOptions {
   int max_layers = 0;
   int device = -1;
   std::filesystem::path config_json;
-  std::filesystem::path spill_dir;
 };
 
 struct EncodeRequest {

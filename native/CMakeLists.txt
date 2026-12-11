@@ -205,7 +205,6 @@ tela_apply_warnings(tela_vram)
 add_library(tela_common STATIC
   src/models/common/blob_store.cpp
   src/models/common/graph.cpp
-  src/models/common/embed_table.cpp
   src/models/common/linear_slot.cpp
   src/models/common/horizon_basis.cu
   src/models/common/plato_key.cpp

@@ -18,7 +18,6 @@ struct RefinerOpenOptions {
   std::size_t vram_budget_bytes = 0;
   int device = -1;
   std::filesystem::path config_json;
-  std::filesystem::path spill_dir;
   attn::Path attn_path = attn::Path::mma_int8;
   bool allow_cuda_graph = true;
 };

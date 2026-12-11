@@ -445,6 +445,98 @@ void test_mh_moe_w4a8_signmag(bool distinct_smooth) {
   require(err < 3.0e-2, "mh-moe w4a8_signmag exceeded tolerance");
 }
 
+void test_mh_moe_int8_asymmetric_smooth(int mode) {
+  // mode 0: gate=null, up!=null | mode 1: gate!=null, up=null | mode 2: distinct non-null gate & up inv_smooth
+  constexpr int k_dhead = 256, k_tokens = 24, k_experts = 8, k_inter = 128, k_topk = 4;
+  const moe::Shape shape{.hidden = k_dhead, .inter = k_inter, .experts = k_experts, .top_k = k_topk,
+                         .fmt = moe::Format::int8, .act = moe::ActKind::swiglu7};
+  Rng rng(0xA5A51000ULL + static_cast<std::uint64_t>(mode));
+
+  std::vector<__nv_bfloat16> hx(std::size_t(k_tokens) * k_dhead);
+  for (__nv_bfloat16& v : hx) v = __float2bfloat16(rand_range(rng, -1.2f, 1.2f));
+  std::vector<float> flog(std::size_t(k_tokens) * k_experts);
+  for (float& v : flog) v = rand_range(rng, -2.0f, 2.0f);
+  std::vector<std::int8_t> qg(std::size_t(k_experts) * k_inter * k_dhead);
+  std::vector<std::int8_t> qu(std::size_t(k_experts) * k_inter * k_dhead);
+  std::vector<float> sg(std::size_t(k_experts) * k_inter);
+  std::vector<float> su(std::size_t(k_experts) * k_inter);
+  std::vector<float> ig(std::size_t(k_experts) * k_dhead);
+  std::vector<float> iu(std::size_t(k_experts) * k_dhead);
+  for (std::size_t i = 0; i < qg.size(); ++i) {
+    qg[i] = static_cast<std::int8_t>(static_cast<int>(rand_u32(rng, 201)) - 100);
+    qu[i] = static_cast<std::int8_t>(static_cast<int>(rand_u32(rng, 201)) - 100);
+  }
+  for (float& s : sg) s = rand_range(rng, 0.002f, 0.006f);
+  for (float& s : su) s = rand_range(rng, 0.002f, 0.006f);
+  for (float& v : ig) v = rand_range(rng, 0.4f, 2.2f);
+  for (float& v : iu) v = rand_range(rng, 0.4f, 2.2f);
+
+  DeviceBuf<__nv_bfloat16> dx(hx), dact(std::size_t(k_tokens) * k_topk * k_inter);
+  DeviceBuf<float> dlog(flog), dsg(sg), dsu(su), dig(ig), diu(iu), dwts(std::size_t(k_tokens) * k_topk);
+  DeviceBuf<std::int8_t> dqg(qg), dqu(qu);
+  DeviceBuf<std::int32_t> didx(std::size_t(k_tokens) * k_topk);
+  const std::size_t rbytes = moe::route_bytes(k_tokens, shape);
+  DeviceBuf<std::byte> droute(rbytes);
+  const moe::RouteWork work = moe::bind_route_work(droute.ptr, rbytes, k_tokens, shape);
+
+  moe::ExpertWeight eg{.weights = dqg.ptr, .channel_scale = dsg.ptr, .inv_smooth = (mode == 0 ? nullptr : dig.ptr),
+                       .rows = k_inter, .cols = k_dhead};
+  moe::ExpertWeight eu{.weights = dqu.ptr, .channel_scale = dsu.ptr, .inv_smooth = (mode == 1 ? nullptr : diu.ptr),
+                       .rows = k_inter, .cols = k_dhead};
+  const std::size_t ws3 = moe::wgemm_workspace_bytes(k_tokens, shape, eg);
+  const std::size_t ws4 = moe::wgemm_workspace_bytes(k_tokens, shape, eg, eu);
+  require(ws3 == ws4, "int8 3-arg and 4-arg wgemm_workspace_bytes mismatch for split smooth");
+  DeviceBuf<std::byte> dws(ws3);
+
+  moe::topk(dlog.ptr, nullptr, k_tokens, didx.ptr, dwts.ptr, work.counts, nullptr, shape, 1.0f);
+  moe::route(didx.ptr, k_tokens, work, nullptr);
+  moe::wgemm_gate_up(eg, eu, dx.ptr, k_tokens, work, dact.ptr, dws.ptr, nullptr, k_dhead);
+  CUDA_CHECK(cudaDeviceSynchronize());
+
+  const std::vector<__nv_bfloat16> got = dact.download();
+  const std::vector<std::int32_t> pair_tok = [&] {
+    std::vector<std::int32_t> tmp(std::size_t(k_tokens) * k_topk);
+    CUDA_CHECK(cudaMemcpy(tmp.data(), work.pair_token, tmp.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost));
+    return tmp;
+  }();
+  std::vector<int> r_idx;
+  std::vector<double> r_w;
+  cpu_route_sigmoid_topk(flog, k_tokens, k_experts, k_topk, 1.0f, r_idx, r_w);
+  std::vector<int> exp_counts(k_experts, 0);
+  for (int e : r_idx) ++exp_counts[static_cast<std::size_t>(e)];
+  std::vector<int> exp_of_pair(std::size_t(k_tokens) * k_topk);
+  int pos = 0;
+  for (int e = 0; e < k_experts; ++e) {
+    for (int c = 0; c < exp_counts[static_cast<std::size_t>(e)]; ++c) exp_of_pair[static_cast<std::size_t>(pos++)] = e;
+  }
+
+  double num = 0.0, den = 0.0;
+  for (int p = 0; p < k_tokens * k_topk; ++p) {
+    const int t = pair_tok[static_cast<std::size_t>(p)];
+    const int e = exp_of_pair[static_cast<std::size_t>(p)];
+    for (int n = 0; n < k_inter; ++n) {
+      double gv = 0.0, uv = 0.0;
+      for (int k = 0; k < k_dhead; ++k) {
+        const double xv = double(__bfloat162float(hx[std::size_t(t) * k_dhead + k]));
+        const double sm_g = (mode == 0) ? 1.0 : double(ig[std::size_t(e) * k_dhead + k]);
+        const double sm_u = (mode == 1) ? 1.0 : double(iu[std::size_t(e) * k_dhead + k]);
+        gv += (xv * sm_g) * double(qg[(std::size_t(e) * k_inter + n) * k_dhead + k]) *
+              double(sg[std::size_t(e) * k_inter + n]);
+        uv += (xv * sm_u) * double(qu[(std::size_t(e) * k_inter + n) * k_dhead + k]) *
+              double(su[std::size_t(e) * k_inter + n]);
+      }
+      const double ref = swiglu7_cpu(gv, uv);
+      const double g = double(__bfloat162float(got[std::size_t(p) * k_inter + n]));
+      require(std::isfinite(g), "non-finite int8 asymmetric inv_smooth output");
+      num += (g - ref) * (g - ref);
+      den += ref * ref;
+    }
+  }
+  const double err = std::sqrt(num / den);
+  std::printf("[mh-moe int8 asymmetric_smooth mode=%d] rel_l2=%.5f\n", mode, err);
+  require(err < 2.5e-2, "mh-moe int8 asymmetric inv_smooth exceeded tolerance");
+}
+
 }  // namespace
 
 int main() {
@@ -455,6 +547,9 @@ int main() {
     test_mh_moe_int8(0);
     test_mh_moe_int8(64);
     test_mh_moe_int8(128);
+    test_mh_moe_int8_asymmetric_smooth(0);
+    test_mh_moe_int8_asymmetric_smooth(1);
+    test_mh_moe_int8_asymmetric_smooth(2);
     test_mh_moe_w4a8_signmag(false);
     test_mh_moe_w4a8_signmag(true);
     vram.check_clean("magi2_mh_moe_oracle");

@@ -121,6 +121,7 @@ void mask_output(const float* clean, const float* mask, float* denoised, std::si
 void linear(float* x, const float* d0, const float* d1, const float* d2, const float* eps, std::size_t floats,
             StepCoeffs coeffs, cudaStream_t stream);
 void cfg_combine(float* cond_in_out, const float* uncond, float cfg_scale, std::size_t floats, cudaStream_t stream);
+void fill_normal(float* dst, std::size_t floats, std::uint64_t seed, cudaStream_t stream);
 
 }
 

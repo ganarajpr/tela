@@ -104,15 +104,33 @@ inline std::size_t wgemm_workspace_bytes(int tokens, const Shape& shape, const E
         tela::round_up(static_cast<std::size_t>(q_ranks) * pairs * static_cast<std::size_t>(groups) * sizeof(float),
                      k_workspace_align_bytes);
     const std::size_t single = q_bytes + s_bytes;
-    const bool may_split_smooth =
-        shape.act == ActKind::swiglu7 && !weight.row_sharded && weight.cols == shape.hidden &&
-        weight.inv_smooth != nullptr;
+    const bool may_split_smooth = shape.act == ActKind::swiglu7 && !weight.row_sharded && weight.cols == shape.hidden;
     return may_split_smooth ? (2u * single) : single;
   }
   const std::size_t single = linear::w4a8_signmag::workspace_bytes(pairs, weight.cols, weight.padded_cols,
                                                                    weight.num_ranks, weight.row_sharded);
   const bool may_split_smooth = shape.act == ActKind::swiglu7 && !weight.row_sharded && weight.cols == shape.hidden;
   return may_split_smooth ? (2u * single) : single;
+}
+
+inline std::size_t wgemm_workspace_bytes(int tokens, const Shape& shape, const ExpertWeight& gate,
+                                         const ExpertWeight& up) noexcept {
+  if (tokens <= 0 || shape.top_k <= 0 || gate.cols <= 0 || shape.fmt == Format::bf16) return 0;
+  const std::size_t pairs = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(shape.top_k);
+  if (shape.fmt == Format::int8) {
+    const int pcols = gate.padded_cols > 0 ? gate.padded_cols : tela::round_up(gate.cols, 64);
+    const int groups = gate.group_size > 0 ? (pcols / gate.group_size) : 1;
+    const std::size_t q_bytes =
+        tela::round_up(pairs * static_cast<std::size_t>(pcols), k_workspace_align_bytes);
+    const std::size_t s_bytes =
+        tela::round_up(pairs * static_cast<std::size_t>(groups) * sizeof(float), k_workspace_align_bytes);
+    const bool shared_a = (gate.inv_smooth == up.inv_smooth);
+    return (shared_a ? 1u : 2u) * (q_bytes + s_bytes);
+  }
+  const std::size_t single = linear::w4a8_signmag::workspace_bytes(pairs, gate.cols, gate.padded_cols,
+                                                                   gate.num_ranks, gate.row_sharded);
+  const bool shared_a = (up.inv_smooth == nullptr) || (up.inv_smooth == gate.inv_smooth);
+  return shared_a ? single : (2u * single);
 }
 
 inline RouteWork bind_route_work(void* scratch, std::size_t scratch_bytes, int max_tokens, const Shape& shape) {

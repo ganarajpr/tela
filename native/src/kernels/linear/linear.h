@@ -129,6 +129,7 @@ CodedBuf coded_at(void* memory, int rows, int cols);
 Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, void* memory, cudaStream_t stream);
 Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int cols, void* memory, cudaStream_t stream);
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
+void multiply(const Coded& x, const Coded& w, const __nv_bfloat16* bias, __nv_bfloat16* y, cudaStream_t stream);
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream);
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 std::size_t swiglu_quant_scratch_bytes(int rows, int h);

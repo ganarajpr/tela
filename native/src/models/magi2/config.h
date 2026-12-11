@@ -2,6 +2,7 @@
 
 #include "core/parse.h"
 #include "core/safetensors.h"
+#include "models/common/linear_slot.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -11,7 +12,7 @@ namespace tela::magi2 {
 
 enum class BlockKind : std::uint8_t { mm_dense, shared_dense, mh_moe };
 
-enum class WeightKind : std::uint8_t { bf16, int8_per_row, int8_groupwise, w4a8_signmag };
+using WeightKind = model::WeightKind;
 
 struct BackboneConfig {
   int layers = 0;

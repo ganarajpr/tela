@@ -359,13 +359,8 @@ OobleckDecoder& OobleckDecoder::operator=(OobleckDecoder&& other) noexcept {
 
 std::unique_ptr<OobleckDecoder> OobleckDecoder::load(const std::filesystem::path& path, int device, bool tf32,
                                                      bool final_tanh) {
-  try {
-    Safetensors st(path, "pretransform.model.decoder.");
-    return load(st, device, tf32, final_tanh);
-  } catch (const std::exception&) {
-    Safetensors full(path);
-    return load(full, device, tf32, final_tanh);
-  }
+  Safetensors st(path);
+  return load(st, device, tf32, final_tanh);
 }
 
 std::unique_ptr<OobleckDecoder> OobleckDecoder::load(const Safetensors& st, int device, bool tf32, bool final_tanh) {

@@ -10,13 +10,10 @@
 #include "core/perf.h"
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
-#include "core/spill_file.h"
 #include "kernels/attn/gqa_prefill.h"
-#include "kernels/linear/int8_groupwise.h"
-#include "kernels/linear/linear.h"
-#include "kernels/linear/w4a8_signmag.h"
 #include "kernels/norm/norm.h"
 #include "kernels/rope/rope.h"
+#include "models/common/linear_slot.h"
 #include "models/common/vram.h"
 #include "models/qwen35/kernels/gdn.h"
 #include "nn/ctx.h"
@@ -26,7 +23,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <fstream>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -38,7 +34,7 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr std::size_t k_align_bytes = 256;
+constexpr std::size_t k_align_bytes = model::k_linear_align_bytes;
 constexpr int k_mlp_chunk = 4096;
 constexpr double k_pcie_gbps_default = 24.0;
 constexpr double k_block_compute_ms_default = 1.5;
@@ -59,69 +55,13 @@ bool has_linear_stem(const Safetensors& st, const std::string& stem) {
   return st.has(stem + ".weight") || st.has(stem + ".packed");
 }
 
-struct LinearSpec {
-  WeightKind kind = WeightKind::bf16;
-  int rows = 0;
-  int cols = 0;
-  int padded_cols = 0;
-  int group_size = 64;
-};
-
-LinearSpec probe_linear(const Safetensors& st, const std::string& stem, int expected_rows = 0,
-                        int expected_cols = 0) {
-  LinearSpec s{};
-  if (st.has(stem + ".packed")) {
-    const TensorView& pk = st.at(stem + ".packed");
-    const TensorView& gs = st.at(stem + ".group_scale");
-    const TensorView& cs = st.at(stem + ".channel_scale");
-    const TensorView& iv = st.at(stem + ".inv_smooth");
-    TELA_CHECK(pk.dtype == Dtype::u8 && pk.shape.size() == 2, stem + ": invalid w4a8 packed tensor");
-    TELA_CHECK(gs.dtype == Dtype::u8 && gs.shape.size() == 2, stem + ": invalid w4a8 group_scale tensor");
-    TELA_CHECK(cs.dtype == Dtype::f32 && cs.shape.size() == 1, stem + ": invalid w4a8 channel_scale tensor");
-    TELA_CHECK(iv.dtype == Dtype::f32 && iv.shape.size() == 1, stem + ": invalid w4a8 inv_smooth tensor");
-    s.kind = WeightKind::w4a8_signmag;
-    s.rows = static_cast<int>(pk.shape[0]);
-    s.padded_cols = static_cast<int>(pk.shape[1] * 2);
-    s.cols = expected_cols > 0 ? expected_cols : s.padded_cols;
-    TELA_CHECK(static_cast<int>(cs.shape[0]) == s.rows && static_cast<int>(iv.shape[0]) == s.padded_cols &&
-                 static_cast<int>(gs.shape[0]) == s.rows && static_cast<int>(gs.shape[1]) == s.padded_cols / 16,
-             stem + ": w4a8 metadata shape mismatch");
-  } else {
-    const TensorView& w = st.at(stem + ".weight");
-    TELA_CHECK(w.shape.size() == 2, stem + ".weight must be rank 2");
-    s.rows = static_cast<int>(w.shape[0]);
-    s.cols = static_cast<int>(w.shape[1]);
-    s.padded_cols = s.cols;
-    if (w.dtype == Dtype::i8) {
-      const TensorView& sc = st.at(stem + ".weight_scale");
-      TELA_CHECK(sc.dtype == Dtype::f32, stem + ".weight_scale must be F32");
-      if (sc.shape.size() == 2 && sc.shape[1] > 1) {
-        const int groups = static_cast<int>(sc.shape[1]);
-        TELA_CHECK(sc.shape[0] == s.rows && (s.cols % groups) == 0, stem + ": invalid groupwise scale shape");
-        s.kind = WeightKind::int8_groupwise;
-        s.group_size = s.cols / groups;
-        TELA_CHECK(s.group_size == 64 || s.group_size == 128, stem + ": unsupported int8 group_size");
-      } else {
-        const bool ok_1d = sc.shape.size() == 1 && sc.shape[0] == s.rows;
-        const bool ok_2d = sc.shape.size() == 2 && sc.shape[0] == s.rows && sc.shape[1] == 1;
-        TELA_CHECK(ok_1d || ok_2d, stem + ": invalid per-row weight_scale shape");
-        s.kind = WeightKind::int8_per_row;
-      }
-    } else {
-      TELA_CHECK(w.dtype == Dtype::bf16, stem + ".weight must be BF16 or I8");
-      s.kind = WeightKind::bf16;
-    }
-  }
-  if (expected_rows > 0) TELA_CHECK(s.rows == expected_rows, stem + ": unexpected row count");
-  if (expected_cols > 0) TELA_CHECK(s.cols == expected_cols, stem + ": unexpected col count");
-  return s;
-}
-
 void merge_qwen35_json(const fs::path& cfg_path, Config& cfg) {
   if (cfg_path.empty()) return;
-  std::ifstream in(cfg_path, std::ios::binary);
-  if (!in) return;
-  const nlohmann::json j = nlohmann::json::parse(in);
+  std::error_code ec;
+  if (!fs::is_regular_file(cfg_path, ec) || ec) return;
+  const os::MappedFile map(cfg_path);
+  const std::string_view text(reinterpret_cast<const char*>(map.data()), map.size());
+  const nlohmann::json j = nlohmann::json::parse(text.begin(), text.end());
   if (!j.is_object()) return;
   const nlohmann::json& tc = (j.contains("text_config") && j["text_config"].is_object()) ? j["text_config"] : j;
 
@@ -161,7 +101,7 @@ void merge_qwen35_json(const fs::path& cfg_path, Config& cfg) {
     read_i(tc, "num_key_value_heads", j_kvh);
     read_i(tc, "head_dim", j_hd);
     TELA_CHECK(j_qh == cfg.q_heads && j_kvh == cfg.kv_heads && j_hd == cfg.head_dim,
-             cfg_path.string() + ": full-attention dims mismatch with weights");
+               cfg_path.string() + ": full-attention dims mismatch with weights");
   }
   if (cfg.linear_v_heads > 0) {
     int j_kh = cfg.linear_k_heads, j_vh = cfg.linear_v_heads;
@@ -172,8 +112,8 @@ void merge_qwen35_json(const fs::path& cfg_path, Config& cfg) {
     read_i(tc, "linear_value_head_dim", j_vhd);
     read_i(tc, "linear_conv_kernel_dim", j_ck);
     TELA_CHECK(j_kh == cfg.linear_k_heads && j_vh == cfg.linear_v_heads &&
-                 j_khd == cfg.linear_k_head_dim && j_vhd == cfg.linear_v_head_dim && j_ck == cfg.linear_conv_k,
-             cfg_path.string() + ": linear-attention dims mismatch with weights");
+                   j_khd == cfg.linear_k_head_dim && j_vhd == cfg.linear_v_head_dim && j_ck == cfg.linear_conv_k,
+               cfg_path.string() + ": linear-attention dims mismatch with weights");
   }
 }
 
@@ -184,201 +124,59 @@ void merge_qwen35_metadata(const Safetensors& st, Config& cfg) {
   if (const auto it = meta.find("rms_eps"); it != meta.end() && !it->second.empty()) cfg.rms_eps = std::stof(it->second);
 }
 
-void read_f32_vector(const Safetensors& st, PinnedUploader& loader, const std::string& name,
-                     std::size_t expected_elems, float add_bias, float* dst) {
-  const TensorView& v = st.at(name);
-  std::size_t elems = 1;
-  for (std::int64_t d : v.shape) elems *= static_cast<std::size_t>(d);
-  TELA_CHECK(elems == expected_elems, name + ": element count mismatch");
-  TELA_CHECK(is_float_dtype(v.dtype), name + ": expected float tensor");
-  const ByteSource src = st.slice(v);
-  if (v.dtype == Dtype::f32) {
-    loader.read_host(dst, src);
-    if (add_bias != 0.0f) {
-      for (std::size_t i = 0; i < elems; ++i) dst[i] += add_bias;
-    }
-  } else if (v.dtype == Dtype::bf16) {
-    std::vector<__nv_bfloat16> tmp(elems);
-    loader.read_host(tmp.data(), src);
-    for (std::size_t i = 0; i < elems; ++i) dst[i] = tela::to_f32(tmp[i]) + add_bias;
-  } else {
-    std::vector<__half> tmp(elems);
-    loader.read_host(tmp.data(), src);
-    for (std::size_t i = 0; i < elems; ++i) dst[i] = tela::to_f32(tmp[i]) + add_bias;
-  }
-}
-
-struct LinearOffsets {
-  LinearSpec spec{};
-  std::size_t main_off = 0, scale_off = 0, cs_off = 0, inv_off = 0;
-};
-
-struct LinearView {
-  LinearSpec spec{};
-  const void* main_ptr = nullptr;
-  const void* scale_ptr = nullptr;
-  const float* cs_ptr = nullptr;
-  const float* inv_ptr = nullptr;
-};
-
-std::size_t q35_bump_off(Bump& bump, std::size_t bytes) {
-  const std::size_t off = round_up(bump.offset, k_align_bytes);
-  (void)bump.alloc<std::byte>(bytes, k_align_bytes);
-  return off;
-}
-
-LinearOffsets place_linear(Bump& bump, const LinearSpec& spec) {
-  LinearOffsets out{};
-  out.spec = spec;
-  switch (spec.kind) {
-    case WeightKind::bf16:
-      out.main_off = q35_bump_off(bump, std::size_t(spec.rows) * std::size_t(spec.cols) * sizeof(__nv_bfloat16));
-      break;
-    case WeightKind::int8_per_row:
-      out.main_off = q35_bump_off(bump, std::size_t(spec.rows) * std::size_t(spec.cols));
-      out.scale_off = q35_bump_off(bump, std::size_t(spec.rows) * sizeof(float));
-      break;
-    case WeightKind::int8_groupwise:
-      out.main_off = q35_bump_off(bump, std::size_t(spec.rows) * std::size_t(spec.cols));
-      out.scale_off = q35_bump_off(bump, std::size_t(spec.rows) * std::size_t(spec.cols / spec.group_size) * sizeof(float));
-      break;
-    case WeightKind::w4a8_signmag:
-      out.main_off = q35_bump_off(bump, std::size_t(spec.rows) * std::size_t(spec.padded_cols / 2));
-      out.scale_off = q35_bump_off(bump, std::size_t(spec.rows) * std::size_t(spec.padded_cols / 16));
-      out.cs_off = q35_bump_off(bump, std::size_t(spec.rows) * sizeof(float));
-      out.inv_off = q35_bump_off(bump, std::size_t(spec.padded_cols) * sizeof(float));
-      break;
-  }
-  return out;
-}
-
-LinearView q35_bind_linear(const std::byte* base, const LinearOffsets& off) noexcept {
-  if (!base) return {off.spec, nullptr, nullptr, nullptr, nullptr};
-  LinearView v{off.spec, base + off.main_off, nullptr, nullptr, nullptr};
-  if (off.spec.kind != WeightKind::bf16) v.scale_ptr = base + off.scale_off;
-  if (off.spec.kind == WeightKind::w4a8_signmag) {
-    v.cs_ptr = reinterpret_cast<const float*>(base + off.cs_off);
-    v.inv_ptr = reinterpret_cast<const float*>(base + off.inv_off);
-  }
-  return v;
-}
-
-void collect_linear_slices(const Safetensors& st, const std::string& stem, const LinearOffsets& off,
-                           std::vector<std::pair<std::size_t, ByteSource>>& out) {
-  switch (off.spec.kind) {
-    case WeightKind::bf16:
-      out.push_back({off.main_off, st.slice(st.at(stem + ".weight"))});
-      break;
-    case WeightKind::int8_per_row:
-    case WeightKind::int8_groupwise:
-      out.push_back({off.main_off, st.slice(st.at(stem + ".weight"))});
-      out.push_back({off.scale_off, st.slice(st.at(stem + ".weight_scale"))});
-      break;
-    case WeightKind::w4a8_signmag:
-      out.push_back({off.main_off, st.slice(st.at(stem + ".packed"))});
-      out.push_back({off.scale_off, st.slice(st.at(stem + ".group_scale"))});
-      out.push_back({off.cs_off, st.slice(st.at(stem + ".channel_scale"))});
-      out.push_back({off.inv_off, st.slice(st.at(stem + ".inv_smooth"))});
-      break;
-  }
-}
-
 struct LayerLayout {
   LayerKind kind = LayerKind::gated_deltanet;
   std::size_t meta_bytes = 0, bytes = 0, ln1_off = 0, ln2_off = 0;
-  LinearOffsets in_proj_qkv{}, in_proj_z{}, in_proj_a{}, in_proj_b{}, out_proj{};
+  model::LinearOffs in_proj_qkv{}, in_proj_z{}, in_proj_a{}, in_proj_b{}, out_proj{};
   std::size_t conv_w_off = 0, a_log_off = 0, dt_bias_off = 0, gdn_norm_off = 0;
-  LinearOffsets q_proj{}, k_proj{}, v_proj{}, o_proj{};
+  model::LinearOffs q_proj{}, k_proj{}, v_proj{}, o_proj{};
   std::size_t q_norm_off = 0, k_norm_off = 0;
-  LinearOffsets gate_proj{}, up_proj{}, down_proj{};
+  model::LinearOffs gate_proj{}, up_proj{}, down_proj{};
 };
+
+model::LinearOffs probe_and_place(const Safetensors& st, Bump& bump, const std::string& stem, int rows, int cols) {
+  model::LinearOffs o = model::probe_linear(st, stem, rows, cols);
+  model::place_linear_offs(bump, o, k_align_bytes);
+  return o;
+}
 
 LayerLayout build_layer_layout(const Safetensors& st, const Config& cfg, int layer_idx) {
   const std::string pfx = std::string(cfg.lm_root()) + "layers." + std::to_string(layer_idx) + ".";
   LayerLayout lay{};
   lay.kind = cfg.layer_kinds[static_cast<std::size_t>(layer_idx)];
   Bump bump = Bump::measure();
-  lay.ln1_off = q35_bump_off(bump, std::size_t(cfg.hidden) * sizeof(float));
-  lay.ln2_off = q35_bump_off(bump, std::size_t(cfg.hidden) * sizeof(float));
+  lay.ln1_off = model::bump_align_off(bump, std::size_t(cfg.hidden) * sizeof(float));
+  lay.ln2_off = model::bump_align_off(bump, std::size_t(cfg.hidden) * sizeof(float));
   if (lay.kind == LayerKind::gated_deltanet) {
-    lay.conv_w_off = q35_bump_off(bump, std::size_t(cfg.linear_qkv_dim()) * std::size_t(cfg.linear_conv_k) * sizeof(float));
-    lay.a_log_off = q35_bump_off(bump, std::size_t(cfg.linear_v_heads) * sizeof(float));
-    lay.dt_bias_off = q35_bump_off(bump, std::size_t(cfg.linear_v_heads) * sizeof(float));
-    lay.gdn_norm_off = q35_bump_off(bump, std::size_t(cfg.linear_v_head_dim) * sizeof(float));
+    lay.conv_w_off = model::bump_align_off(bump, std::size_t(cfg.linear_qkv_dim()) * std::size_t(cfg.linear_conv_k) * sizeof(float));
+    lay.a_log_off = model::bump_align_off(bump, std::size_t(cfg.linear_v_heads) * sizeof(float));
+    lay.dt_bias_off = model::bump_align_off(bump, std::size_t(cfg.linear_v_heads) * sizeof(float));
+    lay.gdn_norm_off = model::bump_align_off(bump, std::size_t(cfg.linear_v_head_dim) * sizeof(float));
   } else if (cfg.has_qk_norm) {
-    lay.q_norm_off = q35_bump_off(bump, std::size_t(cfg.head_dim) * sizeof(float));
-    lay.k_norm_off = q35_bump_off(bump, std::size_t(cfg.head_dim) * sizeof(float));
+    lay.q_norm_off = model::bump_align_off(bump, std::size_t(cfg.head_dim) * sizeof(float));
+    lay.k_norm_off = model::bump_align_off(bump, std::size_t(cfg.head_dim) * sizeof(float));
   }
   lay.meta_bytes = round_up(bump.bytes(), k_align_bytes);
   if (lay.meta_bytes > bump.bytes()) (void)bump.alloc<std::byte>(lay.meta_bytes - bump.bytes(), 1);
 
   if (lay.kind == LayerKind::gated_deltanet) {
-    lay.in_proj_qkv = place_linear(bump, probe_linear(st, pfx + "linear_attn.in_proj_qkv", cfg.linear_qkv_dim(), cfg.hidden));
-    lay.in_proj_z = place_linear(bump, probe_linear(st, pfx + "linear_attn.in_proj_z", cfg.linear_value_dim(), cfg.hidden));
-    lay.in_proj_a = place_linear(bump, probe_linear(st, pfx + "linear_attn.in_proj_a", cfg.linear_v_heads, cfg.hidden));
-    lay.in_proj_b = place_linear(bump, probe_linear(st, pfx + "linear_attn.in_proj_b", cfg.linear_v_heads, cfg.hidden));
-    lay.out_proj = place_linear(bump, probe_linear(st, pfx + "linear_attn.out_proj", cfg.hidden, cfg.linear_value_dim()));
+    lay.in_proj_qkv = probe_and_place(st, bump, pfx + "linear_attn.in_proj_qkv", cfg.linear_qkv_dim(), cfg.hidden);
+    lay.in_proj_z = probe_and_place(st, bump, pfx + "linear_attn.in_proj_z", cfg.linear_value_dim(), cfg.hidden);
+    lay.in_proj_a = probe_and_place(st, bump, pfx + "linear_attn.in_proj_a", cfg.linear_v_heads, cfg.hidden);
+    lay.in_proj_b = probe_and_place(st, bump, pfx + "linear_attn.in_proj_b", cfg.linear_v_heads, cfg.hidden);
+    lay.out_proj = probe_and_place(st, bump, pfx + "linear_attn.out_proj", cfg.hidden, cfg.linear_value_dim());
   } else {
     const int q_rows = cfg.has_attn_gate ? 2 * cfg.q_dim() : cfg.q_dim();
-    lay.q_proj = place_linear(bump, probe_linear(st, pfx + "self_attn.q_proj", q_rows, cfg.hidden));
-    lay.k_proj = place_linear(bump, probe_linear(st, pfx + "self_attn.k_proj", cfg.kv_dim(), cfg.hidden));
-    lay.v_proj = place_linear(bump, probe_linear(st, pfx + "self_attn.v_proj", cfg.kv_dim(), cfg.hidden));
-    lay.o_proj = place_linear(bump, probe_linear(st, pfx + "self_attn.o_proj", cfg.hidden, cfg.q_dim()));
+    lay.q_proj = probe_and_place(st, bump, pfx + "self_attn.q_proj", q_rows, cfg.hidden);
+    lay.k_proj = probe_and_place(st, bump, pfx + "self_attn.k_proj", cfg.kv_dim(), cfg.hidden);
+    lay.v_proj = probe_and_place(st, bump, pfx + "self_attn.v_proj", cfg.kv_dim(), cfg.hidden);
+    lay.o_proj = probe_and_place(st, bump, pfx + "self_attn.o_proj", cfg.hidden, cfg.q_dim());
   }
-  lay.gate_proj = place_linear(bump, probe_linear(st, pfx + "mlp.gate_proj", cfg.ffn, cfg.hidden));
-  lay.up_proj = place_linear(bump, probe_linear(st, pfx + "mlp.up_proj", cfg.ffn, cfg.hidden));
-  lay.down_proj = place_linear(bump, probe_linear(st, pfx + "mlp.down_proj", cfg.hidden, cfg.ffn));
+  lay.gate_proj = probe_and_place(st, bump, pfx + "mlp.gate_proj", cfg.ffn, cfg.hidden);
+  lay.up_proj = probe_and_place(st, bump, pfx + "mlp.up_proj", cfg.ffn, cfg.hidden);
+  lay.down_proj = probe_and_place(st, bump, pfx + "mlp.down_proj", cfg.hidden, cfg.ffn);
   lay.bytes = round_up(bump.bytes(), k_align_bytes);
   return lay;
-}
-
-void run_linear(nn::Ctx& c, const LinearView& w, const __nv_bfloat16* x, int rows, __nv_bfloat16* y) {
-  auto scope = c.scope();
-  switch (w.spec.kind) {
-    case WeightKind::bf16: {
-      if (!c.is_measuring()) {
-        linear::Coded cx{x, nullptr, rows, w.spec.cols};
-        linear::Weight lw{};
-        lw.codes = const_cast<void*>(w.main_ptr);
-        lw.rows = w.spec.rows;
-        lw.cols = w.spec.cols;
-        linear::bf16::multiply(cx, lw, y, c.stream);
-      }
-      break;
-    }
-    case WeightKind::int8_per_row: {
-      auto ws = c.alloc_ws(linear::int8::coded_bytes(linear::Input::plain, rows, w.spec.cols), k_align_bytes);
-      if (!c.is_measuring()) {
-        const linear::Coded cx = linear::int8::quantize(linear::Input::plain, x, rows, w.spec.cols, ws.data, c.stream);
-        linear::Weight lw{};
-        lw.codes = const_cast<void*>(w.main_ptr);
-        lw.scale = const_cast<float*>(static_cast<const float*>(w.scale_ptr));
-        lw.rows = w.spec.rows;
-        lw.cols = w.spec.cols;
-        linear::int8::multiply(cx, lw, y, c.stream);
-      }
-      break;
-    }
-    case WeightKind::int8_groupwise: {
-      auto ws = c.alloc_ws(linear::int8_groupwise::coded_bytes(rows, w.spec.cols, w.spec.group_size), k_align_bytes);
-      if (!c.is_measuring()) {
-        const auto cx = linear::int8_groupwise::quantize(x, rows, w.spec.cols, w.spec.group_size, ws.data, c.stream);
-        const linear::int8_groupwise::Weight lw{static_cast<const std::int8_t*>(w.main_ptr),
-                                                static_cast<const float*>(w.scale_ptr), w.spec.rows, w.spec.cols,
-                                                w.spec.group_size};
-        linear::int8_groupwise::multiply(cx, lw, y, c.stream);
-      }
-      break;
-    }
-    case WeightKind::w4a8_signmag: {
-      const linear::w4a8_signmag::Weight lw{static_cast<const std::uint8_t*>(w.main_ptr),
-                                            static_cast<const std::uint8_t*>(w.scale_ptr), w.cs_ptr, w.inv_ptr,
-                                            w.spec.rows, w.spec.cols, w.spec.padded_cols, 1, false};
-      auto ws = c.alloc_ws(linear::w4a8_signmag::workspace_bytes(rows, lw), k_align_bytes);
-      if (!c.is_measuring()) linear::w4a8_signmag::multiply(x, rows, lw, y, ws.data, c.stream);
-      break;
-    }
-  }
 }
 
 void run_deltanet_mixer(nn::Ctx& c, const Config& cfg, const LayerLayout& lay, const std::byte* base,
@@ -395,10 +193,10 @@ void run_deltanet_mixer(nn::Ctx& c, const Config& cfg, const LayerLayout& lay, c
   auto z = c.alloc<__nv_bfloat16>(tokens, val_dim);
   auto a = c.alloc<__nv_bfloat16>(tokens, shape.v_heads);
   auto b = c.alloc<__nv_bfloat16>(tokens, shape.v_heads);
-  run_linear(c, q35_bind_linear(base, lay.in_proj_qkv), x_norm, tokens, qkv_raw.data);
-  run_linear(c, q35_bind_linear(base, lay.in_proj_z), x_norm, tokens, z.data);
-  run_linear(c, q35_bind_linear(base, lay.in_proj_a), x_norm, tokens, a.data);
-  run_linear(c, q35_bind_linear(base, lay.in_proj_b), x_norm, tokens, b.data);
+  model::linear_forward(c, model::bind_linear_slot(base, lay.in_proj_qkv), {x_norm, tokens, cfg.hidden}, qkv_raw);
+  model::linear_forward(c, model::bind_linear_slot(base, lay.in_proj_z), {x_norm, tokens, cfg.hidden}, z);
+  model::linear_forward(c, model::bind_linear_slot(base, lay.in_proj_a), {x_norm, tokens, cfg.hidden}, a);
+  model::linear_forward(c, model::bind_linear_slot(base, lay.in_proj_b), {x_norm, tokens, cfg.hidden}, b);
 
   auto qkv_conv = c.alloc<__nv_bfloat16>(tokens, qkv_dim);
   auto g_buf = c.alloc<float>(tokens, shape.v_heads);
@@ -416,7 +214,8 @@ void run_deltanet_mixer(nn::Ctx& c, const Config& cfg, const LayerLayout& lay, c
     gdn::rms_norm_gated_silu(core_out.data, z.data, f32_at(lay.gdn_norm_off), tokens * shape.v_heads,
                              shape.head_dim, shape.rms_eps, core_out.data, c.stream);
   }
-  run_linear(c, q35_bind_linear(base, lay.out_proj), core_out.data, tokens, attn_out);
+  model::linear_forward(c, model::bind_linear_slot(base, lay.out_proj), {core_out.data, tokens, val_dim},
+                        {attn_out, tokens, cfg.hidden});
 }
 
 void run_gqa_mixer(nn::Ctx& c, const Config& cfg, const LayerLayout& lay, const std::byte* base,
@@ -430,15 +229,15 @@ void run_gqa_mixer(nn::Ctx& c, const Config& cfg, const LayerLayout& lay, const 
   if (cfg.has_attn_gate) {
     auto qg_scope = c.scope();
     auto q_gate = c.alloc<__nv_bfloat16>(tokens, 2 * q_dim);
-    run_linear(c, q35_bind_linear(base, lay.q_proj), x_norm, tokens, q_gate.data);
+    model::linear_forward(c, model::bind_linear_slot(base, lay.q_proj), {x_norm, tokens, cfg.hidden}, q_gate);
     if (!c.is_measuring()) gdn::split_q_gate(q_gate.data, q.data, gate.data, tokens, cfg.q_heads, cfg.head_dim, c.stream);
   } else {
-    run_linear(c, q35_bind_linear(base, lay.q_proj), x_norm, tokens, q.data);
+    model::linear_forward(c, model::bind_linear_slot(base, lay.q_proj), {x_norm, tokens, cfg.hidden}, q);
   }
   auto k = c.alloc<__nv_bfloat16>(tokens, kv_dim);
   auto v = c.alloc<__nv_bfloat16>(tokens, kv_dim);
-  run_linear(c, q35_bind_linear(base, lay.k_proj), x_norm, tokens, k.data);
-  run_linear(c, q35_bind_linear(base, lay.v_proj), x_norm, tokens, v.data);
+  model::linear_forward(c, model::bind_linear_slot(base, lay.k_proj), {x_norm, tokens, cfg.hidden}, k);
+  model::linear_forward(c, model::bind_linear_slot(base, lay.v_proj), {x_norm, tokens, cfg.hidden}, v);
 
   auto attn_core = c.alloc<__nv_bfloat16>(tokens, q_dim);
   if (!c.is_measuring()) {
@@ -461,7 +260,8 @@ void run_gqa_mixer(nn::Ctx& c, const Config& cfg, const LayerLayout& lay, const 
     kernels::gqa_prefill(gqa, c.stream);
     if (cfg.has_attn_gate) gdn::mul_sigmoid_inplace(attn_core.data, gate.data, std::size_t(tokens) * std::size_t(q_dim), c.stream);
   }
-  run_linear(c, q35_bind_linear(base, lay.o_proj), attn_core.data, tokens, attn_out);
+  model::linear_forward(c, model::bind_linear_slot(base, lay.o_proj), {attn_core.data, tokens, q_dim},
+                        {attn_out, tokens, cfg.hidden});
 }
 
 void run_layer(nn::Ctx& c, const Config& cfg, const LayerLayout& lay, const std::byte* base,
@@ -489,10 +289,13 @@ void run_layer(nn::Ctx& c, const Config& cfg, const LayerLayout& lay, const std:
     for (int r0 = 0; r0 < tokens; r0 += k_mlp_chunk) {
       const int rows = std::min(k_mlp_chunk, tokens - r0);
       const __nv_bfloat16* x_chunk = x_norm.data ? (x_norm.data + std::size_t(r0) * cfg.hidden) : nullptr;
-      run_linear(c, q35_bind_linear(base, lay.gate_proj), x_chunk, rows, gate.data);
-      run_linear(c, q35_bind_linear(base, lay.up_proj), x_chunk, rows, up.data);
+      model::linear_forward(c, model::bind_linear_slot(base, lay.gate_proj), {x_chunk, rows, cfg.hidden},
+                            {gate.data, rows, cfg.ffn});
+      model::linear_forward(c, model::bind_linear_slot(base, lay.up_proj), {x_chunk, rows, cfg.hidden},
+                            {up.data, rows, cfg.ffn});
       if (!c.is_measuring()) gdn::silu_mul(gate.data, up.data, gate.data, std::size_t(rows) * std::size_t(cfg.ffn), c.stream);
-      run_linear(c, q35_bind_linear(base, lay.down_proj), gate.data, rows, down.data);
+      model::linear_forward(c, model::bind_linear_slot(base, lay.down_proj), {gate.data, rows, cfg.ffn},
+                            {down.data, rows, cfg.hidden});
       if (!c.is_measuring()) {
         norm::add_inplace(h + std::size_t(r0) * cfg.hidden, down.data, std::size_t(rows) * std::size_t(cfg.hidden), c.stream);
       }
@@ -503,25 +306,25 @@ void run_layer(nn::Ctx& c, const Config& cfg, const LayerLayout& lay, const std:
 void stage_layer_meta(const Safetensors& st, PinnedUploader& loader, const Config& cfg, const LayerLayout& lay,
                       int layer_idx, std::byte* dst) {
   const std::string pfx = std::string(cfg.lm_root()) + "layers." + std::to_string(layer_idx) + ".";
-  read_f32_vector(st, loader, pfx + "input_layernorm.weight", static_cast<std::size_t>(cfg.hidden),
-                  1.0f, reinterpret_cast<float*>(dst + lay.ln1_off));
-  read_f32_vector(st, loader, pfx + "post_attention_layernorm.weight", static_cast<std::size_t>(cfg.hidden),
-                  1.0f, reinterpret_cast<float*>(dst + lay.ln2_off));
+  model::read_f32_vec(st, loader, pfx + "input_layernorm.weight", static_cast<std::size_t>(cfg.hidden),
+                      1.0f, reinterpret_cast<float*>(dst + lay.ln1_off));
+  model::read_f32_vec(st, loader, pfx + "post_attention_layernorm.weight", static_cast<std::size_t>(cfg.hidden),
+                      1.0f, reinterpret_cast<float*>(dst + lay.ln2_off));
   if (lay.kind == LayerKind::gated_deltanet) {
     const std::size_t conv_elems = std::size_t(cfg.linear_qkv_dim()) * std::size_t(cfg.linear_conv_k);
-    read_f32_vector(st, loader, pfx + "linear_attn.conv1d.weight", conv_elems, 0.0f,
-                    reinterpret_cast<float*>(dst + lay.conv_w_off));
-    read_f32_vector(st, loader, pfx + "linear_attn.A_log", static_cast<std::size_t>(cfg.linear_v_heads),
-                    0.0f, reinterpret_cast<float*>(dst + lay.a_log_off));
-    read_f32_vector(st, loader, pfx + "linear_attn.dt_bias", static_cast<std::size_t>(cfg.linear_v_heads),
-                    0.0f, reinterpret_cast<float*>(dst + lay.dt_bias_off));
-    read_f32_vector(st, loader, pfx + "linear_attn.norm.weight", static_cast<std::size_t>(cfg.linear_v_head_dim),
-                    0.0f, reinterpret_cast<float*>(dst + lay.gdn_norm_off));
+    model::read_f32_vec(st, loader, pfx + "linear_attn.conv1d.weight", conv_elems, 0.0f,
+                        reinterpret_cast<float*>(dst + lay.conv_w_off));
+    model::read_f32_vec(st, loader, pfx + "linear_attn.A_log", static_cast<std::size_t>(cfg.linear_v_heads),
+                        0.0f, reinterpret_cast<float*>(dst + lay.a_log_off));
+    model::read_f32_vec(st, loader, pfx + "linear_attn.dt_bias", static_cast<std::size_t>(cfg.linear_v_heads),
+                        0.0f, reinterpret_cast<float*>(dst + lay.dt_bias_off));
+    model::read_f32_vec(st, loader, pfx + "linear_attn.norm.weight", static_cast<std::size_t>(cfg.linear_v_head_dim),
+                        0.0f, reinterpret_cast<float*>(dst + lay.gdn_norm_off));
   } else if (cfg.has_qk_norm) {
-    read_f32_vector(st, loader, pfx + "self_attn.q_norm.weight", static_cast<std::size_t>(cfg.head_dim),
-                    1.0f, reinterpret_cast<float*>(dst + lay.q_norm_off));
-    read_f32_vector(st, loader, pfx + "self_attn.k_norm.weight", static_cast<std::size_t>(cfg.head_dim),
-                    1.0f, reinterpret_cast<float*>(dst + lay.k_norm_off));
+    model::read_f32_vec(st, loader, pfx + "self_attn.q_norm.weight", static_cast<std::size_t>(cfg.head_dim),
+                        1.0f, reinterpret_cast<float*>(dst + lay.q_norm_off));
+    model::read_f32_vec(st, loader, pfx + "self_attn.k_norm.weight", static_cast<std::size_t>(cfg.head_dim),
+                        1.0f, reinterpret_cast<float*>(dst + lay.k_norm_off));
   }
 }
 
@@ -530,36 +333,20 @@ void collect_layer_slices(const Safetensors& st, const Config& cfg, const LayerL
   const std::string pfx = std::string(cfg.lm_root()) + "layers." + std::to_string(layer_idx) + ".";
   out.reserve(out.size() + 24);
   if (lay.kind == LayerKind::gated_deltanet) {
-    collect_linear_slices(st, pfx + "linear_attn.in_proj_qkv", lay.in_proj_qkv, out);
-    collect_linear_slices(st, pfx + "linear_attn.in_proj_z", lay.in_proj_z, out);
-    collect_linear_slices(st, pfx + "linear_attn.in_proj_a", lay.in_proj_a, out);
-    collect_linear_slices(st, pfx + "linear_attn.in_proj_b", lay.in_proj_b, out);
-    collect_linear_slices(st, pfx + "linear_attn.out_proj", lay.out_proj, out);
+    model::collect_linear_slices(st, pfx + "linear_attn.in_proj_qkv", lay.in_proj_qkv, out);
+    model::collect_linear_slices(st, pfx + "linear_attn.in_proj_z", lay.in_proj_z, out);
+    model::collect_linear_slices(st, pfx + "linear_attn.in_proj_a", lay.in_proj_a, out);
+    model::collect_linear_slices(st, pfx + "linear_attn.in_proj_b", lay.in_proj_b, out);
+    model::collect_linear_slices(st, pfx + "linear_attn.out_proj", lay.out_proj, out);
   } else {
-    collect_linear_slices(st, pfx + "self_attn.q_proj", lay.q_proj, out);
-    collect_linear_slices(st, pfx + "self_attn.k_proj", lay.k_proj, out);
-    collect_linear_slices(st, pfx + "self_attn.v_proj", lay.v_proj, out);
-    collect_linear_slices(st, pfx + "self_attn.o_proj", lay.o_proj, out);
+    model::collect_linear_slices(st, pfx + "self_attn.q_proj", lay.q_proj, out);
+    model::collect_linear_slices(st, pfx + "self_attn.k_proj", lay.k_proj, out);
+    model::collect_linear_slices(st, pfx + "self_attn.v_proj", lay.v_proj, out);
+    model::collect_linear_slices(st, pfx + "self_attn.o_proj", lay.o_proj, out);
   }
-  collect_linear_slices(st, pfx + "mlp.gate_proj", lay.gate_proj, out);
-  collect_linear_slices(st, pfx + "mlp.up_proj", lay.up_proj, out);
-  collect_linear_slices(st, pfx + "mlp.down_proj", lay.down_proj, out);
-}
-
-void upload_layer_direct(PinnedUploader& uploader, const std::vector<Copy>& copies, std::byte* dst_dev,
-                         cudaStream_t stream) {
-  std::vector<DevCopy> batch;
-  batch.reserve(copies.size());
-  for (const Copy& cp : copies) {
-    if (cp.file) {
-      const auto off = cp.file->offset_of(cp.host, cp.bytes);
-      TELA_CHECK(off.has_value(), "qwen35: direct slice outside mapped shard");
-      batch.push_back(DevCopy{dst_dev + cp.offset, {cp.host, cp.bytes, cp.file, *off}});
-    } else {
-      batch.push_back(DevCopy{dst_dev + cp.offset, {cp.host, cp.bytes, nullptr, 0}});
-    }
-  }
-  uploader.upload_batch(batch, stream);
+  model::collect_linear_slices(st, pfx + "mlp.gate_proj", lay.gate_proj, out);
+  model::collect_linear_slices(st, pfx + "mlp.up_proj", lay.up_proj, out);
+  model::collect_linear_slices(st, pfx + "mlp.down_proj", lay.down_proj, out);
 }
 
 struct EmbedSource {
@@ -640,10 +427,10 @@ Config Config::load(const Safetensors& st, const fs::path& config_json) {
   cfg.layers = static_cast<int>(cfg.layer_kinds.size());
   TELA_CHECK(cfg.layers > 0, st.path().string() + ": zero layers found");
 
-  const LinearSpec mlp0 = probe_linear(st, lm + "layers.0.mlp.gate_proj", 0, cfg.hidden);
+  const model::LinearLayout mlp0 = model::probe_linear(st, lm + "layers.0.mlp.gate_proj", 0, cfg.hidden).layout;
   cfg.ffn = mlp0.rows;
   cfg.weight_kind = mlp0.kind;
-  cfg.group_size = mlp0.group_size;
+  cfg.group_size = mlp0.group_size > 0 ? mlp0.group_size : 64;
 
   if (first_gdn >= 0) {
     const std::string lp = lm + "layers." + std::to_string(first_gdn) + ".linear_attn.";
@@ -665,12 +452,12 @@ Config Config::load(const Safetensors& st, const fs::path& config_json) {
     const std::string sp = lm + "layers." + std::to_string(first_gqa) + ".self_attn.";
     cfg.has_qk_norm = st.has(sp + "q_norm.weight") && st.has(sp + "k_norm.weight");
     if (cfg.has_qk_norm) cfg.head_dim = static_cast<int>(st.at(sp + "q_norm.weight").shape[0]);
-    const LinearSpec q_spec = probe_linear(st, sp + "q_proj", 0, cfg.hidden);
-    const LinearSpec k_spec = probe_linear(st, sp + "k_proj", 0, cfg.hidden);
-    const LinearSpec o_spec = probe_linear(st, sp + "o_proj", cfg.hidden, 0);
+    const model::LinearLayout q_spec = model::probe_linear(st, sp + "q_proj", 0, cfg.hidden).layout;
+    const model::LinearLayout k_spec = model::probe_linear(st, sp + "k_proj", 0, cfg.hidden).layout;
+    const model::LinearLayout o_spec = model::probe_linear(st, sp + "o_proj", cfg.hidden, 0).layout;
     const int q_dim = o_spec.cols;
     TELA_CHECK(q_dim > 0 && (q_dim % cfg.head_dim) == 0 && k_spec.rows > 0 && (k_spec.rows % cfg.head_dim) == 0,
-             st.path().string() + ": invalid full-attention projection dims");
+               st.path().string() + ": invalid full-attention projection dims");
     cfg.has_attn_gate = (q_spec.rows == 2 * q_dim);
     TELA_CHECK(q_spec.rows == q_dim || cfg.has_attn_gate, st.path().string() + ": unexpected q_proj rows");
     cfg.q_heads = q_dim / cfg.head_dim;
@@ -706,7 +493,6 @@ struct Encoder::Impl {
   Config cfg{};
   int device = 0, loaded_layers = 0;
   std::size_t vram_budget_bytes = 0, slot_bytes = 0;
-  bool direct_stream = false;
   std::unique_ptr<text_encoder::Tokenizer> tokenizer;
   EmbedSource embed;
   std::vector<float> final_norm_host;
@@ -715,7 +501,6 @@ struct Encoder::Impl {
   std::unique_ptr<Safetensors> st_direct;
   std::vector<std::vector<std::byte>> direct_meta;
   std::vector<std::vector<Copy>> direct_copies;
-  LayerTable table;
   PinnedUploader uploader{"qwen35_upload"};
   Arena weights_arena, scratch_arena, final_norm_arena;
   int resident_layers = 0, ring_slots = 0;
@@ -758,21 +543,24 @@ struct Encoder::Impl {
       throw std::runtime_error(oom_message(device, "qwen35: insufficient VRAM for a single layer ring slot"));
     }
 
-    if (plan.resident_layers != resident_layers || plan.ring_slots != ring_slots) {
+    const bool need_vram = (plan.resident_layers > 0 || plan.ring_slots > 0) && weights_arena.capacity() == 0;
+    if (plan.resident_layers != resident_layers || plan.ring_slots != ring_slots || need_vram) {
       uploader.drain();
+      resident_layers = 0;
+      ring_slots = 0;
+      weights_arena.release();
       std::size_t resident_bytes = 0;
       for (int i = 0; i < plan.resident_layers; ++i) resident_bytes += layer_bytes[static_cast<std::size_t>(i)];
       weights_arena.resize(resident_bytes + std::size_t(plan.ring_slots) * slot_bytes);
       std::size_t off = 0;
       for (int i = 0; i < plan.resident_layers; ++i) {
-        if (direct_stream) upload_layer_direct(uploader, direct_copies[static_cast<std::size_t>(i)], weights_arena.at(off), stream);
-        else uploader.upload(weights_arena.at(off), table.source(i), stream);
+        model::upload_layer_direct(uploader, direct_copies[static_cast<std::size_t>(i)], weights_arena.at(off), stream);
         off += layer_bytes[static_cast<std::size_t>(i)];
       }
       resident_layers = plan.resident_layers;
       ring_slots = plan.ring_slots;
       if (plan.resident_layers < active_layers) {
-        perf::state().note("qwen35.ring_stream", direct_stream ? "direct_safetensors_ring" : "layer_table_ring");
+        perf::state().note("qwen35.ring_stream", "direct_safetensors_ring");
       }
     }
     if (cfg.has_final_norm && final_norm_arena.capacity() < fixed_bytes) {
@@ -825,13 +613,13 @@ std::unique_ptr<Encoder> Encoder::open(const fs::path& checkpoint, const fs::pat
   impl->embed.hidden = impl->cfg.hidden;
   if (emb_v.dtype == Dtype::i8) {
     impl->embed.scales.resize(static_cast<std::size_t>(impl->cfg.vocab));
-    read_f32_vector(*st, impl->uploader, lm + "embed_tokens.weight_scale",
-                    static_cast<std::size_t>(impl->cfg.vocab), 0.0f, impl->embed.scales.data());
+    model::read_f32_vec(*st, impl->uploader, lm + "embed_tokens.weight_scale",
+                        static_cast<std::size_t>(impl->cfg.vocab), 0.0f, impl->embed.scales.data());
   }
   if (impl->cfg.has_final_norm) {
     impl->final_norm_host.resize(static_cast<std::size_t>(impl->cfg.hidden));
-    read_f32_vector(*st, impl->uploader, lm + "norm.weight", static_cast<std::size_t>(impl->cfg.hidden),
-                    1.0f, impl->final_norm_host.data());
+    model::read_f32_vec(*st, impl->uploader, lm + "norm.weight", static_cast<std::size_t>(impl->cfg.hidden),
+                        1.0f, impl->final_norm_host.data());
   }
 
   impl->layouts.reserve(static_cast<std::size_t>(load_count));
@@ -842,7 +630,6 @@ std::unique_ptr<Encoder> Encoder::open(const fs::path& checkpoint, const fs::pat
     impl->layer_bytes.push_back(lay.bytes);
     impl->layouts.push_back(lay);
   }
-  impl->direct_stream = true;
   impl->direct_meta.resize(static_cast<std::size_t>(load_count));
   impl->direct_copies.resize(static_cast<std::size_t>(load_count));
   for (int i = 0; i < load_count; ++i) {
@@ -864,7 +651,7 @@ std::unique_ptr<Encoder> Encoder::open(const fs::path& checkpoint, const fs::pat
 
 const Config& Encoder::config() const noexcept { return impl_->cfg; }
 int Encoder::loaded_layers() const noexcept { return impl_->loaded_layers; }
-bool Encoder::is_direct_stream() const noexcept { return impl_->direct_stream; }
+bool Encoder::is_direct_stream() const noexcept { return true; }
 const text_encoder::Tokenizer* Encoder::tokenizer() const noexcept { return impl_->tokenizer.get(); }
 
 void Encoder::set_vram_budget(std::size_t bytes) {
@@ -913,12 +700,7 @@ EncodeResult Encoder::encode(const EncodeRequest& req, cudaStream_t stream) {
   if (impl_->resident_layers < active_layers) {
     stream_pieces.copies.reserve(static_cast<std::size_t>(active_layers - impl_->resident_layers));
     for (int l = impl_->resident_layers; l < active_layers; ++l) {
-      if (impl_->direct_stream) {
-        stream_pieces.copies.push_back(impl_->direct_copies[static_cast<std::size_t>(l)]);
-      } else {
-        const ByteSource src = impl_->table.source(l);
-        stream_pieces.copies.push_back({Copy{src.ptr(), 0, src.bytes, src.file}});
-      }
+      stream_pieces.copies.push_back(impl_->direct_copies[static_cast<std::size_t>(l)]);
     }
     ring = std::make_unique<Ring>(stream_pieces, impl_->ring_slots,
                                   impl_->weights_arena.at(resident_bytes), stream, &impl_->uploader);

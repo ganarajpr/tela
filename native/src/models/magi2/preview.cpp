@@ -12,9 +12,11 @@
 #include "kernels/attn/spark/reblock.h"
 #include "kernels/linear/blas.h"
 #include "kernels/norm/norm.h"
+#include "models/common/linear_slot.h"
 #include "models/common/vram.h"
 #include "models/magi2/kernels/mhc.h"
 #include "models/magi2/kernels/patch.h"
+#include "models/magi2/weights.h"
 
 #include <algorithm>
 #include <cstring>
@@ -77,8 +79,8 @@ void run_dense_mlp(nn::Ctx& c, const BackboneConfig& cfg, const detail::PreviewL
                    const detail::ModSegs& segs, const __nv_bfloat16* x_in, __nv_bfloat16* out) {
   const int H = cfg.hidden;
   const int inter = cfg.dense_inter;
-  const model::LinearSlot up_slot = detail::bind_linear_slot(base, lay.up_gate_proj);
-  const model::LinearSlot dn_slot = detail::bind_linear_slot(base, lay.down_proj);
+  const model::LinearSlot up_slot = model::bind_linear_slot(base, lay.up_gate_proj);
+  const model::LinearSlot dn_slot = model::bind_linear_slot(base, lay.down_proj);
   const float* pre_norm_w = base ? reinterpret_cast<const float*>(base + lay.mlp_pre_norm) : nullptr;
 
   auto scope = c.scope();
@@ -92,8 +94,8 @@ void run_dense_mlp(nn::Ctx& c, const BackboneConfig& cfg, const detail::PreviewL
     const int seg_beg = (lay.mlp_mod == 1) ? 0 : detail::seg_range(segs, m).first;
     const int seg_cnt = (lay.mlp_mod == 1) ? segs.total : detail::seg_range(segs, m).second;
     const model::LinearSlot up_m =
-        (lay.mlp_mod == 1) ? up_slot : detail::slice_linear_rows(up_slot, m * (2 * inter), 2 * inter);
-    const model::LinearSlot dn_m = (lay.mlp_mod == 1) ? dn_slot : detail::slice_linear_rows(dn_slot, m * H, H);
+        (lay.mlp_mod == 1) ? up_slot : model::slice_linear_rows(up_slot, m * (2 * inter), 2 * inter);
+    const model::LinearSlot dn_m = (lay.mlp_mod == 1) ? dn_slot : model::slice_linear_rows(dn_slot, m * H, H);
     const float* nw = pre_norm_w ? (pre_norm_w + std::size_t(m) * std::size_t(H)) : nullptr;
 
     for (int off = 0; off < seg_cnt; off += k_dense_mlp_chunk) {
@@ -127,8 +129,8 @@ void run_shared_experts(nn::Ctx& c, const BackboneConfig& cfg, const detail::Pre
   auto tmp_out = c.alloc<__nv_bfloat16>(max_chunk, H);
 
   if (sh_inter > 0) {
-    const model::LinearSlot fc1 = detail::bind_linear_slot(base, lay.shared_fc1);
-    const model::LinearSlot fc2 = detail::bind_linear_slot(base, lay.shared_fc2);
+    const model::LinearSlot fc1 = model::bind_linear_slot(base, lay.shared_fc1);
+    const model::LinearSlot fc2 = model::bind_linear_slot(base, lay.shared_fc2);
     for (int r0 = 0; r0 < S; r0 += k_dense_mlp_chunk) {
       const int rows = std::min(k_dense_mlp_chunk, S - r0);
       const __nv_bfloat16* xc = norm_out ? (norm_out + std::size_t(r0) * std::size_t(H)) : nullptr;
@@ -142,13 +144,13 @@ void run_shared_experts(nn::Ctx& c, const BackboneConfig& cfg, const detail::Pre
     }
   }
   if (mm_inter > 0) {
-    const model::LinearSlot fc1 = detail::bind_linear_slot(base, lay.mm_shared_fc1);
-    const model::LinearSlot fc2 = detail::bind_linear_slot(base, lay.mm_shared_fc2);
+    const model::LinearSlot fc1 = model::bind_linear_slot(base, lay.mm_shared_fc1);
+    const model::LinearSlot fc2 = model::bind_linear_slot(base, lay.mm_shared_fc2);
     for (int m = 0; m < 3; ++m) {
       const auto [seg_beg, seg_cnt] = detail::seg_range(segs, m);
       if (seg_cnt <= 0) continue;
-      const model::LinearSlot fc1_m = detail::slice_linear_rows(fc1, m * (2 * mm_inter), 2 * mm_inter);
-      const model::LinearSlot fc2_m = detail::slice_linear_rows(fc2, m * H, H);
+      const model::LinearSlot fc1_m = model::slice_linear_rows(fc1, m * (2 * mm_inter), 2 * mm_inter);
+      const model::LinearSlot fc2_m = model::slice_linear_rows(fc2, m * H, H);
       for (int off = 0; off < seg_cnt; off += k_dense_mlp_chunk) {
         const int rows = std::min(k_dense_mlp_chunk, seg_cnt - off);
         const int r0 = seg_beg + off;
@@ -181,7 +183,7 @@ void run_moe_head_pass(nn::Ctx& c, const BackboneConfig& cfg, moe::Format fmt, c
                              .fmt = fmt,
                              .act = moe::ActKind::swiglu7};
   const std::size_t wgemm_ws_bytes =
-      std::max(moe::wgemm_workspace_bytes(max_chunk, moe_shape, wg_h),
+      std::max(moe::wgemm_workspace_bytes(max_chunk, moe_shape, wg_h, wu_h),
                moe::wgemm_workspace_bytes(max_chunk, moe_shape, wd_h));
   const std::size_t route_ws_bytes = moe::route_bytes(max_chunk, moe_shape);
 
@@ -238,7 +240,7 @@ void run_mh_moe_mlp(nn::Ctx& c, const BackboneConfig& cfg, const detail::Preview
     auto moe_scope = c.scope();
     auto moe_in = c.alloc<__nv_bfloat16>(S, split_dim);
     auto moe_raw = c.alloc<__nv_bfloat16>(S, split_dim);
-    model::linear_forward(c, detail::bind_linear_slot(base, lay.split_linear), {norm_out.data, S, H},
+    model::linear_forward(c, model::bind_linear_slot(base, lay.split_linear), {norm_out.data, S, H},
                           {moe_in.data, S, split_dim});
 
     const float* rg_all = base ? reinterpret_cast<const float*>(base + lay.router_gate) : nullptr;
@@ -252,7 +254,7 @@ void run_mh_moe_mlp(nn::Ctx& c, const BackboneConfig& cfg, const detail::Preview
       const moe::ExpertWeight wd_h = detail::bind_moe_head(base, lay.w_down, h, n_exp);
       run_moe_head_pass(c, cfg, lay.w_gate.fmt, wg_h, wu_h, wd_h, rg_h, rb_h, S, h, moe_in.data, moe_raw.data);
     }
-    model::linear_forward(c, detail::bind_linear_slot(base, lay.merge_linear), {moe_raw.data, S, split_dim}, {out, S, H});
+    model::linear_forward(c, model::bind_linear_slot(base, lay.merge_linear), {moe_raw.data, S, split_dim}, {out, S, H});
   }
   if (cfg.moe_shared_inter > 0 || cfg.moe_mm_shared_inter > 0) {
     auto sh_buf = c.alloc<__nv_bfloat16>(S, H);
@@ -313,7 +315,7 @@ void run_attn_and_mhc_pre_mlp(nn::Ctx& c, const BackboneConfig& cfg, const detai
     auto v = c.alloc<__nv_bfloat16>(S, kv_size);
     auto g = cfg.has_attn_gate ? c.alloc<__nv_bfloat16>(S, Q) : nn::Tensor<__nv_bfloat16>{};
 
-    const model::LinearSlot qkv_slot = detail::bind_linear_slot(base, lay.linear_qkv);
+    const model::LinearSlot qkv_slot = model::bind_linear_slot(base, lay.linear_qkv);
     const int qkv_per_mod = q_size + 2 * kv_size;
     for (int m = 0; m < lay.attn_mod; ++m) {
       const int beg = (lay.attn_mod == 1) ? 0 : detail::seg_range(segs, m).first;
@@ -321,15 +323,15 @@ void run_attn_and_mhc_pre_mlp(nn::Ctx& c, const BackboneConfig& cfg, const detai
       if (cnt <= 0) continue;
       const int base_row = m * qkv_per_mod;
       const __nv_bfloat16* xm = x_norm.data ? (x_norm.data + std::size_t(beg) * std::size_t(H)) : nullptr;
-      model::linear_forward(c, detail::slice_linear_rows(qkv_slot, base_row, q_size), {xm, cnt, H},
+      model::linear_forward(c, model::slice_linear_rows(qkv_slot, base_row, q_size), {xm, cnt, H},
                             {q.data ? (q.data + std::size_t(beg) * std::size_t(q_size)) : nullptr, cnt, q_size});
-      model::linear_forward(c, detail::slice_linear_rows(qkv_slot, base_row + q_size, kv_size), {xm, cnt, H},
+      model::linear_forward(c, model::slice_linear_rows(qkv_slot, base_row + q_size, kv_size), {xm, cnt, H},
                             {k.data ? (k.data + std::size_t(beg) * std::size_t(kv_size)) : nullptr, cnt, kv_size});
-      model::linear_forward(c, detail::slice_linear_rows(qkv_slot, base_row + q_size + kv_size, kv_size), {xm, cnt, H},
+      model::linear_forward(c, model::slice_linear_rows(qkv_slot, base_row + q_size + kv_size, kv_size), {xm, cnt, H},
                             {v.data ? (v.data + std::size_t(beg) * std::size_t(kv_size)) : nullptr, cnt, kv_size});
     }
     if (cfg.has_attn_gate) {
-      detail::run_mm_linear(c, detail::bind_linear_slot(base, lay.linear_g), lay.attn_mod, segs, x_norm.data, g.data);
+      detail::run_mm_linear(c, model::bind_linear_slot(base, lay.linear_g), lay.attn_mod, segs, x_norm.data, g.data);
     }
 
     auto attn_core = c.alloc<__nv_bfloat16>(S, q_size);
@@ -388,7 +390,7 @@ void run_attn_and_mhc_pre_mlp(nn::Ctx& c, const BackboneConfig& cfg, const detai
       attn::attend(a, p, c.stream);
       if (cfg.has_attn_gate) kernels::apply_head_sigmoid_gate(attn_core.data, g.data, attn_core.data, S, Q, D, c.stream);
     }
-    detail::run_mm_linear(c, detail::bind_linear_slot(base, lay.linear_proj), lay.attn_mod, segs, attn_core.data,
+    detail::run_mm_linear(c, model::bind_linear_slot(base, lay.linear_proj), lay.attn_mod, segs, attn_core.data,
                           sub_out.data);
   }
 
@@ -505,7 +507,7 @@ void run_streamed_moe_layer(nn::Ctx& c, const BackboneConfig& cfg, const detail:
         detail::run_mm_rms_norm(mlp_src, reinterpret_cast<const float*>(base + lay.mlp_pre_norm), 3, seg, H, k_rms_eps,
                                 norm_out.data, c.stream);
       }
-      model::linear_forward(c, detail::bind_linear_slot(base, lay.split_linear), {norm_out.data, seg.total, H},
+      model::linear_forward(c, model::bind_linear_slot(base, lay.split_linear), {norm_out.data, seg.total, H},
                             {moe_in, seg.total, split_dim});
       if (has_shared) {
         if (!c.is_measuring()) {
@@ -546,7 +548,7 @@ void run_streamed_moe_layer(nn::Ctx& c, const BackboneConfig& cfg, const detail:
       const auto f32_t = [&](std::size_t off) -> const float* {
         return pbase ? reinterpret_cast<const float*>(pbase + off) : nullptr;
       };
-      const model::LinearSlot merge_slot = detail::bind_linear_slot(pbase, hl.merge_linear);
+      const model::LinearSlot merge_slot = model::bind_linear_slot(pbase, hl.merge_linear);
       auto finish_pass = [&](const detail::ModSegs& seg, const __nv_bfloat16* moe_raw, const __nv_bfloat16* shared_out,
                              const float* h_fused, const __nv_bfloat16* x_next, __nv_bfloat16* x_out) {
         auto fs = c.scope();
@@ -573,30 +575,6 @@ struct PreviewStepCacheKey {
   std::uint64_t cond_hash = 0;
   bool operator==(const PreviewStepCacheKey&) const = default;
 };
-
-std::uint64_t hash_cond(const Conditioning* cond) noexcept {
-  if (!cond) return 0;
-  std::uint64_t h = 14695981039346656037ULL;
-  auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
-  auto mix_vec = [&](const std::vector<float>& vec) {
-    mix(vec.size());
-    const std::size_t step = std::max<std::size_t>(1, vec.size() / 64);
-    for (std::size_t i = 0; i < vec.size(); i += step) {
-      std::uint32_t bits = 0;
-      std::memcpy(&bits, &vec[i], sizeof(bits));
-      mix(bits);
-    }
-  };
-  mix_vec(cond->text_embeds);
-  mix_vec(cond->neg_text_embeds);
-  mix(cond->ref_latents.size());
-  for (const auto& r : cond->ref_latents) {
-    mix(static_cast<std::uint64_t>(r.h) << 32 | static_cast<std::uint64_t>(r.w));
-    mix_vec(r.latent);
-    mix_vec(r.special_token);
-  }
-  return h;
-}
 
 }  // namespace
 
@@ -741,24 +719,24 @@ struct PreviewDit::Impl {
                                   cfg_dual,
                                   spark_ok,
                                   in.cond,
-                                  hash_cond(in.cond)};
+                                  detail::hash_cond(in.cond)};
     if (step_cache_arena.capacity() > 0 && step_cache_key == key) return;
 
     Bump b = Bump::measure();
-    sc_pos_c = detail::bump_alloc_off(b, std::size_t(seg_cond.total) * 3u * sizeof(float));
-    sc_pos_u = cfg_dual ? detail::bump_alloc_off(b, std::size_t(seg_uncond.total) * 3u * sizeof(float)) : 0;
-    sc_refs = (n_refs > 0) ? detail::bump_alloc_off(b, std::size_t(n_refs) * std::size_t(cfg.video_ch) * sizeof(float)) : 0;
+    sc_pos_c = model::bump_align_off(b, std::size_t(seg_cond.total) * 3u * sizeof(float));
+    sc_pos_u = cfg_dual ? model::bump_align_off(b, std::size_t(seg_uncond.total) * 3u * sizeof(float)) : 0;
+    sc_refs = (n_refs > 0) ? model::bump_align_off(b, std::size_t(n_refs) * std::size_t(cfg.video_ch) * sizeof(float)) : 0;
     sc_txt_c =
-        (n_txt_cond > 0) ? detail::bump_alloc_off(b, std::size_t(n_txt_cond) * std::size_t(cfg.text_ch) * sizeof(float)) : 0;
+        (n_txt_cond > 0) ? model::bump_align_off(b, std::size_t(n_txt_cond) * std::size_t(cfg.text_ch) * sizeof(float)) : 0;
     sc_txt_u = (cfg_dual && n_txt_uncond > 0)
-                   ? detail::bump_alloc_off(b, std::size_t(n_txt_uncond) * std::size_t(cfg.text_ch) * sizeof(float))
+                   ? model::bump_align_off(b, std::size_t(n_txt_uncond) * std::size_t(cfg.text_ch) * sizeof(float))
                    : 0;
     if (spark_ok) {
-      sc_ord_c = detail::bump_alloc_off(b, std::size_t(cfg.q_heads) * std::size_t(seg_cond.total) * sizeof(std::int32_t));
-      sc_ord_u = cfg_dual ? detail::bump_alloc_off(
+      sc_ord_c = model::bump_align_off(b, std::size_t(cfg.q_heads) * std::size_t(seg_cond.total) * sizeof(std::int32_t));
+      sc_ord_u = cfg_dual ? model::bump_align_off(
                                 b, std::size_t(cfg.q_heads) * std::size_t(seg_uncond.total) * sizeof(std::int32_t))
                           : 0;
-      sc_smp = detail::bump_alloc_off(b, std::size_t(n_vid_main / attn::tile) * sizeof(std::int32_t));
+      sc_smp = model::bump_align_off(b, std::size_t(n_vid_main / attn::tile) * sizeof(std::int32_t));
     }
     const std::size_t total = round_up(b.bytes(), detail::k_magi2_align_bytes);
     if (step_cache_arena.capacity() < total) step_cache_arena.resize(total);
@@ -787,13 +765,16 @@ struct PreviewDit::Impl {
           for (int wt = 0; wt < rw_tok; ++wt) {
             const std::size_t tok = std::size_t(ht) * std::size_t(rw_tok) + wt;
             std::size_t dst_ch = 0;
-            for (int ch = 0; ch < c_raw; ++ch) {
+            for (int pt = 0; pt < cfg.patch_t; ++pt) {
+              (void)pt;
               for (int ph = 0; ph < cfg.patch_h; ++ph) {
                 for (int pw = 0; pw < cfg.patch_w; ++pw) {
                   const int hi = ht * cfg.patch_h + ph;
                   const int wi = wt * cfg.patch_w + pw;
-                  h_refs[cur + tok * std::size_t(cfg.video_ch) + dst_ch++] =
-                      r.latent[(std::size_t(ch) * std::size_t(r.h) + hi) * std::size_t(r.w) + wi];
+                  for (int ch = 0; ch < c_raw; ++ch) {
+                    h_refs[cur + tok * std::size_t(cfg.video_ch) + dst_ch++] =
+                        r.latent[(std::size_t(ch) * std::size_t(r.h) + hi) * std::size_t(r.w) + wi];
+                  }
                 }
               }
             }
@@ -857,7 +838,13 @@ struct PreviewDit::Impl {
 
     if (plan.resident_layers != resident_layers || plan.ring_slots != ring_slots || weights_heap.mapped_bytes() == 0) {
       stream_ring.reset();
+      stream_pieces = {};
+      layer_piece_base.clear();
+      host_pin_cache.reset();
       uploader.drain();
+      resident_bytes = 0;
+      resident_layers = 0;
+      ring_slots = 0;
       weights_heap.reset();
 
       std::size_t res_bytes = 0;
@@ -869,25 +856,21 @@ struct PreviewDit::Impl {
       auto* wbase = static_cast<std::byte*>(weights_heap.base());
       std::size_t off = 0;
       for (int i = 0; i < plan.resident_layers; ++i) {
-        if (direct_stream) detail::upload_layer_direct(uploader, direct_copies[static_cast<std::size_t>(i)], wbase + off, stream);
+        if (direct_stream) model::upload_layer_direct(uploader, direct_copies[static_cast<std::size_t>(i)], wbase + off, stream);
         else uploader.upload(wbase + off, table.source(i), stream);
         off += layer_bytes[static_cast<std::size_t>(i)];
       }
-      resident_bytes = res_bytes;
-      resident_layers = plan.resident_layers;
-      ring_slots = plan.ring_slots;
-
-      if (resident_layers < cfg.layers) {
+      if (plan.resident_layers < cfg.layers) {
         if (has_moe_layers) {
           stream_pieces = detail::build_preview_sublayer_pieces(
-              resident_layers, cfg, layouts, moe_head_lay, moe_tail_lay, eff_slot, direct_stream, st_direct.get(),
+              plan.resident_layers, cfg, layouts, moe_head_lay, moe_tail_lay, eff_slot, direct_stream, st_direct.get(),
               direct_meta, direct_copies, table, layer_piece_base);
         } else {
-          stream_pieces = detail::build_stream_pieces(resident_layers, cfg.layers, eff_slot, direct_stream,
-                                                      direct_copies, table);
+          stream_pieces = detail::build_stream_pieces(plan.resident_layers, cfg.layers, eff_slot, direct_stream,
+                                                      direct_copies, &table);
           layer_piece_base.assign(static_cast<std::size_t>(cfg.layers), -1);
-          for (int l = resident_layers; l < cfg.layers; ++l) {
-            layer_piece_base[static_cast<std::size_t>(l)] = l - resident_layers;
+          for (int l = plan.resident_layers; l < cfg.layers; ++l) {
+            layer_piece_base[static_cast<std::size_t>(l)] = l - plan.resident_layers;
           }
         }
         const std::size_t cached_b =
@@ -898,11 +881,10 @@ struct PreviewDit::Impl {
                                           : (direct_stream ? "sublayer_moe_direct_ring" : "sublayer_moe_table_ring"));
           ring_noted = true;
         }
-      } else {
-        stream_pieces = {};
-        layer_piece_base.clear();
-        host_pin_cache.reset();
       }
+      resident_bytes = res_bytes;
+      resident_layers = plan.resident_layers;
+      ring_slots = plan.ring_slots;
     }
     if (scratch_arena.capacity() < scratch_need) scratch_arena.resize(scratch_need);
   }
@@ -914,8 +896,9 @@ struct PreviewDit::Impl {
     const auto f32_a = [&](std::size_t off) { return reinterpret_cast<const float*>(abase + off); };
     auto scope = c.scope();
 
+    const int c_raw = cfg.video_ch / (cfg.patch_t * cfg.patch_h * cfg.patch_w);
     auto vid_toks = c.alloc<float>(segs.video_count, cfg.video_ch);
-    kernels::patchify_3d_f32(in.video_latent, vid_toks.data, cfg.video_ch, in.video_t, in.video_h, in.video_w,
+    kernels::patchify_3d_f32(in.video_latent, vid_toks.data, c_raw, in.video_t, in.video_h, in.video_w,
                              cfg.patch_t, cfg.patch_h, cfg.patch_w, c.stream);
     if (n_refs > 0 && in.cond) {
       const std::size_t ref_off = std::size_t(n_vid_main) * std::size_t(cfg.video_ch);
@@ -946,12 +929,10 @@ struct PreviewDit::Impl {
     }
 
     if (cfg.time_channel_dim > 0) {
-      std::vector<float> h_t(static_cast<std::size_t>(segs.total), 0.0f);
-      for (int i = 0; i < n_vid_main; ++i) h_t[static_cast<std::size_t>(i)] = in.timestep;
-      for (int i = 0; i < segs.audio_count; ++i) h_t[static_cast<std::size_t>(segs.audio_begin + i)] = in.timestep;
       auto d_t = c.alloc<float>(segs.total, 1);
       auto d_emb = c.alloc<float>(segs.total, cfg.time_channel_dim);
-      uploader.upload(d_t.data, h_t.data(), h_t.size() * sizeof(float), c.stream);
+      kernels::fill_preview_timesteps(d_t.data, segs.total, n_vid_main, segs.audio_begin, segs.audio_count,
+                                      in.timestep, c.stream);
       kernels::sinusoidal_embedding_1d(d_t.data, d_emb.data, segs.total, cfg.time_channel_dim, c.stream, 1000.0f);
       CUDA_CHECK(cudaMemcpy2DAsync(x_f32.data, std::size_t(flat_dim) * sizeof(float), d_emb.data,
                                    std::size_t(cfg.time_channel_dim) * sizeof(float),
@@ -982,7 +963,8 @@ struct PreviewDit::Impl {
                              vid_toks.data + std::size_t(r0) * std::size_t(cfg.video_ch), nullptr, rows, cfg.video_ch,
                              flat_dim, c.stream);
     }
-    kernels::unpatchify_3d_f32(vid_toks.data, vid_out, cfg.video_ch, video_t, video_h, video_w, cfg.patch_t, cfg.patch_h,
+    const int c_raw = cfg.video_ch / (cfg.patch_t * cfg.patch_h * cfg.patch_w);
+    kernels::unpatchify_3d_f32(vid_toks.data, vid_out, c_raw, video_t, video_h, video_w, cfg.patch_t, cfg.patch_h,
                                cfg.patch_w, c.stream);
 
     if (segs.audio_count > 0 && aud_out != nullptr) {
@@ -1246,8 +1228,7 @@ void PreviewDit::step_cfg(const PreviewStepInput& in, const PreviewStepOutput& o
   if (cfg_dual) {
     impl_->run_post_adapter(c, x_uncond.data, n_vid_main, seg_uncond, in.video_t, in.video_h, in.video_w,
                             uncond_vid.data, n_aud > 0 ? uncond_aud.data : nullptr);
-    const std::size_t vid_floats =
-        std::size_t(cfg.video_ch) * std::size_t(in.video_t) * std::size_t(in.video_h) * std::size_t(in.video_w);
+    const std::size_t vid_floats = std::size_t(n_vid_main) * std::size_t(cfg.video_ch);
     detail::finish_cfg_combine(out.video_velocity, uncond_vid.data, in.video_cfg, vid_floats, out.audio_velocity,
                                uncond_aud.data, in.audio_cfg, std::size_t(n_aud) * std::size_t(cfg.audio_ch), stream);
   }
