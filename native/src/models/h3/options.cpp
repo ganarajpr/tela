@@ -38,6 +38,7 @@ struct ParseState {
   bool has_loras = false;
   bool has_knots = false;
   bool has_refmods = false;
+  bool has_spectral_schedule = false;
   std::size_t extra_seen = 0;
   std::size_t auto_preset_extra_count = 0;
 };
@@ -223,10 +224,11 @@ void apply_pih3_f1_audio(Options& options, std::string_view key, std::string_vie
   set_path(options.pih3_f1_audio_donor, key, trim(value));
 }
 
-void apply_spectral_trace(Options& options, std::string_view key, std::string_view value) {
+void apply_spectral_trace(Options& options, std::string_view key, std::string_view value, const ParseState& state) {
   static constexpr std::pair<std::string_view, spectral::Mode> k_modes[] = {
       {"off", spectral::Mode::off}, {"on", spectral::Mode::online}, {"fixed", spectral::Mode::fixed}};
   options.spectral.mode = named(key, value, k_modes, ascii_lower(trim(value)));
+  if (options.spectral.mode != spectral::Mode::fixed && !state.has_spectral_schedule) options.spectral.schedule_spec.clear();
 }
 
 void apply_spectral_delta(Options& options, std::string_view key, std::string_view value) {
@@ -285,7 +287,7 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
   } else if (key == "pih3-f1-audio") {
     apply_pih3_f1_audio(options, key, value);
   } else if (key == "spectral-trace") {
-    apply_spectral_trace(options, key, value);
+    apply_spectral_trace(options, key, value, state);
   } else if (key == "spectral-delta") {
     apply_spectral_delta(options, key, value);
   } else if (key == "spectral-min-scale") {
@@ -293,6 +295,7 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
   } else if (key == "spectral-calib") {
     set_opt_path(options.spectral.calib_path, key, value);
   } else if (key == "spectral-schedule") {
+    state.has_spectral_schedule = true;
     options.spectral.schedule_spec = std::string(trim(value));
     if (options.spectral.schedule_spec.empty()) fail(key, value, "is empty");
   } else if (key == "pih3-video-mlp") {

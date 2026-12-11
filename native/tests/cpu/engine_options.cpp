@@ -578,6 +578,20 @@ void test_spectral_trace() {
   require(parse({"spectral-calib=calib.json"}).spectral.calib_path == "calib.json", "spectral-calib parses a path");
   require(parse({"spectral-calib=none"}, parse({"spectral-calib=calib.json"})).spectral.calib_path.empty(), "spectral-calib=none clears");
   require(parse({"spectral-schedule=0.65@0,1.0@2"}).spectral.schedule_spec == "0.65@0,1.0@2", "spectral-schedule keeps the spec verbatim");
+  const model::Options serve_base = parse({"spectral-trace=fixed", "spectral-schedule=0.65@0,1.0@2"});
+  for (const char* mode : {"spectral-trace=off", "spectral-trace=on"}) {
+    const model::Options next = parse({mode}, serve_base);
+    require(next.spectral.schedule_spec.empty() && check::error_of([&] { model::check_spectral(next); }).empty(),
+            std::string(mode) + " clears the inherited serve schedule");
+  }
+  require(parse({"spectral-delta=0.05"}, serve_base).spectral.schedule_spec == "0.65@0,1.0@2", "unrelated override keeps the schedule");
+  require(parse({"spectral-trace=fixed"}, serve_base).spectral.schedule_spec == "0.65@0,1.0@2", "fixed re-request keeps the schedule");
+  require(check::error_of([&] { model::check_spectral(parse({"spectral-schedule=0.65@0,1.0@2", "spectral-trace=off"}, serve_base)); })
+              .find("spectral-schedule") != std::string::npos,
+          "same-call schedule + trace=off is still rejected (schedule first)");
+  require(check::error_of([&] { model::check_spectral(parse({"spectral-trace=off", "spectral-schedule=0.65@0,1.0@2"}, serve_base)); })
+              .find("spectral-schedule") != std::string::npos,
+          "same-call schedule + trace=off is still rejected (trace first)");
   expect_rejected("spectral-trace=maybe", "spectral-trace");
   expect_rejected("spectral-trace=", "spectral-trace");
   for (const char* bad : {"spectral-delta=0", "spectral-delta=1", "spectral-delta=-0.1", "spectral-delta=nan", "spectral-delta=abc"})
