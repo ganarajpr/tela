@@ -38,6 +38,7 @@ struct ParseState {
   bool has_loras = false;
   bool has_knots = false;
   bool has_refmods = false;
+  bool has_spectral_schedule = false;
   bool in_auto_preset = false;
 };
 
@@ -232,6 +233,25 @@ void apply_audio(Options& options, std::string_view key, std::string_view value)
   options.has_explicit_audio_mode = true;
 }
 
+void apply_spectral_trace(Options& options, std::string_view key, std::string_view value, const ParseState& state) {
+  static constexpr std::pair<std::string_view, spectral::Mode> k_modes[] = {
+      {"off", spectral::Mode::off}, {"on", spectral::Mode::online}, {"fixed", spectral::Mode::fixed}};
+  options.spectral.mode = named(key, value, k_modes, ascii_lower(trim(value)));
+  if (options.spectral.mode != spectral::Mode::fixed && !state.has_spectral_schedule) options.spectral.schedule_spec.clear();
+}
+
+void apply_spectral_delta(Options& options, std::string_view key, std::string_view value) {
+  const float delta = number<float>(key, value, value);
+  if (!(delta > 0.f && delta < 1.f)) fail(key, value, "must be in (0, 1)");
+  options.spectral.delta = delta;
+}
+
+void apply_spectral_min_scale(Options& options, std::string_view key, std::string_view value) {
+  const float scale = number<float>(key, value, value);
+  if (!(scale == 0.f || (scale > 0.f && scale <= 1.f))) fail(key, value, "must be 0 (auto) or in (0, 1]");
+  options.spectral.min_scale = scale;
+}
+
 bool apply_h3_only_option(Options& options, std::string_view key, std::string_view value, ParseState& state) {
   if (key == "video-vae") {
     set_path(options.video_vae, key, value);
@@ -263,6 +283,18 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     options.pack.resume_step = parse_nonneg_int(key, value);
   } else if (key == "plato-key") {
     set_opt_path(options.plato_key, key, value);
+  } else if (key == "spectral-trace") {
+    apply_spectral_trace(options, key, value, state);
+  } else if (key == "spectral-delta") {
+    apply_spectral_delta(options, key, value);
+  } else if (key == "spectral-min-scale") {
+    apply_spectral_min_scale(options, key, value);
+  } else if (key == "spectral-calib") {
+    set_opt_path(options.spectral.calib_path, key, value);
+  } else if (key == "spectral-schedule") {
+    state.has_spectral_schedule = true;
+    options.spectral.schedule_spec = std::string(trim(value));
+    if (options.spectral.schedule_spec.empty()) fail(key, value, "is empty");
   } else if (key == "window-frames") {
     options.window_frames = parse_nonneg_int(key, value);
   } else if (key == "window-overlap") {
@@ -436,6 +468,11 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"stop-after-step", K::integer, H::deny, R::latent_only},
       {"resume-step", K::integer, H::allow},
       {"plato-key", K::model_asset, H::deny, R::none, "plato_keys"},
+      {"spectral-trace", K::text, H::allow},
+      {"spectral-delta", K::number, H::allow},
+      {"spectral-min-scale", K::number, H::allow},
+      {"spectral-calib", K::host_path, H::deny},
+      {"spectral-schedule", K::text, H::allow},
       {"window-frames", K::integer, H::allow},
       {"window-overlap", K::integer, H::allow},
       {"window-rope", K::text, H::allow},
@@ -667,6 +704,28 @@ engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
   };
 }
 
+void check_spectral(const Options& options) {
+  const spectral::Config& cfg = options.spectral;
+  if (!cfg.active()) {
+    if (!cfg.schedule_spec.empty())
+      throw engine::ValidationError("spectral-schedule: requires --spectral-trace fixed", "spectral-schedule");
+    return;
+  }
+  if (cfg.mode == spectral::Mode::fixed && cfg.schedule_spec.empty())
+    throw engine::ValidationError("spectral-trace: fixed requires --spectral-schedule <spec>", "spectral-schedule");
+  if (cfg.mode != spectral::Mode::fixed && !cfg.schedule_spec.empty())
+    throw engine::ValidationError("spectral-schedule: only valid with --spectral-trace fixed", "spectral-schedule");
+  const auto conflict = [](const char* flag) {
+    throw engine::ValidationError(std::string("spectral-trace: cannot be combined with --") + flag, flag);
+  };
+  if (options.window_frames > 0) conflict("window-frames");
+  if (options.pack.is_remake) conflict("remake");
+  if (options.pack.diff_diffusion == engine::DiffDiffusion::on) conflict("diff-diffusion");
+  if (!options.canvas.empty()) conflict("canvas");
+  if (!options.mask.empty()) conflict("mask");
+  if (options.pack.is_facefix) conflict("facefix");
+}
+
 Options parse(const engine::Options& common, bool dedupe_loras) {
   Options opts;
   ParseState state;
@@ -676,6 +735,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
       state.has_loras = false;
       state.has_knots = false;
       state.has_refmods = false;
+      state.has_spectral_schedule = false;
     } else if (ev.kind == engine::OptionEvent::Kind::preset_begin) {
       saved_has_knots = state.has_knots;
       opts.preset = parse::path_from_utf8(ev.text);
@@ -705,6 +765,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
   if (!common.has_explicit_spill_dir && !common.spill_dir.empty()) opts.spill_dir = common.spill_dir;
   if (!common.has_explicit_gpu_limit) opts.gpu_limit = common.gpu_limit;
   if (!common.has_explicit_preload_codecs) opts.is_preload_codecs = common.is_preload_codecs;
+  check_spectral(opts);
   return opts;
 }
 

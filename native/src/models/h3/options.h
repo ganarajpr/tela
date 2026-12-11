@@ -7,6 +7,7 @@
 #include "lora/lora.h"
 #include "models/h3/codecopsd.h"
 #include "models/h3/refmod.h"
+#include "models/h3/spectral_trace.h"
 #include "models/h3/stages.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "plan/plan.h"
@@ -65,6 +66,7 @@ struct Options : engine::Options {
   bool is_window_rope_global = false;
   engine::WindowBlend window_blend{};
   std::filesystem::path dwd_adapter;
+  spectral::Config spectral;
   LatentUpscalerSpec latent_upscaler;
   int stop_after_step = 0;
   std::filesystem::path plato_key;
@@ -107,6 +109,7 @@ inline std::filesystem::path find_default_image_vae(const std::filesystem::path&
 }
 
 std::span<const engine::OptionDef> option_defs() noexcept;
+void check_spectral(const Options& options);
 LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_view value);
 Options parse(const engine::Options& common, bool dedupe_loras = true);
 Options parse(std::span<const std::string_view> pairs, Options options = {});

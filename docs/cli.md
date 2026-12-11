@@ -874,6 +874,11 @@ python3 tools/calibrate_plato_key.py \
 | `--denoise <0..1>` | `1.0` | Denoising strength (`0 < d <= 1`); values `< 1.0` require `--canvas` |
 | `--diff-diffusion <auto\|on\|off>` | `auto` | Differential Diffusion per-token schedule for soft/feathered masks (`auto` activates when mask has intermediate grayscale values) |
 | `--facefix [on\|off]` | `off` | Crop tightly around the `--mask` bounding box, render at high detail, and blend seamlessly back into `--canvas`; requires `--canvas` and `--mask` |
+| `--spectral-trace <off\|on\|fixed>` | `off` | Spectral Tracing coarse-to-fine latent resolution schedule. `on` picks each stage size online from calibration statistics; `fixed` follows `--spectral-schedule`. Cannot be combined with `--window-frames`, `--remake`, `--diff-diffusion on`, `--canvas`, `--mask`, or `--facefix`; also rejected for multi-stage samplers, and `--stop-after-step` |
+| `--spectral-delta <float>` | `0.01` | Noise-floor threshold for the online growth decision, in `(0, 1)` |
+| `--spectral-min-scale <float>` | `0` | Smallest stage size as a fraction of the full latent side; `0` = auto, otherwise in `(0, 1]` |
+| `--spectral-calib <path>` | empty | Spectral calibration JSON; with `--spectral-trace on` and no path, `h3-spectral-calib.json` (or the bundled `h3-spectral-calib-720p.json`) is looked up in the assets and model roots |
+| `--spectral-schedule <spec>` | empty | Required with `--spectral-trace fixed` and rejected otherwise; stages as `HxW@step` (`30x54@0,38x68@1,46x80@2`) or `scale@step` (`0.65@0,0.82@1,1.0@2`) |
 | `--first-frame <path>` | off | Opening keyframe image (`frame_index = 0`), center-cropped to canvas aspect; requires video (`--frames >= 5`); combines with `--ref` images/videos, `--remake`, and non-colliding `--pins` |
 | `--last-frame <path>` | off | Closing keyframe image (`frame_index = frames - 1`), center-cropped to canvas aspect; pass same file as `--first-frame` for a seamless loop; combines with `--ref` images/videos, `--remake`, and non-colliding `--pins` |
 | `--remake <on\|off>` | `off` (`on` in `--preset viggle-remake`) | Enable [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) pipeline (text-only 2 fps Qwen3-VL conditioning, 1:1 cover-cropped guide unless `:Xmp` is specified on `--ref`, `[guide, sheets]` ref order, held clean target audio); requires explicit `--checkpoint` |

@@ -30,4 +30,8 @@ struct Layout {
 
 Layout regroup(std::span<const Segment> segments, std::span<const double> positions, std::span<const std::uint8_t> tags);
 
+std::vector<double> spatial_axis(int dim, int h, int w);
+
+Layout resize_video(const Layout& full, int new_h_lat, int new_w_lat);
+
 }

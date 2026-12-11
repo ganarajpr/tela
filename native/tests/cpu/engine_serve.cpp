@@ -1046,6 +1046,30 @@ void test_controlnet_http_preflight() {
   cli::preflight_validate_options(valid, h3_fam, &tela_video);
 }
 
+void test_spectral_http_policy() {
+  const engine::Family* h3_fam = nullptr;
+  for (const engine::Family& f : engine::families())
+    if (std::string_view(f.name) == "h3") { h3_fam = &f; break; }
+  require(h3_fam != nullptr, "h3 family registered");
+
+  const auto find = [&](std::string_view key) -> const engine::OptionDef* {
+    for (const engine::OptionDef& def : h3_fam->options())
+      if (def.key == key) return &def;
+    return nullptr;
+  };
+  const engine::OptionDef* calib = find("spectral-calib");
+  require(calib != nullptr && calib->kind == engine::OptionKind::host_path && calib->http == engine::HttpPolicy::deny,
+          "spectral-calib is a host path denied over HTTP");
+  for (const std::string_view key : {"spectral-trace", "spectral-delta", "spectral-min-scale", "spectral-schedule"}) {
+    const engine::OptionDef* def = find(key);
+    require(def != nullptr && def->http == engine::HttpPolicy::allow, "spectral option is allowed over HTTP: " + std::string(key));
+  }
+
+  const engine::ModelSpec tela_video{.family = "h3", .supports_video = true, .supports_controlnet = true};
+  const std::vector<std::string> valid = {"spectral-trace=fixed", "spectral-schedule=30x54@0,38x68@1", "spectral-delta=0.02"};
+  cli::preflight_validate_options(valid, h3_fam, &tela_video);
+}
+
 }
 
 int main() {
@@ -1060,5 +1084,6 @@ int main() {
     test_prod_lifecycle_and_tsan_concurrency();
     test_video_job_failure_logging();
     test_controlnet_http_preflight();
+    test_spectral_http_policy();
   });
 }
