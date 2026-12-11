@@ -1,6 +1,7 @@
 #include "models/h3/dit_graph.h"
 #include "models/h3/dit_weights_internal.h"
 #include "models/h3/dit_sampler_internal.h"
+#include "models/h3/lora_policy.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -735,6 +736,110 @@ void load_f1_audio(Model& model, const detail::Load& base, const std::filesystem
                               src_path.filename().string(), double(model.heap.used() - heap_before) / (1024.0 * 1024.0)));
 }
 
+void load_split_b46(Model& model, const detail::Load& base, const std::filesystem::path& lora_path,
+                    const std::vector<lora::Linear>& linears) {
+  using linear::Format;
+  using bf16 = __nv_bfloat16;
+  const Format target = model.profile.precision.weights;
+  if (target != Format::int8 && target != Format::bf16)
+    throw std::runtime_error("pih3-split-b46-lora: requires int8 or bf16 DiT weights");
+  constexpr int k_blocks = SplitB46Weights::k_block_count;
+  constexpr std::int64_t k_adaln_rows = 6 * modalities * hidden;
+  const lora::Stack no_stack;
+  std::optional<Safetensors> no_overlay;
+  detail::Load l = detail::make_load(base.path, base.file, no_stack, model.heap, base.stream, {}, no_overlay, base.uploader);
+  SplitB46Weights& sb = model.weights.split_b46;
+  const std::size_t heap_before = model.heap.used();
+
+  const lora::File lora_file{lora_path, 1.f, lora::Apply::branch};
+  const lora::Stack stack = lora::open(std::span<const lora::File>(&lora_file, 1), linears, lora_policy());
+  const Safetensors& lora_map = stack.maps.front();
+
+  std::size_t value_bytes = 0, stage_bytes = 0;
+  for (int k = 0; k < k_blocks; ++k) {
+    for (int j = 1; j < 4; ++j) {
+      const lora::Linear& lin = linears[std::size_t(SplitB46Weights::k_first_block + k) * 4 + j];
+      const Format stored = detail::check_linear(l, lin);
+      if (stored == target) continue;
+      value_bytes = std::max(value_bytes, std::size_t(lin.rows) * lin.cols * sizeof(float));
+      stage_bytes = std::max(stage_bytes, linear::weight_bytes(stored, lin.rows, lin.cols));
+    }
+  }
+  Heap scratch;
+  if (value_bytes > 0) {
+    l.values = static_cast<float*>(scratch.alloc(value_bytes));
+    l.stage = scratch.alloc(stage_bytes);
+  }
+
+  PinnedUploader uploader("split_b46_unpinned");
+  std::vector<std::array<std::vector<lora::Factors>, 3>> read(k_blocks);
+  std::size_t factor_pairs = 0;
+  const std::size_t adaln_count = std::size_t(k_adaln_rows) * curve_dim;
+  for (int k = 0; k < k_blocks; ++k) {
+    const int blk = SplitB46Weights::k_first_block + k;
+    const std::string at = "blocks." + std::to_string(blk) + ".";
+    const std::size_t lin_at = std::size_t(blk) * 4;
+
+    const detail::ResolvedTensor rw = detail::resolve_tensor(l, at + "adaln_proj.linear.weight");
+    ::h3::expect_float(*rw.file, rw.name, {k_adaln_rows, curve_dim});
+    std::vector<float> merged(adaln_count);
+    read_into(*rw.file, rw.name, merged.data(), adaln_count);
+    std::string diff_name;
+    for (const std::string& cand : {"diffusion_model." + at + "adaln_proj.linear.diff", at + "adaln_proj.linear.diff"})
+      if (lora_map.has(cand)) { diff_name = cand; break; }
+    if (diff_name.empty())
+      throw std::runtime_error(lora_path.string() + ": missing '" + at + "adaln_proj.linear.diff' for pih3-split-b46-lora");
+    ::h3::expect_float(lora_map, diff_name, {k_adaln_rows, curve_dim});
+    std::vector<float> diff(adaln_count);
+    read_into(lora_map, diff_name, diff.data(), adaln_count);
+    std::vector<bf16> merged_bf(adaln_count);
+    for (std::size_t i = 0; i < adaln_count; ++i) merged_bf[i] = __float2bfloat16_rn(merged[i] + diff[i]);
+    void* dev_adaln = l.alloc(adaln_count * sizeof(bf16));
+    detail::upload(l, dev_adaln, merged_bf.data(), adaln_count * sizeof(bf16));
+    sb.adaln[k] = static_cast<const bf16*>(dev_adaln);
+    sb.adaln_bias[k] = detail::upload_adaln_bias(l, at + "adaln_proj.linear.bias", k_adaln_rows);
+
+    sb.out[k] = detail::load_linear(l, linears[lin_at + 1], target);
+    sb.fc1[k] = detail::load_linear(l, linears[lin_at + 2], target);
+    sb.fc2[k] = detail::load_linear(l, linears[lin_at + 3], target);
+    for (int j = 0; j < 3; ++j) {
+      const std::string& key = linears[lin_at + 1 + j].key;
+      const std::size_t bytes = lora::factor_bytes(stack, lora::Apply::branch, key);
+      if (bytes == 0) continue;
+      void* mem = model.heap.alloc(bytes, 256);
+      read[k][j] = lora::read_factors(stack, lora::Apply::branch, key, mem, base.stream, &uploader);
+      factor_pairs += read[k][j].size();
+    }
+  }
+  if (factor_pairs == 0)
+    throw std::runtime_error(lora_path.string() + ": pih3-split-b46-lora has no blocks.46-49 attn.out_proj / mlp.fc1 / mlp.fc2 factors");
+  uploader.drain();
+  if (scratch.used() > 0) {
+    gpu::sync_setup(base.stream);
+    scratch.reset();
+  }
+  sb.factors.reserve(factor_pairs);
+  std::array<std::array<std::pair<std::size_t, std::size_t>, 3>, k_blocks> slices{};
+  for (int k = 0; k < k_blocks; ++k)
+    for (int j = 0; j < 3; ++j) {
+      slices[k][j] = {sb.factors.size(), read[k][j].size()};
+      sb.factors.insert(sb.factors.end(), read[k][j].begin(), read[k][j].end());
+    }
+  const auto span_of = [&](int k, int j) -> std::span<const lora::Factors> {
+    const auto [begin, count] = slices[k][j];
+    return count == 0 ? std::span<const lora::Factors>{} : std::span<const lora::Factors>{sb.factors.data() + begin, count};
+  };
+  for (int k = 0; k < k_blocks; ++k) {
+    sb.out_branch[k] = span_of(k, 0);
+    sb.fc1_branch[k] = span_of(k, 1);
+    sb.fc2_branch[k] = span_of(k, 2);
+  }
+  sb.enabled = true;
+  log("dit", std::format("split_b46: loaded base blocks {}..{} adaln + out/fc1/fc2 with {} LoRA factor pairs from {} ({:.1f} MiB)",
+                         SplitB46Weights::k_first_block, SplitB46Weights::k_first_block + k_blocks - 1, factor_pairs,
+                         lora_path.filename().string(), double(model.heap.used() - heap_before) / (1024.0 * 1024.0)));
+}
+
 ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, const std::vector<lora::Linear>& linears,
                                  const lora::Stack& stack, const W4A4LoadOptions& w4a4, bool self_contained) {
   using linear::Format;
@@ -895,6 +1000,10 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
     if (!w4a4.adapter_overlay.empty() && (audio_head || w4a4.enable_video_mlp))
       load_f1_audio(model, l, w4a4.f1_audio_donor, linears, audio_head, w4a4.enable_video_mlp);
     else log("f1_audio", "skipped: needs a pi-H3 adapter overlay (and an audio stream for --pih3-f1-audio)");
+  }
+  if (!w4a4.split_b46_lora.empty()) {
+    if (!w4a4.adapter_overlay.empty()) load_split_b46(model, l, w4a4.split_b46_lora, linears);
+    else log("dit", "split_b46: skipped, needs a pi-H3 adapter overlay (--dwd-adapter)");
   }
 
   Heap scratch;

@@ -70,6 +70,11 @@ void validate(const Request& r) {
     if (r.cond_video_no_kf_rows > total_cond || r.cond_video_no_kf_rows + no_kf_cond != total_cond)
       fail("cond_video_no_kf_rows " + std::to_string(r.cond_video_no_kf_rows) + " out of bounds for cond_video (" +
            std::to_string(total_cond) + " rows, layout_no_kf needs " + std::to_string(no_kf_cond) + ")");
+    const int total_audio_cond = int(r.cond_audio.size() / model::audio_in);
+    const int no_kf_audio = rows_of(r.layout_no_kf, Kind::cond_audio, Kind::ref_audio);
+    if (r.cond_audio_no_kf_rows < 0 || (r.cond_audio_no_kf_rows > 0 && r.cond_audio_no_kf_rows + no_kf_audio != total_audio_cond))
+      fail("cond_audio_no_kf_rows " + std::to_string(r.cond_audio_no_kf_rows) + " out of bounds for cond_audio (" +
+           std::to_string(total_audio_cond) + " rows, layout_no_kf needs " + std::to_string(no_kf_audio) + ")");
   }
   if (r.layout_uncond_no_kf.rows > 0) {
     check_layout(r.layout_uncond_no_kf, "layout_uncond_no_kf");

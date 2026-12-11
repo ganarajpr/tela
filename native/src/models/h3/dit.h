@@ -62,10 +62,13 @@ struct Request {
   std::filesystem::path dwd_adapter;
   DwdRgbFold dwd_rgb_fold;
   bool enable_video_mlp = false;
+  bool enable_split_b46 = false;
+  bool capture_x0_prev = false;
   float keyframe_until = 0.f;
   layout::Layout layout_no_kf;
   layout::Layout layout_uncond_no_kf;
   int cond_video_no_kf_rows = 0;
+  int cond_audio_no_kf_rows = 0;
   bool diff_diffusion = false;
   int min_timesteps = 0, min_ranges = 0;
   bool force_row_mod = false, force_video_head_t = false;
@@ -101,6 +104,8 @@ struct Result {
   std::vector<double> step_ms;
   std::vector<std::uint8_t> dwd_frames;
   int dwd_frame_count = 0, dwd_width = 0, dwd_height = 0;
+  std::vector<float> x0_prev_video;
+  int x0_prev_t = 0, x0_prev_h = 0, x0_prev_w = 0;
 };
 
 enum class RingMode : std::uint8_t { none, block, linear_2slot };
@@ -153,6 +158,22 @@ struct F1AudioWeights {
 };
 static_assert(F1AudioWeights::k_first_block + F1AudioWeights::k_block_count == block_count);
 
+struct SplitB46Weights {
+  static constexpr int k_first_block = 46;
+  static constexpr int k_block_count = 4;
+  bool enabled = false;
+  std::array<const __nv_bfloat16*, k_block_count> adaln{};
+  std::array<const float*, k_block_count> adaln_bias{};
+  std::array<linear::Weight, k_block_count> out{}, fc1{}, fc2{};
+  std::array<std::span<const lora::Factors>, k_block_count> out_branch{}, fc1_branch{}, fc2_branch{};
+  std::vector<lora::Factors> factors;
+
+  static constexpr bool covers(int block) noexcept {
+    return block >= k_first_block && block < k_first_block + k_block_count;
+  }
+};
+static_assert(SplitB46Weights::k_first_block + SplitB46Weights::k_block_count == block_count);
+
 struct Weights {
   std::array<Block, block_count> blocks;
   std::array<RefinerBlock, refiner_block_count> refiner;
@@ -176,6 +197,7 @@ struct Weights {
   std::size_t non_block_bytes = 0;
   std::size_t branch_non_block_bytes = 0;
   F1AudioWeights f1_audio;
+  SplitB46Weights split_b46;
 };
 
 inline constexpr float k_f1_gate_sigma = 0.92f + 1e-6f;
@@ -189,6 +211,10 @@ inline bool f1_audio_active(const Weights& w, int audio_t, float sigma) noexcept
 
 inline bool video_mlp_active(const Weights& w, bool requested, float sigma) noexcept {
   return requested && w.f1_audio.video_mlp_enabled && sigma <= k_video_mlp_gate_sigma;
+}
+
+inline bool split_b46_active(const Weights& w, bool requested, int step, int steps) noexcept {
+  return requested && w.split_b46.enabled && steps > 1 && step < steps - 1;
 }
 
 struct Latents {
@@ -305,6 +331,7 @@ struct W4A4LoadOptions {
   std::filesystem::path explicit_models_dir;
   std::filesystem::path spill_dir;
   std::filesystem::path f1_audio_donor;
+  std::filesystem::path split_b46_lora;
   bool enable_f1_audio = false;
   bool enable_video_mlp = false;
   std::size_t vram_budget = 0;
@@ -352,6 +379,7 @@ struct Modulation {
   bool use_row_mod = false;
   bool f1_audio = false;
   bool video_mlp = false;
+  bool split_b46 = false;
 };
 float diff_threshold_for_step(const Request& request, int step, bool for_output = false) noexcept;
 Modulation assign_modulation(const Request& request, float sigma, float diff_threshold = -1.f);

@@ -13,6 +13,7 @@
 #include <cstring>
 #include <format>
 #include <future>
+#include <numeric>
 #include <queue>
 #include <fstream>
 #include <sstream>
@@ -40,8 +41,10 @@ std::vector<std::uint8_t> capture(const Args& args) {
   return out;
 }
 
-Args ffmpeg(const fs::path& input, const Args& output_options) {
-  Args args = {"ffmpeg", "-v", "error", "-nostdin", "-i", input.string()};
+Args ffmpeg(const fs::path& input, const Args& output_options, double tail_seconds = 0.0) {
+  Args args = {"ffmpeg", "-v", "error", "-nostdin"};
+  if (tail_seconds > 0.0) args.insert(args.end(), {"-sseof", std::format("-{:.3f}", tail_seconds)});
+  args.insert(args.end(), {"-i", input.string()});
   args.insert(args.end(), output_options.begin(), output_options.end());
   args.push_back("-");
   return args;
@@ -64,8 +67,8 @@ bool has_sound(const fs::path& file) {
   return !probe(file, "a:0", "codec_type").empty();
 }
 
-std::vector<float> read_stereo_pcm(const fs::path& file) {
-  const auto bytes = capture(ffmpeg(file, {"-vn", "-ac", "2", "-f", "f32le"}));
+std::vector<float> read_stereo_pcm(const fs::path& file, double tail_seconds = 0.0) {
+  const auto bytes = capture(ffmpeg(file, {"-vn", "-ac", "2", "-f", "f32le"}, tail_seconds));
   std::vector<float> pcm(bytes.size() / sizeof(float));
   std::memcpy(pcm.data(), bytes.data(), pcm.size() * sizeof(float));
   if (pcm.size() % 2) pcm.pop_back();
@@ -95,10 +98,11 @@ std::vector<int> pick_frames(int source_frames, double src_fps, double target_fp
   return picked;
 }
 
-std::vector<std::uint8_t> read_rgb(const fs::path& file, int width, int height, int* count, int max_source_frames = 0) {
+std::vector<std::uint8_t> read_rgb(const fs::path& file, int width, int height, int* count, int max_source_frames = 0,
+                                   double tail_seconds = 0.0) {
   Args opts = {"-f", "rawvideo", "-pix_fmt", "rgb24"};
   if (max_source_frames > 0) opts.insert(opts.end(), {"-frames:v", std::to_string(max_source_frames)});
-  std::vector<std::uint8_t> rgb = capture(ffmpeg(file, opts));
+  std::vector<std::uint8_t> rgb = capture(ffmpeg(file, opts, tail_seconds));
   const std::size_t frame = std::size_t(width) * height * 3;
   if (rgb.empty() || rgb.size() % frame) fail(file.string() + ": ffmpeg gave " + std::to_string(rgb.size()) + " bytes, not whole " + std::to_string(width) + "x" + std::to_string(height) + " frames");
   *count = int(rgb.size() / frame);
@@ -523,37 +527,79 @@ void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::pa
   if (!ok || !closed) fail("cannot write " + path.string());
 }
 
-Latent read_latent(const fs::path& file) {
-  check_file(file, "latent");
+namespace {
+
+Latent read_latent_tensor(const fs::path& file, const char* what, std::string_view tensor) {
+  check_file(file, what);
   const Safetensors st(file);
-  if (!st.has("video")) fail(file.string() + ": no 'video' tensor");
-  const TensorView& view = st.at("video");
-  if (!is_float_dtype(view.dtype)) fail(file.string() + ": 'video' must be float32, float16 or bfloat16");
+  const std::string quoted = "'" + std::string(tensor) + "'";
+  if (!st.has(tensor)) fail(file.string() + ": no " + quoted + " tensor");
+  const TensorView& view = st.at(tensor);
+  if (!is_float_dtype(view.dtype)) fail(file.string() + ": " + quoted + " must be float32, float16 or bfloat16");
   const std::size_t rank = view.shape.size();
   if (rank != 4 && !(rank == 5 && view.shape[0] == 1))
-    fail(file.string() + ": 'video' must have shape [1, C, T, H, W] or [C, T, H, W], got " + format_shape(view.shape));
+    fail(file.string() + ": " + quoted + " must have shape [1, C, T, H, W] or [C, T, H, W], got " + format_shape(view.shape));
   const std::int64_t* dims = view.shape.data() + (rank - 4);
   std::size_t count = 1;
   for (int i = 0; i < 4; ++i) {
-    if (dims[i] <= 0 || dims[i] > 0x7FFFFFFF) fail(file.string() + ": 'video' has a bad dimension in " + format_shape(view.shape));
+    if (dims[i] <= 0 || dims[i] > 0x7FFFFFFF) fail(file.string() + ": " + quoted + " has a bad dimension in " + format_shape(view.shape));
     count *= std::size_t(dims[i]);
   }
   Latent out;
   out.c = int(dims[0]), out.t = int(dims[1]), out.h = int(dims[2]), out.w = int(dims[3]);
-  out.data = read_as<float>(st, "video");
-  if (out.data.size() != count) fail(file.string() + ": 'video' element count does not match its shape");
+  out.data = read_as<float>(st, tensor);
+  if (out.data.size() != count) fail(file.string() + ": " + quoted + " element count does not match its shape");
   return out;
 }
 
-void write_latent(const fs::path& file, std::span<const float> data, int c, int t, int h, int w) {
+void write_latent_tensor(const fs::path& file, std::string_view tensor, std::span<const float> data, int c, int t,
+                         int h, int w, bool atomic) {
   if (c <= 0 || t <= 0 || h <= 0 || w <= 0 || data.size() != std::size_t(c) * t * h * w)
     fail("latent has " + std::to_string(data.size()) + " floats, not [1, " + std::to_string(c) + ", " + std::to_string(t) +
          ", " + std::to_string(h) + ", " + std::to_string(w) + "]");
   if (file.has_parent_path()) fs::create_directories(file.parent_path());
   const TensorView view{Dtype::f32, {1, c, t, h, w}, reinterpret_cast<const std::byte*>(data.data()),
                         data.size() * sizeof(float)};
-  const std::pair<std::string, TensorView> tensors[] = {{"video", view}};
-  write_safetensors(file, tensors);
+  const std::pair<std::string, TensorView> tensors[] = {{std::string(tensor), view}};
+  if (!atomic) {
+    write_safetensors(file, tensors);
+    return;
+  }
+  const fs::path tmp = fs::path(file).concat(".tmp");
+  write_safetensors(tmp, tensors);
+  std::error_code ec;
+  fs::rename(tmp, file, ec);
+  if (ec) {
+    fs::remove(tmp, ec);
+    fail("cannot move " + tmp.string() + " to " + file.string());
+  }
+}
+
+}
+
+Latent read_latent(const fs::path& file) { return read_latent_tensor(file, "latent", "video"); }
+
+void write_latent(const fs::path& file, std::span<const float> data, int c, int t, int h, int w) {
+  write_latent_tensor(file, "video", data, c, t, h, w, false);
+}
+
+Latent read_x0_tail(const fs::path& file) { return read_latent_tensor(file, "context_x0", k_x0_tail_tensor); }
+
+void write_x0_tail(const fs::path& file, std::span<const float> data, int c, int t, int h, int w) {
+  write_latent_tensor(file, k_x0_tail_tensor, data, c, t, h, w, true);
+}
+
+std::vector<float> latent_tail(std::span<const float> data, int c, int t, int h, int w, int take) {
+  if (c <= 0 || t <= 0 || h <= 0 || w <= 0 || take <= 0 || take > t ||
+      data.size() != std::size_t(c) * t * h * w)
+    fail("latent_tail: cannot take the last " + std::to_string(take) + " of " + std::to_string(t) + " latent frames from " +
+         std::to_string(data.size()) + " floats");
+  const std::size_t plane = std::size_t(h) * w, src_stride = std::size_t(t) * plane, run = std::size_t(take) * plane;
+  std::vector<float> out(std::size_t(c) * run);
+  for (int ch = 0; ch < c; ++ch)
+    std::copy_n(data.data() + std::size_t(ch) * src_stride + std::size_t(t - take) * plane, run,
+                out.data() + std::size_t(ch) * run);
+  return out;
 }
 
 void write_pcm(const fs::path& file, std::span<const float> interleaved_stereo) {
@@ -620,6 +666,46 @@ Clip read_clip(const fs::path& video, int max_frames, double target_fps) {
   return clip;
 }
 
+Clip read_clip_tail(const fs::path& video, int tail_frames, bool read_audio, double target_fps) {
+  if (!std::isfinite(target_fps) || target_fps <= 0.0) fail("target_fps must be positive and finite");
+  if (tail_frames <= 0) fail("tail_frames must be positive");
+  const ClipProbe info = probe_clip(video);
+  Clip clip;
+  clip.width = info.width;
+  clip.height = info.height;
+  clip.fps = target_fps;
+
+  const double lookback = double(tail_frames) / target_fps + 3.0;
+  const auto decode = [&](double tail_seconds) {
+    int source_frames = 0;
+    std::vector<std::uint8_t> source = read_rgb(video, clip.width, clip.height, &source_frames, 0, tail_seconds);
+    std::vector<int> picked;
+    if (std::abs(info.fps - target_fps) < 0.05) {
+      picked.resize(std::size_t(source_frames));
+      std::iota(picked.begin(), picked.end(), 0);
+    } else {
+      picked = pick_frames(source_frames, info.fps, target_fps);
+    }
+    return std::pair{std::move(source), std::move(picked)};
+  };
+  auto [source, picked] = decode(lookback);
+  const bool is_tail_short = int(picked.size()) < tail_frames;
+  if (is_tail_short) std::tie(source, picked) = decode(0.0);
+  const int keep = std::min(tail_frames, int(picked.size()));
+  const std::size_t frame_bytes = std::size_t(clip.width) * clip.height * 3;
+  clip.frames.reserve(std::size_t(keep) * frame_bytes);
+  for (auto it = picked.end() - keep; it != picked.end(); ++it)
+    clip.frames.insert(clip.frames.end(), source.begin() + std::size_t(*it) * frame_bytes,
+                       source.begin() + std::size_t(*it + 1) * frame_bytes);
+  clip.count = keep;
+  if (read_audio && info.has_audio) {
+    clip.audio = read_stereo_pcm(video, is_tail_short ? 0.0 : lookback);
+    clip.audio_rate = info.audio_rate;
+    clip.audio_samples = int(clip.audio.size() / 2);
+  }
+  return clip;
+}
+
 Picture read_picture(const fs::path& image) {
   Picture picture;
   std::tie(picture.width, picture.height) = probe_size(image);
@@ -634,6 +720,35 @@ Pcm read_pcm(const fs::path& file) {
   if (!has_sound(file)) fail(file.string() + " has no audio");
   Pcm pcm;
   pcm.samples = read_stereo(file, &pcm.rate);
+  pcm.count = int(pcm.samples.size() / 2);
+  return pcm;
+}
+
+Pcm read_pcm_tail(const fs::path& file, int tail_samples_32k, int default_raw_rate) {
+  if (!fs::exists(file)) fail("no such file " + file.string());
+  if (tail_samples_32k <= 0) fail("tail_samples_32k must be positive");
+  std::string ext = parse::ascii_lower(file.extension().string());
+  Pcm pcm;
+  if (ext == ".f32" || ext == ".pcm") {
+    constexpr std::uintmax_t k_frame_bytes = 2 * sizeof(float);
+    const std::uintmax_t total = fs::file_size(file) / k_frame_bytes;
+    const std::uintmax_t first = total > std::uintmax_t(tail_samples_32k) ? total - tail_samples_32k : 0;
+    std::ifstream in(file, std::ios::binary);
+    if (!in) fail("cannot open " + file.string());
+    in.seekg(std::streamoff(first * k_frame_bytes));
+    pcm.samples.resize(std::size_t(total - first) * 2);
+    in.read(reinterpret_cast<char*>(pcm.samples.data()), std::streamsize(pcm.samples.size() * sizeof(float)));
+    if (!in) fail("short read from " + file.string());
+    pcm.count = int(total - first), pcm.rate = default_raw_rate;
+    return pcm;
+  }
+  if (!has_sound(file)) fail(file.string() + " has no audio");
+  const int rate = std::atoi(probe(file, "a:0", "sample_rate").c_str());
+  if (rate <= 0) fail(file.string() + " has no audio sample rate");
+  pcm.samples = read_stereo_pcm(file, double(tail_samples_32k) / 32000.0 + 1.0);
+  pcm.rate = rate;
+  const std::size_t need = std::size_t(std::ceil(double(tail_samples_32k) * rate / 32000.0)) + 1;
+  if (pcm.samples.size() / 2 > need) pcm.samples.erase(pcm.samples.begin(), pcm.samples.end() - std::ptrdiff_t(need * 2));
   pcm.count = int(pcm.samples.size() / 2);
   return pcm;
 }

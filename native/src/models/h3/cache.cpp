@@ -42,6 +42,29 @@ void hash_bulk(Sha256& out, const void* data, std::size_t bytes) {
 
 std::size_t picture_bytes(int width, int height) { return std::size_t(width) * height * 3; }
 
+Digest context_digest(const Digest& base, const Geometry& g, const KeyframeInputs* kf) {
+  Sha256 ch;
+  ch.update_val(base).update_val(g.context_video_frames).update_val(g.context_audio_frames)
+    .update_val(g.context_video_t).update_val(g.context_audio_t);
+  if (!kf) return ch.digest();
+  const h3_video& cv = kf->context_video;
+  ch.update_val(cv.width).update_val(cv.height);
+  const std::uint8_t has_latent = kf->has_context_latent() ? 1 : 0;
+  ch.update_val(has_latent);
+  if (has_latent) hash_bulk(ch, kf->context_video_latent.data(), kf->context_video_latent.size() * sizeof(float));
+  if (cv.rgb) hash_bulk(ch, cv.rgb, std::size_t(g.context_video_frames) * picture_bytes(cv.width, cv.height));
+  if (g.context_audio_t <= 0) return ch.digest();
+  const h3_audio_ref& ca = kf->context_audio;
+  const bool from_file = ca.pcm != nullptr && ca.samples > 0;
+  const float* pcm = from_file ? ca.pcm : cv.audio;
+  const int samples = from_file ? ca.samples : cv.audio_samples;
+  const int channels = from_file ? ca.channels : cv.audio_channels;
+  const int rate = from_file ? ca.rate : cv.audio_rate;
+  ch.update_val(samples).update_val(channels).update_val(rate);
+  if (pcm && samples > 0) hash_bulk(ch, pcm, std::size_t(samples) * std::max(0, channels) * sizeof(float));
+  return ch.digest();
+}
+
 }
 
 std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
@@ -101,7 +124,8 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
     kh.update_val(kf->last.width).update_val(kf->last.height);
     hash_bulk(kh, kf->last.rgb, picture_bytes(kf->last.width, kf->last.height));
   }
-  wanted[keyframes] = kh.digest();
+  const Digest prompt_keyframes = kh.digest();
+  wanted[keyframes] = g.context_video_t > 0 ? context_digest(prompt_keyframes, g, kf) : prompt_keyframes;
 
   Sha256 pr;
   pr.update_len_str(identity_).update_val(is_remake).update_len_str(in.prompt)
@@ -118,7 +142,7 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
   const std::uint8_t capture_sal = pk.capture_saliency ? 1 : 0;
   pr.update_val(sa_count).update_val(pk.prompt_frames).update_val(use_gazes).update_val(capture_sal);
   if (g.is_remake) pr.update_val(pics.size() + std::size_t(g.visual_refmod_count));
-  else pr.update_val(wanted[sheet]).update_val(wanted[guide]).update_val(wanted[keyframes]);
+  else pr.update_val(wanted[sheet]).update_val(wanted[guide]).update_val(prompt_keyframes);
   wanted[prompt] = pr.digest();
   return wanted;
 }
@@ -162,11 +186,14 @@ std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
         }
         break;
       case keyframes:
-        if (!need_piece[keyframes]) { encoded_.keyframes.clear(); }
+        if (!need_piece[keyframes]) { encoded_.keyframes.clear(), encoded_.audio_keyframes.clear(); }
         else {
           if (!enc.keyframes) throw std::runtime_error("cache: keyframes encoder is not bound");
           const KeyframeInputs empty_kf{};
-          encoded_.keyframes = enc.keyframes(kf ? *kf : empty_kf, g);
+          const KeyframeInputs& inputs = kf ? *kf : empty_kf;
+          encoded_.keyframes = enc.keyframes(inputs, g);
+          encoded_.audio_keyframes = (g.context_audio_t > 0 && enc.context_audio) ? enc.context_audio(inputs, g)
+                                                                                  : std::vector<AudioKeyframe>{};
         }
         break;
     }
@@ -242,6 +269,9 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
       throw std::runtime_error("cache: every input sheet needs RGB pixels and positive size");
   if (g.has_first_frame && (!kf || !kf->first.rgb || kf->first.width <= 0 || kf->first.height <= 0))
     throw std::runtime_error("cache: first_frame needs RGB pixels and positive size");
+  if (g.context_video_t > 0 &&
+      (!kf || (!kf->has_context_latent() && !kf->context_video.rgb) || kf->context_video.frames != g.context_video_frames))
+    throw std::runtime_error("cache: context_video needs RGB pixels or an x0 latent matching the geometry");
   if (g.has_last_frame && (!kf || !kf->last.rgb || kf->last.width <= 0 || kf->last.height <= 0))
     throw std::runtime_error("cache: last_frame needs RGB pixels and positive size");
 

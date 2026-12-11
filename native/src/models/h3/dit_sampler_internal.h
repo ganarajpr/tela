@@ -12,6 +12,10 @@
 
 namespace h3::model::detail {
 
+inline constexpr bool slot_outlives_setup(bool has_dyn_layout, bool has_spectral) noexcept {
+  return has_dyn_layout || has_spectral;
+}
+
 struct RefinerStageLayout {
   std::size_t n1_bytes = 0;
   std::size_t qk_bytes = 0;

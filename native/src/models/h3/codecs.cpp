@@ -136,6 +136,45 @@ void ensure_arena(Arena& arena, std::size_t need) {
   if (arena.capacity() < need) arena.resize(need);
 }
 
+audio_vae::Wave tail_wave(const audio_vae::Wave& wave, int need) {
+  audio_vae::Wave out{need, std::vector<float>(std::size_t(audio_vae::k_streams) * need, 0.f)};
+  const int take = std::min(wave.count, need);
+  for (int c = 0; c < audio_vae::k_streams; ++c)
+    std::copy_n(wave.samples.data() + std::size_t(c) * wave.count + (wave.count - take), take,
+                out.samples.data() + std::size_t(c) * need + (need - take));
+  return out;
+}
+
+bool keyframes_need_encoder(const Geometry& g) {
+  return !g.pins.empty() || g.has_first_frame || g.has_last_frame || (g.context_video_t > 0 && !g.context_from_latent);
+}
+
+std::size_t keyframe_scratch_bytes(const vae::Encoder& enc, const Geometry& g) {
+  const std::size_t still = enc.scratch_bytes(1, g.height, g.width);
+  return g.context_video_frames > 0 && !g.context_from_latent ? std::max(still, enc.scratch_bytes(g.context_video_frames, g.height, g.width)) : still;
+}
+
+std::vector<float> encode_context_video(vae::Encoder& enc, const h3_video& cv, const Geometry& g, Arena& arena,
+                                        cudaStream_t stream) {
+  if (!cv.rgb || cv.frames != g.context_video_frames)
+    throw std::runtime_error("encode_keyframes: context_video pixels do not match the geometry");
+  const bool same_size = cv.width == g.width && cv.height == g.height;
+  const std::size_t in_frame = std::size_t(cv.width) * cv.height * 3, out_frame = std::size_t(g.width) * g.height * 3;
+  std::vector<std::uint8_t> fitted;
+  if (!same_size) {
+    fitted.reserve(out_frame * cv.frames);
+    for (int f = 0; f < cv.frames; ++f) {
+      const std::vector<std::uint8_t> one =
+          vae::fit_cover(cv.rgb + in_frame * f, cv.width, cv.height, g.width, g.height);
+      fitted.insert(fitted.end(), one.begin(), one.end());
+    }
+  }
+  ensure_arena(arena, keyframe_scratch_bytes(enc, g));
+  return enc.encode(same_size ? cv.rgb : fitted.data(), cv.frames, g.height, g.width, arena.at(0), arena.capacity(),
+                    stream);
+}
+
+
 template <class T, class Fallback>
 T await_or_run(std::optional<std::future<T>>& fut, Fallback&& fallback) {
   if (!fut) return fallback();
@@ -725,10 +764,10 @@ std::vector<Keyframe> Codecs::encode_keyframes(const KeyframeInputs& keyframes, 
   if (!g.pins.empty() && keyframes.pinned.size() != g.pins.size())
     throw std::runtime_error("encode_keyframes: pin count does not match reference sheet count");
   impl_->release_text_scratch();
-  vae::Encoder& enc = impl_->ensure_video_enc();
-  ensure_arena(arena, enc.scratch_bytes(1, g.height, g.width));
+  vae::Encoder* enc_ptr = keyframes_need_encoder(g) ? &impl_->ensure_video_enc() : nullptr;
+  if (enc_ptr) ensure_arena(arena, keyframe_scratch_bytes(*enc_ptr, g));
   std::vector<Keyframe> out;
-  out.reserve(g.pins.size() + (g.has_first_frame ? 1 : 0) + (g.has_last_frame ? 1 : 0));
+  out.reserve(g.pins.size() + (g.has_first_frame ? 1 : 0) + (g.has_last_frame ? 1 : 0) + (g.context_video_t > 0 ? 1 : 0));
   for (std::size_t i = 0; i < g.pins.size(); ++i) {
     const h3_picture& pic = keyframes.pinned[i];
     if (!pic.rgb) throw std::runtime_error("encode_keyframes: pinned sheet pixels missing");
@@ -736,7 +775,7 @@ std::vector<Keyframe> Codecs::encode_keyframes(const KeyframeInputs& keyframes, 
     const std::vector<std::uint8_t> rgb =
         same_size ? std::vector<std::uint8_t>{} : vae::fit_cover(pic.rgb, pic.width, pic.height, g.width, g.height);
     std::vector<float> latent =
-        enc.encode(same_size ? pic.rgb : rgb.data(), 1, g.height, g.width, arena.at(0), arena.capacity(), stream);
+        enc_ptr->encode(same_size ? pic.rgb : rgb.data(), 1, g.height, g.width, arena.at(0), arena.capacity(), stream);
     out.push_back(Keyframe{g.pins[i], std::move(latent), 1, g.height / 16, g.width / 16});
   }
   std::vector<std::uint8_t> first_rgb;
@@ -744,7 +783,7 @@ std::vector<Keyframe> Codecs::encode_keyframes(const KeyframeInputs& keyframes, 
   if (g.has_first_frame) {
     if (!keyframes.first.rgb) throw std::runtime_error("encode_keyframes: first_frame pixels missing");
     first_rgb = vae::fit_cover(keyframes.first.rgb, keyframes.first.width, keyframes.first.height, g.width, g.height);
-    std::vector<float> latent = enc.encode(first_rgb.data(), 1, g.height, g.width, arena.at(0), arena.capacity(), stream);
+    std::vector<float> latent = enc_ptr->encode(first_rgb.data(), 1, g.height, g.width, arena.at(0), arena.capacity(), stream);
     first_idx = out.size();
     out.push_back(Keyframe{0, std::move(latent), 1, g.height / 16, g.width / 16});
   }
@@ -755,10 +794,41 @@ std::vector<Keyframe> Codecs::encode_keyframes(const KeyframeInputs& keyframes, 
     std::vector<float> latent =
         (!first_rgb.empty() && last_rgb == first_rgb)
             ? out[first_idx].latent
-            : enc.encode(last_rgb.data(), 1, g.height, g.width, arena.at(0), arena.capacity(), stream);
+            : enc_ptr->encode(last_rgb.data(), 1, g.height, g.width, arena.at(0), arena.capacity(), stream);
     out.push_back(Keyframe{g.frames - 1, std::move(latent), 1, g.height / 16, g.width / 16});
   }
+  if (g.context_video_t > 0 && keyframes.has_context_latent()) {
+    const std::size_t want = std::size_t(24) * g.context_video_t * (g.height / 16) * (g.width / 16);
+    if (keyframes.context_video_latent.size() != want)
+      throw std::runtime_error("encode_keyframes: context x0 latent does not match the geometry");
+    out.push_back(Keyframe{0, keyframes.context_video_latent, g.context_video_t, g.height / 16, g.width / 16});
+  } else if (g.context_video_t > 0) {
+    std::vector<float> latent = encode_context_video(*enc_ptr, keyframes.context_video, g, arena, stream);
+    out.push_back(Keyframe{0, std::move(latent), g.context_video_t, g.height / 16, g.width / 16});
+  }
   return out;
+}
+
+std::vector<AudioKeyframe> Codecs::encode_context_audio(const KeyframeInputs& keyframes, const Geometry& g,
+                                                        Arena& arena, cudaStream_t stream) {
+  if (g.context_audio_t <= 0) return {};
+  const h3_video& cv = keyframes.context_video;
+  const h3_audio_ref& ca = keyframes.context_audio;
+  const bool from_file = ca.pcm != nullptr && ca.samples > 0;
+  const float* pcm = from_file ? ca.pcm : cv.audio;
+  const int samples = from_file ? ca.samples : cv.audio_samples;
+  const int channels = from_file ? ca.channels : cv.audio_channels;
+  const int rate = from_file ? ca.rate : cv.audio_rate;
+  if (!pcm || samples <= 0) throw std::runtime_error("encode_context_audio: context audio has no samples");
+  const audio_vae::Wave full = audio_vae::resample(pcm, samples, channels, rate);
+  const audio_vae::Wave tail = tail_wave(full, g.context_audio_t * audio_vae::k_step_samples);
+  impl_->release_text_scratch();
+  audio_vae::HostModel& aud = impl_->ensure_audio();
+  ensure_arena(arena, audio_vae::scratch_bytes(aud, g.context_audio_t));
+  std::vector<float> latent = audio_vae::encode(aud, tail, {0, g.context_audio_t}, arena.at(0), stream);
+  impl_->release_transient_audio();
+  const double end_coord = std::nearbyint((5.0 / 3.0) * double(g.context_video_frames));
+  return {AudioKeyframe{end_coord - double(g.context_audio_t), std::move(latent), g.context_audio_t}};
 }
 
 std::vector<Guide> Codecs::encode_guides(const h3_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream) {
@@ -907,9 +977,8 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
     vae::Encoder& enc = impl_->ensure_video_enc();
     for (const SheetGeometry& s : g.sheets) vae_need = std::max(vae_need, enc.scratch_bytes(1, s.height, s.width));
   }
-  if (need_keyframes && g.has_keyframes()) {
-    vae_need = std::max(vae_need, impl_->ensure_video_enc().scratch_bytes(1, g.height, g.width));
-  }
+  if (need_keyframes && g.has_keyframes() && keyframes_need_encoder(g))
+    vae_need = std::max(vae_need, keyframe_scratch_bytes(impl_->ensure_video_enc(), g));
   if (need_sound && g.audio_t > 0) vae_need = std::max(vae_need, std::size_t(750) << 20);
 
   std::size_t text_need = 0;

@@ -34,6 +34,40 @@ float parse_drop(std::string_view key, std::string_view value, std::string_view 
   return drop;
 }
 
+int checked_context_frames(std::string_view key, std::string_view value, int frames) {
+  if (!is_context_frame_count(frames))
+    fail(key, value, "context frames must be 5, 22, 39, 56, ... (17k + 5), got " + std::to_string(frames));
+  return frames;
+}
+
+void apply_context_video(Options& options, std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(trim(value));
+  if (low == "off" || low == "none") {
+    options.context_video.clear(), options.context_video_frames = 0;
+    return;
+  }
+  const parse::PathFrames split = parse::split_path_frames(trim(value));
+  if (split.path.empty()) fail(key, value, "is empty");
+  options.context_video = split.path;
+  options.context_video_frames =
+      checked_context_frames(key, value, split.has_frames ? split.frames : k_context_default_frames);
+}
+
+void apply_context_audio(Options& options, std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(trim(value));
+  options.context_audio.clear(), options.context_audio_frames = 0;
+  if (low == "off" || low == "none") {
+    options.context_audio_mode = ContextAudioMode::off;
+    return;
+  }
+  const parse::PathFrames split = parse::split_path_frames(trim(value));
+  if (split.path.empty()) fail(key, value, "is empty");
+  if (split.has_frames) options.context_audio_frames = split.frames;
+  if (ascii_lower(split.path) == "auto") options.context_audio_mode = ContextAudioMode::auto_;
+  else options.context_audio_mode = ContextAudioMode::file, options.context_audio = split.path;
+  if (split.has_frames && split.frames <= 0) fail(key, value, "frame count must be positive");
+}
+
 struct ParseState {
   bool has_loras = false;
   bool has_knots = false;
@@ -286,6 +320,12 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     set_opt_path(options.dwd_adapter, key, value);
   } else if (key == "pih3-f1-audio") {
     apply_pih3_f1_audio(options, key, value);
+  } else if (key == "pih3-split-b46-lora") {
+    set_opt_path(options.pih3_split_b46_lora, key, value);
+  } else if (key == "save-x0-tail") {
+    set_opt_path(options.save_x0_tail, key, value);
+  } else if (key == "context-x0") {
+    set_opt_path(options.context_x0, key, value);
   } else if (key == "spectral-trace") {
     apply_spectral_trace(options, key, value, state);
   } else if (key == "spectral-delta") {
@@ -344,6 +384,12 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     set_opt_path(options.first_frame, key, value);
   } else if (key == "last-frame") {
     set_opt_path(options.last_frame, key, value);
+  } else if (key == "context-video") {
+    apply_context_video(options, key, value);
+  } else if (key == "context-video-frames") {
+    options.context_video_frames = checked_context_frames(key, value, number<int>(key, value, value));
+  } else if (key == "context-audio") {
+    apply_context_audio(options, key, value);
   } else if (key == "ref-vlm-drop") {
     options.codec_opsd.is_vlm_drop = toggle(key, value);
   } else if (key == "remake") {
@@ -479,6 +525,9 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"refmod", K::model_asset, H::bare_model_id, R::none, "refmods", true},
       {"dwd-adapter", K::model_asset, H::deny, R::none, "diffusion_models"},
       {"pih3-f1-audio", K::text, H::bare_model_id},
+      {"pih3-split-b46-lora", K::model_asset, H::bare_model_id, R::none, "loras"},
+      {"save-x0-tail", K::host_path, H::deny},
+      {"context-x0", K::host_path, H::deny},
       {"spectral-trace", K::text, H::allow},
       {"spectral-delta", K::number, H::allow},
       {"spectral-min-scale", K::number, H::allow},
@@ -499,6 +548,9 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"ref-mask", K::media_input, H::upload_only},
       {"first-frame", K::media_input, H::upload_only, R::first_frame},
       {"last-frame", K::media_input, H::upload_only, R::last_frame},
+      {"context-video", K::media_input, H::upload_only, R::context_video},
+      {"context-video-frames", K::integer, H::allow},
+      {"context-audio", K::media_input, H::upload_only, R::context_audio},
       {"ref-vlm-drop", K::flag, H::allow},
       {"remake", K::flag, H::allow},
       {"pins", K::text, H::allow},

@@ -141,11 +141,15 @@ void check_files(const model::Options& opts, bool check_render_inputs = false) {
     model::SolH3DWDHead::validate(opts.dwd_adapter);
   }
   if (!opts.pih3_f1_audio_donor.empty()) engine::check_file(opts.pih3_f1_audio_donor, "pih3-f1-audio donor");
+  if (!opts.pih3_split_b46_lora.empty()) engine::check_file(opts.pih3_split_b46_lora, "pih3-split-b46 LoRA");
   if (!check_render_inputs) return;
   if (!opts.codec_opsd.lora.empty()) engine::check_file(opts.codec_opsd.lora, "Ref LoRA");
   if (!opts.codec_opsd.ref_mask.empty()) engine::check_file(opts.codec_opsd.ref_mask, "ref_mask");
   if (!opts.first_frame.empty()) engine::check_file(opts.first_frame, "first_frame");
   if (!opts.last_frame.empty()) engine::check_file(opts.last_frame, "last_frame");
+  if (!opts.context_video.empty()) engine::check_file(opts.context_video, "context_video");
+  if (!opts.context_audio.empty()) engine::check_file(opts.context_audio, "context_audio");
+  if (!opts.context_x0.empty()) engine::check_file(opts.context_x0, "context_x0");
   for (const refmod::Spec& rm : opts.refmods) engine::check_file(rm.path, "RefMod");
   models::h3::check_canvas_options(opts);
 }
@@ -154,7 +158,7 @@ model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& o
                                       model::CalibrateProgress on_cal = {}) {
   return {.act_scales = o.act_scales, .hessians_dir = o.hessians, .adapter_overlay = overlay,
           .explicit_models_dir = o.has_explicit_models ? o.models : fs::path{}, .spill_dir = o.spill_dir,
-          .f1_audio_donor = o.pih3_f1_audio_donor, .enable_f1_audio = o.is_pih3_f1_audio, .enable_video_mlp = o.is_pih3_video_mlp, .vram_budget = o.vram_budget_bytes, .nvfp4_hadamard = o.is_nvfp4_hadamard, .on_calibrate = std::move(on_cal)};
+          .f1_audio_donor = o.pih3_f1_audio_donor, .split_b46_lora = o.pih3_split_b46_lora, .enable_f1_audio = o.is_pih3_f1_audio, .enable_video_mlp = o.is_pih3_video_mlp, .vram_budget = o.vram_budget_bytes, .nvfp4_hadamard = o.is_nvfp4_hadamard, .on_calibrate = std::move(on_cal)};
 }
 
 void build_default_knots(model::Options& options, const char* head_source = nullptr) {
@@ -224,6 +228,9 @@ model::Options resolve_options(model::Options options, bool query_gpu = true) {
   if (!options.pih3_f1_audio_donor.empty())
     options.pih3_f1_audio_donor =
         parse::resolve_model(options.pih3_f1_audio_donor, "diffusion_models", roots, "pih3-f1-audio");
+  if (!options.pih3_split_b46_lora.empty())
+    options.pih3_split_b46_lora =
+        parse::resolve_model(options.pih3_split_b46_lora, "loras", roots, "pih3-split-b46-lora");
   for (lora::File& file : options.loras) file.path = parse::resolve_model(file.path, "loras", roots, "lora");
   engine::dedupe_auto_preset_loras(options.loras, options.auto_preset_lora_count);
   if (options.auto_preset_lora_count > 0 && options.auto_preset_lora_count <= options.loras.size()) {
@@ -508,6 +515,17 @@ class H3Pipeline final : public engine::Pipeline {
     }
 
     model::Result dit_result = run_dit(s, in, stream, out);
+    if (!options_.save_x0_tail.empty()) {
+      if (dit_result.x0_prev_video.empty()) {
+        log("context", "save-x0-tail: skipped, no step N-1 x0 was captured (needs >= 2 steps, single-pass, full resolution)");
+      } else {
+        engine::write_x0_tail(options_.save_x0_tail, dit_result.x0_prev_video, model::latent_channels,
+                              dit_result.x0_prev_t, dit_result.x0_prev_h, dit_result.x0_prev_w);
+        log("context", std::format("saved x0 tail latent_t={} {}x{} -> {}", dit_result.x0_prev_t,
+                                   dit_result.x0_prev_w * 16, dit_result.x0_prev_h * 16,
+                                   options_.save_x0_tail.string()));
+      }
+    }
     engine::Decoded decoded;
     if (!in.request) decoded = decode_outputs(s, dit_result, stream, out);
 
@@ -954,7 +972,7 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
   return !is_ready || next.checkpoint != cur.checkpoint || next.device != cur.device ||
          next.dwd_adapter != cur.dwd_adapter || resolve_adapter_overlay(next) != resolve_adapter_overlay(cur) ||
          next.is_pih3_f1_audio != cur.is_pih3_f1_audio || next.is_pih3_video_mlp != cur.is_pih3_video_mlp ||
-         next.pih3_f1_audio_donor != cur.pih3_f1_audio_donor ||
+         next.pih3_f1_audio_donor != cur.pih3_f1_audio_donor || next.pih3_split_b46_lora != cur.pih3_split_b46_lora ||
          next.vram_budget_bytes != cur.vram_budget_bytes || next.ram_budget_bytes != cur.ram_budget_bytes ||
          next.spill_dir != cur.spill_dir || next.act_scales != cur.act_scales ||
          next.hessians != cur.hessians || next.is_nvfp4_hadamard != cur.is_nvfp4_hadamard ||

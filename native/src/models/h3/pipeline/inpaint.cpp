@@ -15,7 +15,24 @@
 
 namespace h3::models::h3 {
 
+void check_context_options(const model::Options& opts) {
+  if (opts.context_video.empty() && opts.context_x0.empty()) {
+    if (opts.context_video_frames > 0)
+      throw engine::ValidationError("context-video-frames: needs --context-video or --context-x0", "context-video-frames");
+    return;
+  }
+  const char* const key = opts.context_x0.empty() ? "context-video" : "context-x0";
+  const auto conflict = [key](const char* flag) {
+    throw engine::ValidationError(std::string(key) + ": cannot be combined with --" + flag, key);
+  };
+  if (!opts.first_frame.empty()) conflict("first-frame");
+  if (!opts.canvas.empty()) conflict("canvas (inpaint)");
+  if (!opts.mask.empty()) conflict("mask (inpaint)");
+  if (!opts.init_latent.empty()) conflict("init-latent");
+}
+
 void check_canvas_options(const model::Options& opts) {
+  check_context_options(opts);
   if (!opts.init_latent.empty()) {
     const auto conflict = [](const char* flag) {
       throw engine::ValidationError(std::string("init-latent: cannot be combined with --") + flag, flag);

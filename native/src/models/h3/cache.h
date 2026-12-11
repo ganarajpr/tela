@@ -22,6 +22,7 @@ struct Encoders {
   std::function<std::vector<Guide>(const h3_inputs&, const Geometry&)> guides;
   std::function<Sound(const h3_inputs&, const Geometry&)> sound;
   std::function<std::vector<Keyframe>(const KeyframeInputs&, const Geometry&)> keyframes;
+  std::function<std::vector<AudioKeyframe>(const KeyframeInputs&, const Geometry&)> context_audio;
 };
 
 struct PromptCacheKey {

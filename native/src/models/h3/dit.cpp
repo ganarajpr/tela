@@ -411,7 +411,8 @@ void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& requ
   embed::patchify(x_in, request.video_t, view.video_h, view.video_w, b.video_rows, stream);
   if (request.audio_t > 0) embed::pack_audio(x_audio, request.audio_t, carry, b.audio_rows, stream);
 
-  int cond_video = drop_kf ? request.cond_video_no_kf_rows : 0, cond_audio = 0;
+  int cond_video = drop_kf ? request.cond_video_no_kf_rows : 0;
+  int cond_audio = drop_kf ? request.cond_audio_no_kf_rows : 0;
   for (const layout::Segment& segment : layout.segments) {
     const int n = segment.end - segment.begin;
     __nv_bfloat16* to = b.h + std::size_t(layout.engine_row[segment.begin]) * hidden;
@@ -748,6 +749,22 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
       });
     };
     measure_mlp(nn::MlpHooks{.tap_fc1_slot = 2});
+    if (w.split_b46.enabled && SplitB46Weights::covers(i)) {
+      const int k = i - SplitB46Weights::k_first_block;
+      const SplitB46Weights& sb = w.split_b46;
+      scoped(oc, [&] {
+        nn::Linear out_lin = make_linear(sb.out[k], format, lin_path, sb.out_branch[k]);
+        out_lin.chunk_rows = out.qkv_chunk;
+        if (fuse_gate) out_lin.add_to(oc, attn_full, gate);
+        else out_lin.forward(oc, attn_full, h_full);
+      });
+      const nn::Mlp split_mlp = make_mlp(sb.fc1[k], sb.fc2[k], format, lin_path, sb.fc1_branch[k], sb.fc2_branch[k],
+                                         out.swiglu_chunk);
+      scoped(mc, [&] {
+        if (fuse_gate) split_mlp.add_to(mc, ada, gate, nn::MlpHooks{.tap_fc1_slot = 2});
+        else split_mlp.forward(mc, ada, h_full, h_full, nn::MlpHooks{.tap_fc1_slot = 2});
+      });
+    }
     if (model.ref_lora != nullptr && ref_rows > 0) {
       const bool has_fc1 = model.ref_lora->has_fc1(i);
       const bool has_fc2 = model.ref_lora->has_fc2(i);
@@ -1003,7 +1020,11 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   }
 
   constexpr int stride = 6 * hidden;
-  norm::project_adaln(curve, num_timesteps, block.adaln, block.adaln_bias, modalities * stride, b.adaln, stream);
+  const bool split = mod.split_b46 && w.split_b46.enabled && SplitB46Weights::covers(at.block);
+  const SplitB46Weights& sb = w.split_b46;
+  const int sk = split ? at.block - SplitB46Weights::k_first_block : 0;
+  norm::project_adaln(curve, num_timesteps, split ? sb.adaln[sk] : block.adaln,
+                      split ? sb.adaln_bias[sk] : block.adaln_bias, modalities * stride, b.adaln, stream);
   const float* table = b.adaln;
   const bool fused_quant = linear::is_quantized(precision.weights);
 
@@ -1053,7 +1074,8 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
       model.branch_rebase_buf.clear();
       bind_slot(1, block.out, block_in.out, g1.ptr, 0);
     }
-    nn::Linear out_lin = make_linear(block.out, precision.weights, precision.linear, block.branch[1]);
+    nn::Linear out_lin = split ? make_linear(sb.out[sk], precision.weights, precision.linear, sb.out_branch[sk])
+                               : make_linear(block.out, precision.weights, precision.linear, block.branch[1]);
     out_lin.chunk_rows = b.qkv_chunk;
     const nn::LinearHooks out_hooks{.tap_slot = 1, .post = ref_active ? &post_ref_out : nullptr,
                                     .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
@@ -1075,16 +1097,18 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
       bind_slot(2, block.fc1, block_in.fc1, g23.first, 0);
       bind_slot(3, block.fc2, block_in.fc2, g23.second, 0);
     }
-    const nn::Mlp mlp = make_mlp(block.fc1, block.fc2, precision.weights, precision.linear, block.branch[2],
-                                 block.branch[3], b.swiglu_chunk);
+    const nn::Mlp mlp = split ? make_mlp(sb.fc1[sk], sb.fc2[sk], precision.weights, precision.linear,
+                                         sb.fc1_branch[sk], sb.fc2_branch[sk], b.swiglu_chunk)
+                              : make_mlp(block.fc1, block.fc2, precision.weights, precision.linear, block.branch[2],
+                                         block.branch[3], b.swiglu_chunk);
     const nn::MlpHooks mlp_hooks{.tap_fc1_slot = 2,
                                  .post_fc1_pre_act = (ref_active && bool(ref_blk.fc1)) ? &post_ref_fc1 : nullptr,
                                  .post_fc2 = (ref_active && bool(ref_blk.fc2)) ? &post_ref_fc2 : nullptr,
                                  .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
     perf::Range nvtx_lin("linear");
     nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream, block_tap, true);
-    const std::optional<F1Span> f1 = mod.f1_audio ? find_f1_span(model, at, h3_layout, layout::Kind::audio, n, b.swiglu_chunk) : std::nullopt;
-    const std::optional<F1Span> vmlp = mod.video_mlp ? find_f1_span(model, at, h3_layout, layout::Kind::video, n, b.swiglu_chunk) : std::nullopt;
+    const std::optional<F1Span> f1 = (mod.f1_audio && !split) ? find_f1_span(model, at, h3_layout, layout::Kind::audio, n, b.swiglu_chunk) : std::nullopt;
+    const std::optional<F1Span> vmlp = (mod.video_mlp && !split) ? find_f1_span(model, at, h3_layout, layout::Kind::video, n, b.swiglu_chunk) : std::nullopt;
     const auto for_video_chunks = [&](auto&& fn) {
       for (int c0 = 0; c0 < vmlp->rows; c0 += k_video_mlp_chunk)
         fn(F1Span{vmlp->begin + c0, std::min(k_video_mlp_chunk, vmlp->rows - c0), vmlp->mlp});
@@ -1279,6 +1303,7 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
   Modulation mod = assign_modulation(request, view, diff_threshold_for_step(request, step));
   mod.f1_audio = f1_audio_active(w, request.audio_t, view.sigmas.audio);
   mod.video_mlp = video_mlp_active(w, request.enable_video_mlp, view.sigmas.video);
+  mod.split_b46 = split_b46_active(w, request.enable_split_b46, step, int(request.sigmas.size()) - 1);
   embed_layout_inputs(w, b, request, view, x_in, stream);
   run_dit_blocks(model, request, view, step, mod, attention, stream);
   capture_head_outputs(w, b, request, step, view, mod, x_in, denoised, capture, stream);
