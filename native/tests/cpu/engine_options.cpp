@@ -560,6 +560,63 @@ void test_init_latent_and_skip_decode() {
           "init-latent and skip-decode are per-render and never reload weights");
 }
 
+void test_spectral_trace() {
+  namespace spec = h3::model::spectral;
+  const model::Options defaults = parse({});
+  require(defaults.spectral.mode == spec::Mode::off && !defaults.spectral.active(), "spectral-trace defaults off");
+  require(defaults.spectral.delta == 0.01f && defaults.spectral.min_scale == 0.f, "spectral delta and min-scale defaults");
+  require(defaults.spectral.calib_path.empty() && defaults.spectral.schedule_spec.empty(), "spectral calib and schedule default empty");
+  require(parse({"spectral-trace=off"}).spectral.mode == spec::Mode::off, "spectral-trace=off");
+  require(parse({"spectral-trace=on"}).spectral.mode == spec::Mode::online, "spectral-trace=on maps to online");
+  require(parse({"spectral-trace=ON"}).spectral.mode == spec::Mode::online, "spectral-trace is case-insensitive");
+  require(parse({"spectral-trace=fixed", "spectral-schedule=30x54@0,38x68@1"}).spectral.mode == spec::Mode::fixed, "spectral-trace=fixed");
+  require(parse({"spectral-trace=off"}, parse({"spectral-trace=on"})).spectral.mode == spec::Mode::off, "spectral-trace=off clears");
+  require(parse({"spectral-delta=0.05"}).spectral.delta == 0.05f, "spectral-delta parses");
+  require(parse({"spectral-min-scale=0"}).spectral.min_scale == 0.f, "spectral-min-scale=0 is auto");
+  require(parse({"spectral-min-scale=0.5"}).spectral.min_scale == 0.5f && parse({"spectral-min-scale=1"}).spectral.min_scale == 1.f,
+          "spectral-min-scale parses (0, 1]");
+  require(parse({"spectral-calib=calib.json"}).spectral.calib_path == "calib.json", "spectral-calib parses a path");
+  require(parse({"spectral-calib=none"}, parse({"spectral-calib=calib.json"})).spectral.calib_path.empty(), "spectral-calib=none clears");
+  require(parse({"spectral-schedule=0.65@0,1.0@2"}).spectral.schedule_spec == "0.65@0,1.0@2", "spectral-schedule keeps the spec verbatim");
+  expect_rejected("spectral-trace=maybe", "spectral-trace");
+  expect_rejected("spectral-trace=", "spectral-trace");
+  for (const char* bad : {"spectral-delta=0", "spectral-delta=1", "spectral-delta=-0.1", "spectral-delta=nan", "spectral-delta=abc"})
+    expect_rejected(bad, "spectral-delta");
+  for (const char* bad : {"spectral-min-scale=-0.1", "spectral-min-scale=1.5", "spectral-min-scale=nan", "spectral-min-scale=x"})
+    expect_rejected(bad, "spectral-min-scale");
+  expect_rejected("spectral-calib=", "spectral-calib");
+  expect_rejected("spectral-schedule=", "spectral-schedule");
+
+  const auto checked = [](std::vector<std::string_view> pairs) {
+    return check::error_of([&] { model::check_spectral(parse(std::move(pairs))); });
+  };
+  require(checked({}).empty() && checked({"spectral-trace=on"}).empty(), "off and on pass the spectral check");
+  require(checked({"spectral-trace=fixed", "spectral-schedule=0.65@0,1.0@2"}).empty(), "fixed with a schedule passes");
+  require(checked({"spectral-trace=fixed"}).find("spectral-schedule") != std::string::npos, "fixed without a schedule is rejected");
+  require(checked({"spectral-trace=on", "spectral-schedule=0.65@0,1.0@2"}).find("spectral-schedule") != std::string::npos,
+          "a schedule with on is rejected");
+  require(checked({"spectral-schedule=0.65@0,1.0@2"}).find("spectral-schedule") != std::string::npos,
+          "a schedule with spectral-trace off is rejected");
+  require(checked({"spectral-trace=on", "window-frames=17"}).find("window-frames") != std::string::npos, "spectral + windowed is rejected");
+  require(checked({"spectral-trace=on", "remake=on"}).find("remake") != std::string::npos, "spectral + remake is rejected");
+  require(checked({"spectral-trace=on", "diff-diffusion=on"}).find("diff-diffusion") != std::string::npos,
+          "spectral + diff-diffusion on is rejected");
+  require(checked({"spectral-trace=on", "diff-diffusion=auto"}).empty() && checked({"spectral-trace=on", "diff-diffusion=off"}).empty(),
+          "spectral allows diff-diffusion auto and off");
+  require(checked({"spectral-trace=on", "canvas=c.png"}).find("canvas") != std::string::npos, "spectral + canvas is rejected");
+  require(checked({"spectral-trace=on", "mask=m.png"}).find("mask") != std::string::npos, "spectral + mask is rejected");
+  require(checked({"spectral-trace=on", "facefix=on"}).find("facefix") != std::string::npos, "spectral + facefix is rejected");
+  require(checked({"spectral-trace=on", "init-latent=l.safetensors"}).find("init-latent") != std::string::npos,
+          "spectral + init-latent is rejected");
+  require(checked({"window-frames=17", "remake=on", "canvas=c.png"}).empty(), "the spectral conflicts apply only when spectral is on");
+
+  model::Options a, b;
+  b.spectral.mode = spec::Mode::online, b.spectral.delta = 0.05f;
+  const gpu::Precision w8a8{.weights = linear::Format::int8, .linear = linear::Path::base};
+  const std::vector<lora::File> no_loras;
+  require(!model::needs_weight_reload(true, a, b, w8a8, w8a8, no_loras, no_loras), "spectral options never reload weights");
+}
+
 }
 
 int main() {
@@ -567,6 +624,7 @@ int main() {
     sampler_tests::run();
     capability_tests::run();
     test_init_latent_and_skip_decode();
+    test_spectral_trace();
     const fs::path preset = fs::path(__FILE__).parent_path() / "../../presets/default.txt";
     const model::Options base{}, loaded = parse({"preset=" + preset.string()});
     require(loaded.checkpoint == "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors", "preset checkpoint");

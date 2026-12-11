@@ -71,15 +71,7 @@ struct Frame {
 Frame frame_of(int h, int w) {
   if (h % patch || w % patch || std::min(h, w) <= 0)
     fail("pack: a latent of " + std::to_string(h) + "x" + std::to_string(w) + " does not split into 2x2 patches");
-  const double sqrt_area = std::sqrt(double(h) * w);
-  const auto axis = [&](int dim) {
-    const double ratio = dim / sqrt_area;
-    const int n = dim / patch;
-    std::vector<double> at(n);
-    for (int i = 0; i < n; ++i) at[i] = (double(i) * (ratio / n) + (1.0 - ratio) / 2.0) * 32.0;
-    return at;
-  };
-  return {h / patch, w / patch, axis(h), axis(w)};
+  return {h / patch, w / patch, layout::spatial_axis(h, h, w), layout::spatial_axis(w, h, w)};
 }
 
 double frame_span(int k) { return k_frame_rescale * k_frames_per_token[k % 5]; }

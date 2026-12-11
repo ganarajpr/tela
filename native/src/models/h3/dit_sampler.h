@@ -18,7 +18,8 @@ struct DwdCapture {
 };
 
 void evaluate_with_capture(Model& model, const Request& request, int step, const plan::Settings& attention,
-                           const float* x_in, float* denoised, const DwdCapture* capture, cudaStream_t stream);
+                           const float* x_in, float* denoised, const DwdCapture* capture, cudaStream_t stream,
+                           const StepView* view = nullptr);
 
 struct PinSpan {
   int begin = 0;

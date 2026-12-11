@@ -223,6 +223,24 @@ void apply_pih3_f1_audio(Options& options, std::string_view key, std::string_vie
   set_path(options.pih3_f1_audio_donor, key, trim(value));
 }
 
+void apply_spectral_trace(Options& options, std::string_view key, std::string_view value) {
+  static constexpr std::pair<std::string_view, spectral::Mode> k_modes[] = {
+      {"off", spectral::Mode::off}, {"on", spectral::Mode::online}, {"fixed", spectral::Mode::fixed}};
+  options.spectral.mode = named(key, value, k_modes, ascii_lower(trim(value)));
+}
+
+void apply_spectral_delta(Options& options, std::string_view key, std::string_view value) {
+  const float delta = number<float>(key, value, value);
+  if (!(delta > 0.f && delta < 1.f)) fail(key, value, "must be in (0, 1)");
+  options.spectral.delta = delta;
+}
+
+void apply_spectral_min_scale(Options& options, std::string_view key, std::string_view value) {
+  const float scale = number<float>(key, value, value);
+  if (!(scale == 0.f || (scale > 0.f && scale <= 1.f))) fail(key, value, "must be 0 (auto) or in (0, 1]");
+  options.spectral.min_scale = scale;
+}
+
 bool apply_h3_only_option(Options& options, std::string_view key, std::string_view value, ParseState& state) {
   if (key == "video-vae") {
     set_path(options.video_vae, key, value);
@@ -246,6 +264,17 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     set_opt_path(options.dwd_adapter, key, value);
   } else if (key == "pih3-f1-audio") {
     apply_pih3_f1_audio(options, key, value);
+  } else if (key == "spectral-trace") {
+    apply_spectral_trace(options, key, value);
+  } else if (key == "spectral-delta") {
+    apply_spectral_delta(options, key, value);
+  } else if (key == "spectral-min-scale") {
+    apply_spectral_min_scale(options, key, value);
+  } else if (key == "spectral-calib") {
+    set_opt_path(options.spectral.calib_path, key, value);
+  } else if (key == "spectral-schedule") {
+    options.spectral.schedule_spec = std::string(trim(value));
+    if (options.spectral.schedule_spec.empty()) fail(key, value, "is empty");
   } else if (key == "window-frames") {
     options.window_frames = parse_nonneg_int(key, value);
   } else if (key == "window-overlap") {
@@ -423,6 +452,11 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"refmod", K::model_asset, H::bare_model_id, R::none, "refmods", true},
       {"dwd-adapter", K::model_asset, H::deny, R::none, "diffusion_models"},
       {"pih3-f1-audio", K::text, H::bare_model_id},
+      {"spectral-trace", K::text, H::allow},
+      {"spectral-delta", K::number, H::allow},
+      {"spectral-min-scale", K::number, H::allow},
+      {"spectral-calib", K::host_path, H::deny},
+      {"spectral-schedule", K::text, H::allow},
       {"window-frames", K::integer, H::allow},
       {"window-overlap", K::integer, H::allow},
       {"window-rope", K::text, H::allow},
@@ -572,6 +606,29 @@ engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
   };
 }
 
+void check_spectral(const Options& options) {
+  const spectral::Config& cfg = options.spectral;
+  if (!cfg.active()) {
+    if (!cfg.schedule_spec.empty())
+      throw engine::ValidationError("spectral-schedule: requires --spectral-trace fixed", "spectral-schedule");
+    return;
+  }
+  if (cfg.mode == spectral::Mode::fixed && cfg.schedule_spec.empty())
+    throw engine::ValidationError("spectral-trace: fixed requires --spectral-schedule <spec>", "spectral-schedule");
+  if (cfg.mode != spectral::Mode::fixed && !cfg.schedule_spec.empty())
+    throw engine::ValidationError("spectral-schedule: only valid with --spectral-trace fixed", "spectral-schedule");
+  const auto conflict = [](const char* flag) {
+    throw engine::ValidationError(std::string("spectral-trace: cannot be combined with --") + flag, flag);
+  };
+  if (options.window_frames > 0) conflict("window-frames");
+  if (options.pack.is_remake) conflict("remake");
+  if (options.pack.diff_diffusion == engine::DiffDiffusion::on) conflict("diff-diffusion");
+  if (!options.canvas.empty()) conflict("canvas");
+  if (!options.mask.empty()) conflict("mask");
+  if (options.pack.is_facefix) conflict("facefix");
+  if (!options.init_latent.empty()) conflict("init-latent");
+}
+
 Options parse(const engine::Options& common) {
   Options opts;
   ParseState state;
@@ -600,6 +657,7 @@ Options parse(const engine::Options& common) {
   if (!common.has_explicit_spill_dir && !common.spill_dir.empty()) opts.spill_dir = common.spill_dir;
   if (!common.has_explicit_gpu_limit) opts.gpu_limit = common.gpu_limit;
   if (!common.has_explicit_preload_codecs) opts.is_preload_codecs = common.is_preload_codecs;
+  check_spectral(opts);
   return opts;
 }
 

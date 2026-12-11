@@ -236,11 +236,14 @@ add_library(h3_dit STATIC
   src/models/h3/dit_quantize.cpp
   src/models/h3/dit_weights.cpp
   src/models/h3/dit_sampler.cpp
+  src/models/h3/dit_spectral.cpp
   src/models/h3/dit_windowed.cpp
   src/models/h3/dwd_head.cpp
   src/models/h3/refmod.cpp
+  src/models/h3/spectral_trace.cpp
   src/models/h3/kernels/dit_embed.cu
   src/models/h3/kernels/dwd_kernels.cu
+  src/models/h3/kernels/spectral_kernels.cu
 )
 target_link_libraries(h3_dit PUBLIC h3_common)
 target_include_directories(h3_dit SYSTEM PRIVATE third_party)
@@ -538,6 +541,7 @@ if(H3_TESTS)
   h3_add_test(cpu model_pih3_adapter tests/cpu/model_pih3_adapter.cpp h3_dit h3_engine)
   h3_add_test(cpu model_refmod tests/cpu/model_refmod.cpp h3_dit h3_engine)
   h3_add_test(cpu model_w4a4_checkpoint tests/cpu/model_w4a4_checkpoint.cpp h3_dit)
+  h3_add_test(cpu spectral_trace tests/cpu/spectral_trace.cpp h3_dit h3_engine)
   h3_add_test(cpu plan_make tests/cpu/plan_make.cpp h3_plan h3_engine)
   h3_add_test(cpu plan_ratios tests/cpu/plan_ratios.cpp h3_plan)
   h3_add_test(cpu text_encoder_nvfp4 tests/cpu/text_encoder_nvfp4.cpp h3_qwen3vl h3_engine)
@@ -570,6 +574,7 @@ if(H3_TESTS)
   h3_add_test(l0 kernels_embed tests/l0/kernels_embed.cpp h3_kernels h3_dit)
   h3_add_test(l0 kernels_flash tests/l0/kernels_flash.cpp h3_kernels)
   h3_add_test(l0 kernels_hessian_gptq tests/l0/kernels_hessian_gptq.cpp h3_kernels h3_dit)
+  h3_add_test(l0 kernels_spectral tests/l0/kernels_spectral.cpp h3_dit)
   h3_add_test(l0 kernels_linear_bf16 tests/l0/kernels_linear_bf16.cu h3_kernels)
   h3_add_test(l0 kernels_linear_calibrate_int4 tests/l0/kernels_linear_calibrate_int4.cpp h3_kernels)
   h3_add_test(l0 kernels_linear_int4 tests/l0/kernels_linear_int4.cpp h3_kernels)

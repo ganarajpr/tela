@@ -5,6 +5,7 @@
 #include "core/perf.h"
 #include "engine/media.h"
 #include "models/h3/codecopsd.h"
+#include "models/h3/dit_spectral.h"
 #include "models/h3/pack.h"
 #include "models/h3/prompt_format.h"
 #include "models/h3/refmod.h"
@@ -366,9 +367,12 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
                     : (cond.gazes ? pack_gaze(*src_encoded, *cond.gazes, cond.gaze_ms, s.eff, s.geometry, pack_opts)
                                   : engine::pack(*src_encoded, s.eff, s.eff_pack));
     s.request.dwd_adapter = opts.is_skip_decode ? std::filesystem::path{} : opts.dwd_adapter;
+    s.request.spectral = model::spectral::resolve_config(opts.spectral, opts.models, opts.has_explicit_models);
+    model::spectral::check_request(s.request);
     out.pack_ms = since_ms(mark);
     return;
   }
+  if (opts.spectral.active()) throw std::runtime_error("spectral-trace: is incompatible with windowed mode");
 
   const std::vector<engine::Prompt> win_prompts = window_prompts(opts, model, codecs, s, stream, out);
   s.wpacked = engine::pack_windows(*src_encoded, s.eff, s.eff_pack, s.wplan, opts.is_window_rope_global, win_prompts);

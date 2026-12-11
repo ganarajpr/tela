@@ -7,6 +7,7 @@
 #include "lora/lora.h"
 #include "models/h3/codecopsd.h"
 #include "models/h3/refmod.h"
+#include "models/h3/spectral_trace.h"
 #include "models/h3/stages.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "plan/plan.h"
@@ -56,6 +57,7 @@ struct Options : engine::Options {
   std::filesystem::path canvas;
   std::filesystem::path init_latent;
   bool is_skip_decode = false;
+  spectral::Config spectral;
   engine::MaskSpec mask;
   bool has_explicit_audio_mode = false;
   bool has_explicit_knots = false;
@@ -92,6 +94,7 @@ inline std::filesystem::path find_default_image_vae(const std::filesystem::path&
 }
 
 std::span<const engine::OptionDef> option_defs() noexcept;
+void check_spectral(const Options& options);
 Options parse(const engine::Options& common);
 Options parse(std::span<const std::string_view> pairs, Options options = {});
 

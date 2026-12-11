@@ -989,6 +989,31 @@ void test_latent_handoff_render_fields() {
     require(has_option(want), "POST /render passes " + want + " through as an engine option");
   }
 
+  const nlohmann::json spectral = {{"prompt", "x"}, {"out", (tmp.dir / "s.mp4").string()}, {"spectral_trace", "fixed"},
+                                   {"spectral_delta", 0.02}, {"spectral_min_scale", 0.5},
+                                   {"spectral_calib", (tmp.dir / "calib.json").string()},
+                                   {"spectral_schedule", "30x54@0,38x68@1,46x80@2"}};
+  const auto r_spectral = cli_http.Post("/render", auth, spectral.dump(), "application/json");
+  require(r_spectral && r_spectral->status == 200, "POST /render accepts the spectral fields: " + (r_spectral ? r_spectral->body : ""));
+  for (const std::string& opt : {std::string("spectral-trace=fixed"), std::string("spectral-delta=0.02"),
+                                 std::string("spectral-min-scale=0.5"), "spectral-calib=" + (tmp.dir / "calib.json").string(),
+                                 std::string("spectral-schedule=30x54@0,38x68@1,46x80@2")})
+    require(has_option(opt), "POST /render passes " + opt + " through as an engine option");
+  for (const nlohmann::json& bad : {nlohmann::json{{"spectral_calib", 3}}, nlohmann::json{{"spectral_trace", nlohmann::json::array()}},
+                                    nlohmann::json{{"spectral_delta", nlohmann::json::object()}}}) {
+    nlohmann::json body = {{"prompt", "x"}, {"out", (tmp.dir / "b.mp4").string()}};
+    body.update(bad);
+    const auto r = cli_http.Post("/render", auth, body.dump(), "application/json");
+    require(r && r->status == 400, "POST /render rejects a mistyped spectral field: " + body.dump());
+  }
+  {
+    const nlohmann::json body = {{"prompt", "x"}, {"spectral_calib", "/tmp/calib.json"}};
+    for (const char* endpoint : {"/v1/videos", "/v1/images/generations"}) {
+      const auto r = cli_http.Post(endpoint, auth, body.dump(), "application/json");
+      require(r && r->status == 400, std::string(endpoint) + " rejects spectral_calib over HTTP upload: " + (r ? r->body : ""));
+    }
+  }
+
   const nlohmann::json no_out = {{"prompt", "x"}, {"skip_decode", true}};
   const auto r_no_out = cli_http.Post("/render", auth, no_out.dump(), "application/json");
   require(r_no_out && r_no_out->status == 400, "skip_decode without out or latent_out is rejected");
