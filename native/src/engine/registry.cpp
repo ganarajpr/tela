@@ -3,6 +3,8 @@
 #include "models/h3/codecopsd.h"
 #include "models/h3/pipeline.h"
 #include "models/h3/refmod.h"
+#include "models/magi2/pipeline.h"
+#include "models/qwen35/qwen35.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/relayvsr/pipeline.h"
 #include "models/seedvr2/pipeline.h"
@@ -30,12 +32,25 @@ std::span<const Family> builtin_families() {
       models::h3::family(),
       models::seedvr2::family(),
       models::relayvsr::family(),
+      models::magi2::family(),
   };
   return k_families;
 }
 
 bool try_quantize_encoder(const Options& opts, const std::filesystem::path& out_path,
                           cudaStream_t stream, tela_progress_fn, void*) {
+  try {
+    const Safetensors q35_probe(opts.checkpoint, "model.language_model.");
+    if (qwen35::is_qwen35_checkpoint(q35_probe)) {
+      if (!opts.loras.empty())
+        throw std::runtime_error("tela quantize: --lora is not supported for Qwen3.5 text encoders");
+      throw std::runtime_error(
+          "tela quantize: use scripts/convert_magi2_weights.py --component text_encoder for Qwen3.5 export");
+    }
+  } catch (const std::runtime_error& e) {
+    if (std::string_view(e.what()).starts_with("tela quantize:")) throw;
+  } catch (...) {
+  }
   const Safetensors probe(opts.checkpoint);
   if (!text_encoder::is_qwen3vl_checkpoint(probe)) return false;
   if (opts.quantize_format != linear::Format::int4 && opts.quantize_format != linear::Format::nvfp4)

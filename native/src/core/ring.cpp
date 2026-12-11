@@ -204,9 +204,9 @@ Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t comp
     copied_.push_back(gpu::Event::create());
     freed_.push_back(gpu::Event::create());
   }
-  const gpu::Event start = gpu::Event::create();
-  start.record(compute_);
-  start.wait_on(copy_);
+  start_ = gpu::Event::create();
+  start_.record(compute_);
+  start_.wait_on(copy_);
   if (uploader_) {
     CUDA_CHECK(cudaGetDevice(&dev_));
     feeder_ = std::make_unique<RingFeeder>(
@@ -271,6 +271,17 @@ void Ring::prefetch() {
     return;
   }
   feeder_->prefetch();
+}
+
+void Ring::reset(cudaStream_t compute) {
+  TELA_CHECK(window_.released == window_.count, "Ring::reset: previous pass not fully released");
+  if (feeder_) feeder_->reset();
+  if (issue_error_) std::rethrow_exception(issue_error_);
+  compute_ = compute;
+  window_.issued = 0;
+  window_.released = 0;
+  start_.record(compute_);
+  start_.wait_on(copy_);
 }
 
 void Ring::issue() try {

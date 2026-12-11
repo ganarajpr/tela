@@ -205,6 +205,8 @@ tela_apply_warnings(tela_vram)
 add_library(tela_common STATIC
   src/models/common/blob_store.cpp
   src/models/common/graph.cpp
+  src/models/common/embed_table.cpp
+  src/models/common/linear_slot.cpp
   src/models/common/horizon_basis.cu
   src/models/common/plato_key.cpp
   src/models/common/sampler.cu
@@ -332,6 +334,42 @@ target_include_directories(tela_relayvsr SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_relayvsr PRIVATE TELA_STATIC)
 tela_apply_warnings(tela_relayvsr)
 
+add_library(tela_qwen35 STATIC
+  src/models/qwen35/qwen35.cpp
+  src/models/qwen35/kernels/gdn.cu
+)
+target_link_libraries(tela_qwen35 PUBLIC tela_common)
+target_include_directories(tela_qwen35 SYSTEM PRIVATE third_party)
+tela_apply_warnings(tela_qwen35)
+
+add_library(tela_magi2_kernels STATIC
+  src/models/magi2/kernels/mhc.cu
+  src/models/magi2/kernels/patch.cu
+)
+target_link_libraries(tela_magi2_kernels PUBLIC tela_kernels)
+tela_apply_warnings(tela_magi2_kernels)
+
+add_library(tela_magi2_dit STATIC
+  src/models/magi2/config.cpp
+  src/models/magi2/audio_vae.cpp
+  src/models/magi2/preview_weights.cpp
+  src/models/magi2/preview.cpp
+  src/models/magi2/refiner.cpp
+)
+target_link_libraries(tela_magi2_dit PUBLIC tela_common tela_magi2_kernels)
+target_include_directories(tela_magi2_dit SYSTEM PRIVATE third_party)
+tela_apply_warnings(tela_magi2_dit)
+
+add_library(tela_magi2_pipeline STATIC
+  src/models/magi2/options.cpp
+  src/models/magi2/prompt_format.cpp
+  src/models/magi2/pipeline.cpp
+)
+target_link_libraries(tela_magi2_pipeline PUBLIC tela_magi2_dit tela_qwen35 tela_wan_vae tela_engine_util)
+target_include_directories(tela_magi2_pipeline SYSTEM PRIVATE third_party)
+target_compile_definitions(tela_magi2_pipeline PRIVATE TELA_STATIC)
+tela_apply_warnings(tela_magi2_pipeline)
+
 set(TELA_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
 set(_tela_cg_ext "")
 foreach(_cg_cand "${TELA_CODEC_GAZER_ROOT}" "$ENV{TELA_CODEC_GAZER_ROOT}" "$ENV{H3_CODEC_GAZER_ROOT}" "$ENV{H3_DATA}/tools/codec_gazer")
@@ -394,7 +432,7 @@ target_compile_definitions(tela_engine_core PUBLIC TELA_STATIC)
 tela_apply_warnings(tela_engine_core)
 
 add_library(tela_engine_deps INTERFACE)
-target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_seedvr2 tela_relayvsr tela_engine_util)
+target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_seedvr2 tela_relayvsr tela_magi2_pipeline tela_engine_util)
 
 add_library(tela_engine STATIC $<TARGET_OBJECTS:tela_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_link_libraries(tela_engine PUBLIC tela_engine_deps)
@@ -629,6 +667,7 @@ if(TELA_TESTS)
   target_sources(test_health_residency PRIVATE apps/tela/render_spec.cpp ${_tela_serve_sources})
   tela_add_test(cpu latent_upscaler_cpu tests/cpu/latent_upscaler_cpu.cpp tela_engine)
   target_sources(test_latent_upscaler_cpu PRIVATE apps/tela/render_spec.cpp)
+  tela_add_test(cpu magi2_config_and_schedule tests/cpu/magi2_config_and_schedule.cpp tela_magi2_pipeline tela_engine)
 
   tela_add_test(l0 basis_head tests/l0/basis_head.cu tela_h3_dit)
   tela_add_test(l0 seedvr2_ops tests/l0/seedvr2_ops.cpp tela_seedvr2)
@@ -684,6 +723,11 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_philox tests/l0/kernels_philox.cu tela_kernels)
   tela_add_test(l0 kernels_w4a8_moe tests/l0/kernels_w4a8_moe.cu tela_gpu)
   tela_add_test(l0 h3_latent_upscaler tests/l0/latent_upscaler_gpu.cu tela_h3_latent_upscaler)
+  tela_add_test(l0 magi2_attn_sinks_oracle tests/l0/magi2_attn_sinks_oracle.cu tela_kernels)
+  tela_add_test(l0 magi2_attn_listed_gqa_oracle tests/l0/magi2_attn_listed_gqa_oracle.cu tela_kernels)
+  tela_add_test(l0 magi2_mh_moe_oracle tests/l0/magi2_mh_moe_oracle.cu tela_kernels)
+  tela_add_test(l0 magi2_gated_deltanet_oracle tests/l0/magi2_gated_deltanet_oracle.cu tela_qwen35)
+  tela_add_test(l0 magi2_mhc_sinkhorn_swiglu7_oracle tests/l0/magi2_mhc_sinkhorn_swiglu7_oracle.cu tela_magi2_kernels)
 
   tela_add_test(l1 audio_vae_decode tests/l1/audio_vae_decode.cpp tela_h3_audio_vae)
   tela_add_test(l1 audio_vae_encode tests/l1/audio_vae_encode.cpp tela_h3_audio_vae)
@@ -719,4 +763,5 @@ if(TELA_TESTS)
   tela_add_test(l1 vae_blend_per_batch tests/l1/vae_blend_per_batch.cu tela_h3_video_vae)
   tela_add_test(l1 wan_vae_parity tests/l1/wan_vae_parity.cpp tela_wan_vae)
   tela_add_test(l1 h3_latent_upscaler_parity tests/l1/latent_upscaler_parity.cpp tela_h3_latent_upscaler)
+  tela_add_test(l1 magi2_lifecycle_and_ring_tsan tests/l1/magi2_lifecycle_and_ring_tsan.cpp tela_magi2_pipeline tela_engine)
 endif()

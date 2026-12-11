@@ -97,7 +97,7 @@ double rk4_ode_oracle(double x0, double t0, double t1, int substeps, auto&& deno
 }
 
 void check_all_samplers_registry_and_nfe() {
-  check::require(std::size(sampler_names) == 10, "expected 10 registered samplers");
+  check::require(std::size(sampler_names) == 11, "expected 11 registered samplers");
   const std::vector<float> s6_zero{1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f};
   const std::vector<float> s3_nonzero{1.0f, 0.7f, 0.4f, 0.2f};
   const std::vector<float> s1_zero{1.0f, 0.0f};

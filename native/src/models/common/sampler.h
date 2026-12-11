@@ -22,6 +22,7 @@ enum class Sampler : std::uint8_t {
   dpmpp_2m,
   dpmpp_2m_sde,
   dpmpp_3m_sde,
+  flow_unipc,
 };
 
 inline constexpr std::pair<std::string_view, Sampler> sampler_names[] = {
@@ -35,6 +36,7 @@ inline constexpr std::pair<std::string_view, Sampler> sampler_names[] = {
     {"dpmpp_2m", Sampler::dpmpp_2m},
     {"dpmpp_2m_sde", Sampler::dpmpp_2m_sde},
     {"dpmpp_3m_sde", Sampler::dpmpp_3m_sde},
+    {"flow_unipc", Sampler::flow_unipc},
 };
 
 inline constexpr double k_res_2s_c2 = 0.5;
@@ -48,7 +50,8 @@ constexpr int history_count(Sampler sampler) noexcept {
     case Sampler::euler_ancestral: return 0;
     case Sampler::res_multistep:
     case Sampler::dpmpp_2m:
-    case Sampler::dpmpp_2m_sde: return 1;
+    case Sampler::dpmpp_2m_sde:
+    case Sampler::flow_unipc: return 1;
     case Sampler::er_sde:
     case Sampler::dpmpp_3m_sde: return 2;
   }
@@ -70,7 +73,8 @@ constexpr bool needs_step_noise(Sampler sampler) noexcept {
     case Sampler::piflow:
     case Sampler::res_multistep:
     case Sampler::res_2s:
-    case Sampler::dpmpp_2m: return false;
+    case Sampler::dpmpp_2m:
+    case Sampler::flow_unipc: return false;
   }
   return false;
 }

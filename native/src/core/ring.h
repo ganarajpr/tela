@@ -101,6 +101,15 @@ class RingFeeder {
     if (err) std::rethrow_exception(err);
   }
 
+  void reset() {
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_main_.wait(lock, [&] { return stop_ || !active_ || issued_ >= count_ || error_ != nullptr; });
+    if (error_) std::rethrow_exception(error_);
+    active_ = false;
+    issued_ = 0;
+    released_ = 0;
+  }
+
   void stop() noexcept {
     if (!thread_.joinable()) return;
     {
@@ -126,7 +135,7 @@ class RingFeeder {
           cv_feeder_.wait(lock, [&] {
             return stop_ || (active_ && issued_ < count_ && issued_ < released_ + slots_);
           });
-          if (stop_ || issued_ >= count_) return;
+          if (stop_) return;
           piece = issued_;
         }
         upload_(piece);
@@ -309,6 +318,7 @@ class Ring {
   Ring& operator=(const Ring&) = delete;
   const std::byte* slot(int piece) const { return device_ + std::size_t(window_.slot_of(piece)) * pieces_.slot_bytes; }
   void prefetch();
+  void reset(cudaStream_t compute);
   const std::byte* acquire(int piece);
   [[nodiscard]] Guard lease(int piece) { return Guard(this, piece, acquire(piece)); }
   [[nodiscard]] DualGuard lease_pair(int p0, int p1) {
@@ -325,6 +335,7 @@ class Ring {
   std::byte* device_;
   cudaStream_t compute_;
   std::vector<gpu::Event> copied_, freed_;
+  gpu::Event start_;
   gpu::Stream copy_;
   std::exception_ptr issue_error_;
   int dev_ = 0;
