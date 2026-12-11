@@ -6,6 +6,7 @@
 #include "gpu/profile.h"
 #include "lora/lora.h"
 #include "models/h3/codecopsd.h"
+#include "models/h3/dwd_rgb_fold.h"
 #include "models/h3/refmod.h"
 #include "models/h3/spectral_trace.h"
 #include "models/h3/stages.h"
@@ -52,6 +53,8 @@ struct Options : engine::Options {
   std::filesystem::path dwd_adapter;
   bool is_pih3_f1_audio = false;
   std::filesystem::path pih3_f1_audio_donor;
+  bool is_pih3_video_mlp = false;
+  DwdRgbFold dwd_rgb_fold;
   std::filesystem::path first_frame;
   std::filesystem::path last_frame;
   std::filesystem::path canvas;

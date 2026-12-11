@@ -546,7 +546,7 @@ void run_dwd_head(Model& model, const Request& request, const DwdCapture& captur
   }
   const std::unique_ptr<SolH3DWDHead> head = SolH3DWDHead::load(request.dwd_adapter, stream);
   DwdOutput dwd = head->decode(capture.video_h, capture.t_emb, request.video_t, request.video_h, request.video_w,
-                               model.arena, stream);
+                               model.arena, request.dwd_rgb_fold, stream);
   result.dwd_frames = std::move(dwd.frames);
   result.dwd_frame_count = dwd.frame_count;
   result.dwd_width = dwd.width;
@@ -555,7 +555,7 @@ void run_dwd_head(Model& model, const Request& request, const DwdCapture& captur
 
 struct DitShape {
   int rows = 0, text = 0, ref_rows = 0, max_sparse_rows = 0;
-  int steps = 1, timesteps = 4, range_count = 0, step_ranges_cap = 0, hist = 1, video_head_rows = 0, audio_rows = 0;
+  int steps = 1, timesteps = 4, range_count = 0, step_ranges_cap = 0, hist = 1, video_head_rows = 0, audio_rows = 0, video_rows = 0;
   std::size_t floats = 0, video_floats = 0, audio_floats = 0, cond_video = 0, cond_audio = 0;
   bool has_mask = false, has_step_noise = false, has_dyn_layout = false, use_row_mod = false, has_cfg = false;
   bool has_spectral = false;
@@ -713,6 +713,12 @@ DitShape make_dit_shape(const Request& request) {
       if (segment.kind == layout::Kind::audio) rows += segment.end - segment.begin;
     return rows;
   });
+  s.video_rows = max_over_layouts(request, s.has_cfg, [](const layout::Layout& l) {
+    int rows = 0;
+    for (const layout::Segment& segment : l.segments)
+      if (segment.kind == layout::Kind::video) rows += segment.end - segment.begin;
+    return rows;
+  });
   return s;
 }
 
@@ -826,9 +832,12 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   }
   slots.add(b.head_adaln, std::size_t(s.timesteps) * 2 * hidden, head, head);
   const bool has_f1 = model.weights.f1_audio.enabled;
-  slots.add(b.f1_h_pre, has_f1 ? std::size_t(s.audio_rows) * hidden : 0, setup, head);
-  slots.add(b.f1_m_ref, has_f1 ? std::size_t(s.audio_rows) * hidden : 0, setup, head);
-  slots.add(b.f1_ranges, has_f1 ? std::size_t(s.step_ranges_cap) : 0, setup, head);
+  const bool has_vmlp = model.weights.f1_audio.video_mlp_enabled;
+  const std::size_t f1_audio_rows = has_f1 ? std::size_t(s.audio_rows) : 0;
+  const std::size_t f1_video_rows = has_vmlp ? std::size_t(std::min(s.video_rows, k_video_mlp_chunk)) : 0;
+  slots.add(b.f1_h_pre, (f1_audio_rows + f1_video_rows) * hidden, setup, head);
+  slots.add(b.f1_m_ref, std::max(f1_audio_rows, f1_video_rows) * hidden, setup, head);
+  slots.add(b.f1_ranges, (has_f1 || has_vmlp) ? std::size_t(s.step_ranges_cap) : 0, setup, head);
   slots.add(b.f1_head_adaln, has_f1 ? std::size_t(2) * hidden : 0, setup, head);
   slots.add(b.head_rows, std::max(s.video_floats, s.audio_floats), head, head);
   if (model.weights.head.is_dynamic()) {

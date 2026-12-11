@@ -619,7 +619,8 @@ void handle_legacy_render(serve_detail::ServerCore& s, const httplib::Request& r
 void handle_status(serve_detail::ServerCore& s, httplib::Response& res) {
   const RenderStatus st = s.backend.status ? s.backend.status() : RenderStatus{};
   send_json(res, 200, {{"ok", true}, {"busy", st.busy}, {"stage", st.stage}, {"step", st.step}, {"steps", st.steps},
-                       {"block", st.block}, {"blocks", st.blocks}, {"pct", st.pct}});
+                       {"block", st.block}, {"blocks", st.blocks}, {"pct", st.pct},
+                       {"capabilities", {{"pih3_f1_audio", true}, {"pih3_video_mlp", true}, {"dwd_rgb_fold", true}}}});
 }
 
 void handle_cancel(serve_detail::ServerCore& s, httplib::Response& res) {

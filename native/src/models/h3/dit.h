@@ -12,6 +12,7 @@
 #include "models/common/sampler.h"
 #include "models/h3/config.h"
 #include "models/h3/spectral_trace.h"
+#include "models/h3/dwd_rgb_fold.h"
 #include "models/h3/step_head.h"
 #include "plan/plan.h"
 
@@ -59,6 +60,8 @@ struct Request {
   layout::Layout layout_uncond;
   float cfg_scale = 0.f;
   std::filesystem::path dwd_adapter;
+  DwdRgbFold dwd_rgb_fold;
+  bool enable_video_mlp = false;
   float keyframe_until = 0.f;
   layout::Layout layout_no_kf;
   layout::Layout layout_uncond_no_kf;
@@ -136,6 +139,7 @@ struct F1AudioWeights {
   static constexpr int k_first_block = 46;
   static constexpr int k_block_count = 4;
   bool enabled = false;
+  bool video_mlp_enabled = false;
   const __nv_bfloat16* head_adaln = nullptr;
   const float* head_adaln_bias = nullptr;
   const __nv_bfloat16* audio_out_w = nullptr;
@@ -175,9 +179,16 @@ struct Weights {
 };
 
 inline constexpr float k_f1_gate_sigma = 0.92f + 1e-6f;
+inline constexpr float k_video_mlp_gate_sigma = 0.70f + 1e-4f;
+inline constexpr float k_video_mlp_mix = 0.5f;
+inline constexpr int k_video_mlp_chunk = 4096;
 
 inline bool f1_audio_active(const Weights& w, int audio_t, float sigma) noexcept {
   return w.f1_audio.enabled && audio_t > 0 && sigma <= k_f1_gate_sigma;
+}
+
+inline bool video_mlp_active(const Weights& w, bool requested, float sigma) noexcept {
+  return requested && w.f1_audio.video_mlp_enabled && sigma <= k_video_mlp_gate_sigma;
 }
 
 struct Latents {
@@ -295,6 +306,7 @@ struct W4A4LoadOptions {
   std::filesystem::path spill_dir;
   std::filesystem::path f1_audio_donor;
   bool enable_f1_audio = false;
+  bool enable_video_mlp = false;
   std::size_t vram_budget = 0;
   bool nvfp4_hadamard = false;
   CalibrateProgress on_calibrate;
@@ -339,6 +351,7 @@ struct Modulation {
   int video_t = 0, audio_t = 0;
   bool use_row_mod = false;
   bool f1_audio = false;
+  bool video_mlp = false;
 };
 float diff_threshold_for_step(const Request& request, int step, bool for_output = false) noexcept;
 Modulation assign_modulation(const Request& request, float sigma, float diff_threshold = -1.f);

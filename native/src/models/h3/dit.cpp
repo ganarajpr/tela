@@ -444,29 +444,29 @@ void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& requ
   }
 }
 
-struct F1Audio {
+struct F1Span {
   int begin = 0, rows = 0;
   nn::Mlp mlp;
 };
 
-std::optional<F1Audio> find_f1_audio(const Model& model, const Modulation& mod, const plan::Position& at,
-                                     const layout::Layout* layout, int n, int swiglu_chunk) {
-  if (!mod.f1_audio || !F1AudioWeights::covers(at.block) || layout == nullptr) return std::nullopt;
-  const auto audio = std::find_if(layout->segments.begin(), layout->segments.end(),
-                                  [](const layout::Segment& segment) { return segment.kind == layout::Kind::audio; });
-  if (audio == layout->segments.end() || audio->end <= audio->begin) return std::nullopt;
-  const int rows = audio->end - audio->begin;
-  const int begin = layout->engine_row[audio->begin];
+std::optional<F1Span> find_f1_span(const Model& model, const plan::Position& at, const layout::Layout* layout,
+                                   layout::Kind kind, int n, int swiglu_chunk) {
+  if (!F1AudioWeights::covers(at.block) || layout == nullptr) return std::nullopt;
+  const auto seg = std::find_if(layout->segments.begin(), layout->segments.end(),
+                                [kind](const layout::Segment& segment) { return segment.kind == kind; });
+  if (seg == layout->segments.end() || seg->end <= seg->begin) return std::nullopt;
+  const int rows = seg->end - seg->begin;
+  const int begin = layout->engine_row[seg->begin];
   if (begin < 0 || begin + rows > n) return std::nullopt;
   for (int r = 1; r < rows; ++r)
-    if (layout->engine_row[audio->begin + r] != begin + r) return std::nullopt;
+    if (layout->engine_row[seg->begin + r] != begin + r) return std::nullopt;
   const F1AudioWeights& f1 = model.weights.f1_audio;
   const int k = at.block - F1AudioWeights::k_first_block;
   const gpu::Precision& precision = model.profile.precision;
-  return F1Audio{begin, rows, make_mlp(f1.fc1[k], f1.fc2[k], precision.weights, precision.linear, {}, {}, swiglu_chunk)};
+  return F1Span{begin, rows, make_mlp(f1.fc1[k], f1.fc2[k], precision.weights, precision.linear, {}, {}, swiglu_chunk)};
 }
 
-nn::Tensor<__nv_bfloat16> run_f1_ref_mlp(const Buffers& b, const F1Audio& f1, const nn::AdaNorm& norm2,
+nn::Tensor<__nv_bfloat16> run_f1_ref_mlp(const Buffers& b, const F1Span& f1, const nn::AdaNorm& norm2,
                                          nn::Tensor<__nv_bfloat16> h_in, cudaStream_t stream) {
   if (b.f1_h_pre == nullptr || b.f1_m_ref == nullptr || (norm2.ranges != nullptr && b.f1_ranges == nullptr))
     throw std::logic_error("f1_audio: scratch buffers not prepared");
@@ -1083,25 +1083,57 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                                  .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
     perf::Range nvtx_lin("linear");
     nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream, block_tap, true);
-    const std::optional<F1Audio> f1 = find_f1_audio(model, mod, at, h3_layout, n, b.swiglu_chunk);
+    const std::optional<F1Span> f1 = mod.f1_audio ? find_f1_span(model, at, h3_layout, layout::Kind::audio, n, b.swiglu_chunk) : std::nullopt;
+    const std::optional<F1Span> vmlp = mod.video_mlp ? find_f1_span(model, at, h3_layout, layout::Kind::video, n, b.swiglu_chunk) : std::nullopt;
+    const auto for_video_chunks = [&](auto&& fn) {
+      for (int c0 = 0; c0 < vmlp->rows; c0 += k_video_mlp_chunk)
+        fn(F1Span{vmlp->begin + c0, std::min(k_video_mlp_chunk, vmlp->rows - c0), vmlp->mlp});
+    };
     if (fuse_gate) {
       const nn::Tensor<__nv_bfloat16> h_pre{b.f1_h_pre, f1 ? f1->rows : 0, hidden};
       if (f1)
         CUDA_CHECK(cudaMemcpyAsync(h_pre.data, h + std::size_t(f1->begin) * hidden, h_pre.bytes(),
                                    cudaMemcpyDeviceToDevice, stream));
-      mlp.add_to(mc, norm2, mlp_gate, mlp_hooks);
+      const auto adapted_rows = [&](int r0, int r1) {
+        if (r1 <= r0) return;
+        const nn::Gate gate = nn::Gate::ranged(nn::Tensor<__nv_bfloat16>{h, r1, hidden}, table + 5 * hidden, stride,
+                                               ranges, count, r0, row_mod);
+        mlp.add_to(mc, norm2, gate, mlp_hooks);
+      };
+      if (vmlp) {
+        adapted_rows(0, vmlp->begin);
+        for_video_chunks([&](const F1Span& chunk) {
+          const nn::Tensor<__nv_bfloat16> v_pre{b.f1_h_pre + std::size_t(f1 ? f1->rows : 0) * hidden, chunk.rows, hidden};
+          CUDA_CHECK(cudaMemcpyAsync(v_pre.data, h + std::size_t(chunk.begin) * hidden, v_pre.bytes(),
+                                     cudaMemcpyDeviceToDevice, stream));
+          adapted_rows(chunk.begin, chunk.begin + chunk.rows);
+          const nn::Tensor<__nv_bfloat16> m_ref = run_f1_ref_mlp(b, chunk, norm2, v_pre, stream);
+          embed::f1_blend_mlp(h, v_pre.data, m_ref.data, chunk.begin, chunk.rows, table + 5 * hidden, stride, ranges,
+                              count, row_mod, k_video_mlp_mix, k_video_mlp_mix, stream);
+        });
+        adapted_rows(vmlp->begin + vmlp->rows, n);
+      } else {
+        mlp.add_to(mc, norm2, mlp_gate, mlp_hooks);
+      }
       if (f1) {
         const nn::Tensor<__nv_bfloat16> m_ref = run_f1_ref_mlp(b, *f1, norm2, h_pre, stream);
-        embed::f1_blend_audio_mlp(h, h_pre.data, m_ref.data, f1->begin, f1->rows, table + 5 * hidden, stride, ranges,
-                                  count, row_mod, stream);
+        embed::f1_blend_mlp(h, h_pre.data, m_ref.data, f1->begin, f1->rows, table + 5 * hidden, stride, ranges,
+                            count, row_mod, embed::k_f1_audio_pi_weight, embed::k_f1_audio_ref_weight, stream);
       }
     } else {
       mlp.forward(mc, norm2, h_t, y_t, mlp_hooks);
       if (f1) {
         const nn::Tensor<__nv_bfloat16> h_audio{h + std::size_t(f1->begin) * hidden, f1->rows, hidden};
         const nn::Tensor<__nv_bfloat16> m_ref = run_f1_ref_mlp(b, *f1, norm2, h_audio, stream);
-        embed::blend_bf16(y_t.row(f1->begin), m_ref.data, m_ref.numel(), -0.15f, 1.15f, stream);
+        embed::blend_bf16(y_t.row(f1->begin), m_ref.data, m_ref.numel(), embed::k_f1_audio_pi_weight,
+                          embed::k_f1_audio_ref_weight, stream);
       }
+      if (vmlp)
+        for_video_chunks([&](const F1Span& chunk) {
+          const nn::Tensor<__nv_bfloat16> h_chunk{h + std::size_t(chunk.begin) * hidden, chunk.rows, hidden};
+          const nn::Tensor<__nv_bfloat16> m_ref = run_f1_ref_mlp(b, chunk, norm2, h_chunk, stream);
+          embed::blend_bf16(y_t.row(chunk.begin), m_ref.data, m_ref.numel(), k_video_mlp_mix, k_video_mlp_mix, stream);
+        });
       nn::add_gated(mc, mlp_gate, y_t);
     }
     g23.release();
@@ -1246,6 +1278,7 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
   const StepView view = view_override ? *view_override : step_view(request, step);
   Modulation mod = assign_modulation(request, view, diff_threshold_for_step(request, step));
   mod.f1_audio = f1_audio_active(w, request.audio_t, view.sigmas.audio);
+  mod.video_mlp = video_mlp_active(w, request.enable_video_mlp, view.sigmas.video);
   embed_layout_inputs(w, b, request, view, x_in, stream);
   run_dit_blocks(model, request, view, step, mod, attention, stream);
   capture_head_outputs(w, b, request, step, view, mod, x_in, denoised, capture, stream);

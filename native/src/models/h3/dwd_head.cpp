@@ -398,7 +398,7 @@ struct SolH3DWDHead::Impl {
   }
 
   void project_rgb(nn::Ctx& c, const DwdGeometry& geo, nn::Tensor<const __nv_bfloat16> x,
-                   DwdOutput* out) const {
+                   const DwdRgbFold& fold, DwdOutput* out) const {
     auto phase = c.scope();
     const int hw = geo.h * geo.w;
     const int out_h = geo.h * k_patch, out_w = geo.w * k_patch;
@@ -418,7 +418,7 @@ struct SolH3DWDHead::Impl {
       {
         auto ps = c.scope();
         auto proj = first_proj_out(c, x_norm.slice(0, hw));
-        if (!c.is_measuring()) dwd::unpatchify_rgb(proj.data, 1, geo.h, geo.w, k_first_t, d_rgb, c.stream);
+        if (!c.is_measuring()) dwd::unpatchify_rgb(proj.data, 1, geo.h, geo.w, k_first_t, d_rgb, fold, c.stream);
       }
 
       int block_frames = k_first_t;
@@ -427,7 +427,7 @@ struct SolH3DWDHead::Impl {
         const int rem_f = (n_b - 1) * k_patch_t;
         auto proj = proj_out(c, x_norm.slice(hw, (n_b - 1) * hw));
         if (!c.is_measuring())
-          dwd::unpatchify_rgb(proj.data, n_b - 1, geo.h, geo.w, k_patch_t, d_rgb + frame_bytes, c.stream);
+          dwd::unpatchify_rgb(proj.data, n_b - 1, geo.h, geo.w, k_patch_t, d_rgb + frame_bytes, fold, c.stream);
         block_frames += rem_f;
       }
 
@@ -440,11 +440,11 @@ struct SolH3DWDHead::Impl {
   }
 
   void run_decode(nn::Ctx& c, const DwdGeometry& geo, nn::Tensor<const __nv_bfloat16> video_h,
-                  const float* t_emb, int ph, int pw, DwdOutput* out) const {
+                  const float* t_emb, int ph, int pw, const DwdRgbFold& fold, DwdOutput* out) const {
     auto x = c.alloc<__nv_bfloat16>(geo.total_rows, k_dim);
     run_expand(c, geo, x, video_h, t_emb, ph, pw);
     run_blocks(c, geo, x);
-    project_rgb(c, geo, x, out);
+    project_rgb(c, geo, x, fold, out);
   }
 };
 
@@ -485,7 +485,8 @@ std::unique_ptr<SolH3DWDHead> SolH3DWDHead::load(const std::filesystem::path& pa
 }
 
 DwdOutput SolH3DWDHead::decode(const __nv_bfloat16* video_h, const float* t_emb, int video_t, int video_h_lat,
-                               int video_w_lat, Arena& scratch, cudaStream_t stream) const {
+                               int video_w_lat, Arena& scratch, const DwdRgbFold& fold,
+                               cudaStream_t stream) const {
   if (video_t <= 0 || video_h_lat <= 0 || video_w_lat <= 0 || (video_h_lat % 2) || (video_w_lat % 2))
     throw std::runtime_error("dwd_head: video latent dimensions must be positive with even H, W");
   const int ph = video_h_lat / 2, pw = video_w_lat / 2;
@@ -493,7 +494,7 @@ DwdOutput SolH3DWDHead::decode(const __nv_bfloat16* video_h, const float* t_emb,
   const nn::Tensor<const __nv_bfloat16> video_view{video_h, video_t * ph * pw, k_dit_hidden};
 
   nn::Ctx measure_ctx = nn::Ctx::measure();
-  impl_->run_decode(measure_ctx, geo, video_view, t_emb, ph, pw, nullptr);
+  impl_->run_decode(measure_ctx, geo, video_view, t_emb, ph, pw, fold, nullptr);
   if (scratch.capacity() < measure_ctx.total_bytes()) scratch.resize(measure_ctx.total_bytes());
 
   const int out_h = geo.h * k_patch, out_w = geo.w * k_patch;
@@ -505,7 +506,7 @@ DwdOutput SolH3DWDHead::decode(const __nv_bfloat16* video_h, const float* t_emb,
   out.frames.resize(std::size_t(total_frames) * out_h * out_w * 3);
 
   nn::Ctx ctx = nn::Ctx::over(scratch.at(0), scratch.capacity(), stream);
-  impl_->run_decode(ctx, geo, video_view, t_emb, ph, pw, &out);
+  impl_->run_decode(ctx, geo, video_view, t_emb, ph, pw, fold, &out);
   gpu::sync_download(stream);
   return out;
 }

@@ -283,7 +283,8 @@ indexed_attn_kernel(const __nv_bfloat16* __restrict__ q_ring, const __nv_bfloat1
 }
 
 __global__ void unpatchify_rgb_kernel(const __nv_bfloat16* __restrict__ patches, int n_lat, int h, int w, int pt,
-                                      std::uint8_t* __restrict__ rgb_out) {
+                                      std::uint8_t* __restrict__ rgb_out, DwdRgbFold fold,
+                                      bool apply_fold) {
   const int img_h = h * k_patch, img_w = w * k_patch;
   const std::size_t total = std::size_t(n_lat * pt) * img_h * img_w;
   const std::size_t pix = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -294,9 +295,20 @@ __global__ void unpatchify_rgb_kernel(const __nv_bfloat16* __restrict__ patches,
   const std::size_t row = (std::size_t(pf / pt) * h + (py / k_patch)) * w + (px / k_patch);
   const __nv_bfloat16* pr = patches + row * (3 * pt * k_patch * k_patch);
   std::uint8_t* out = rgb_out + pix * 3;
+  float raw[3];
   for (int c = 0; c < 3; ++c) {
     const int col = (((c * pt + (pf % pt)) * k_patch + (py % k_patch)) * k_patch) + (px % k_patch);
-    const float v = fminf(fmaxf(__bfloat162float(pr[col]) * k_color_std[c] + k_color_mean[c], -1.f), 1.f);
+    raw[c] = __bfloat162float(pr[col]) * k_color_std[c] + k_color_mean[c];
+  }
+  if (apply_fold) {
+    float r = raw[0] * 0.5f + 0.5f, g = raw[1] * 0.5f + 0.5f, b = raw[2] * 0.5f + 0.5f;
+    fold_rgb(r, g, b, fold.contrast, fold.lift, fold.sat);
+    const float folded[3] = {r, g, b};
+    for (int c = 0; c < 3; ++c) out[c] = std::uint8_t(min(max(int(rintf(fminf(fmaxf(folded[c], 0.f), 1.f) * 255.f)), 0), 255));
+    return;
+  }
+  for (int c = 0; c < 3; ++c) {
+    const float v = fminf(fmaxf(raw[c], -1.f), 1.f);
     out[c] = std::uint8_t(min(max(int(rintf((v * 0.5f + 0.5f) * 255.f)), 0), 255));
   }
 }
@@ -344,10 +356,11 @@ void indexed_attend(const __nv_bfloat16* q_ring, const __nv_bfloat16* k_ring,
 }
 
 void unpatchify_rgb(const __nv_bfloat16* patches, int n_lat, int h, int w, int pt,
-                    std::uint8_t* rgb_out, cudaStream_t stream) {
+                    std::uint8_t* rgb_out, const DwdRgbFold& fold, cudaStream_t stream) {
   if (n_lat <= 0 || h <= 0 || w <= 0 || pt <= 0) return;
   const std::size_t total = std::size_t(n_lat * pt) * (h * k_patch) * (w * k_patch);
-  unpatchify_rgb_kernel<<<blocks_for(total, 256), 256, 0, stream>>>(patches, n_lat, h, w, pt, rgb_out);
+  unpatchify_rgb_kernel<<<blocks_for(total, 256), 256, 0, stream>>>(patches, n_lat, h, w, pt, rgb_out, fold,
+                                                                 !fold.is_identity());
   CUDA_CHECK(cudaGetLastError());
 }
 

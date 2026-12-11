@@ -369,6 +369,8 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
     s.request.dwd_adapter = opts.is_skip_decode ? std::filesystem::path{} : opts.dwd_adapter;
     s.request.spectral = model::spectral::resolve_config(opts.spectral, opts.models, opts.has_explicit_models);
     model::spectral::check_request(s.request);
+    s.request.dwd_rgb_fold = opts.dwd_rgb_fold;
+    s.request.enable_video_mlp = opts.is_pih3_video_mlp;
     out.pack_ms = since_ms(mark);
     return;
   }
@@ -377,6 +379,8 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
   const std::vector<engine::Prompt> win_prompts = window_prompts(opts, model, codecs, s, stream, out);
   s.wpacked = engine::pack_windows(*src_encoded, s.eff, s.eff_pack, s.wplan, opts.is_window_rope_global, win_prompts);
   s.wpacked.base_request.dwd_adapter = opts.is_skip_decode ? std::filesystem::path{} : opts.dwd_adapter;
+  s.wpacked.base_request.dwd_rgb_fold = opts.dwd_rgb_fold;
+  s.wpacked.base_request.enable_video_mlp = opts.is_pih3_video_mlp;
   const int steps = std::max(1, int(s.wpacked.base_request.sigmas.size()) - 1);
   s.window_schedule = engine::resolve_window_schedule(opts.window_blend, steps, cond.has_guide);
   const std::string blend_label = format_window_blend(opts.window_blend);

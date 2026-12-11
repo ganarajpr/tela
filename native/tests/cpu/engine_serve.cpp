@@ -897,6 +897,9 @@ void test_status_cancel_and_legacy_sidecars() {
   require(sj["ok"] == true && sj["busy"] == true && sj["stage"] == "sample" && sj["step"] == 2 && sj["steps"] == 4 &&
               sj["block"] == 10 && sj["blocks"] == 50 && sj["pct"] == 40,
           "GET /status reports the live render status: " + status->body);
+  require(sj.contains("capabilities") && sj["capabilities"]["pih3_f1_audio"] == true &&
+              sj["capabilities"]["pih3_video_mlp"] == true && sj["capabilities"]["dwd_rgb_fold"] == true,
+          "GET /status advertises pih3_f1_audio, pih3_video_mlp and dwd_rgb_fold capabilities: " + status->body);
   const auto status_post = cli_http.Post("/status", auth, "", "application/json");
   require(status_post && status_post->status == 405 && status_post->get_header_value("Allow") == "GET",
           "POST /status is 405 with Allow: GET");
@@ -973,7 +976,8 @@ void test_latent_handoff_render_fields() {
 
   const nlohmann::json handoff = {{"prompt", "x"}, {"init_latent", latent_in}, {"latent_out", latent_out}, {"skip_decode", true},
                                   {"options", {"window-frames=17", "window-overlap=5", "window-blend=average",
-                                               "knots=0.8,0", "pih3-f1-audio=on", "audio=none"}}};
+                                               "knots=0.8,0", "pih3-f1-audio=on", "pih3-video-mlp=on",
+                                               "dwd-rgb-fold=0.96,0.0,0.96", "audio=none"}}};
   const auto ok = cli_http.Post("/render", auth, handoff.dump(), "application/json");
   require(ok && ok->status == 200, "POST /render accepts a latent-only handoff without 'out': " + (ok ? ok->body : ""));
   const nlohmann::json oj = nlohmann::json::parse(ok->body);
@@ -984,7 +988,8 @@ void test_latent_handoff_render_fields() {
     require(seen.out.empty() && seen.latent_out == latent_out, "the backend sees an empty out and latent_out");
   }
   for (const char* opt : {"init-latent=", "skip-decode=on", "window-frames=17", "window-overlap=5", "window-blend=average",
-                          "knots=0.8,0", "pih3-f1-audio=on", "audio=none"}) {
+                          "knots=0.8,0", "pih3-f1-audio=on", "pih3-video-mlp=on", "dwd-rgb-fold=0.96,0.0,0.96",
+                          "audio=none"}) {
     const std::string want = std::string(opt) == "init-latent=" ? "init-latent=" + latent_in : std::string(opt);
     require(has_option(want), "POST /render passes " + want + " through as an engine option");
   }
