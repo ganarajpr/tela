@@ -1184,9 +1184,15 @@ void grow_spectral(Buffers& b, const Request& request, SpectralRun& sp, int step
   sp.hist_reset = step + 1;
 }
 
-void run_denoise_loop(Model& model, const Request& request, const plan::Settings& attention, bool has_cfg, bool has_dwd,
+void run_denoise_loop(Model& model, const Request& request, const plan::Settings& planned_attention, bool has_cfg, bool has_dwd,
                       CfgState& cfg, Arena& dwd_cap_arena, DwdCapture& dwd_capture, Result& result,
                       const TimerEvents& timer, cudaStream_t stream) {
+  // Spectral coarse stages share the full-resolution workspace. When that layout fell back to dense (no Spark scratch
+  // carved), every stage must stay dense rather than launch Spark into a dense-only workspace.
+  plan::Settings attention = planned_attention;
+  if (request.spectral.active() && attention.variant == plan::Variant::spark &&
+      plan::scratch_bytes(attention, request.layout.plan, heads) == 0)
+    attention.variant = plan::Variant::dense;
   if (has_dwd && has_cfg)
     throw std::runtime_error("dwd_adapter: --dwd-adapter does not support CFG (--cfg > 1.0); use --cfg 1.0 or omit --dwd-adapter");
   Buffers& b = model.buffers;

@@ -763,7 +763,7 @@ struct LevelLayout {
   int rec_warps;
   bool direct_wanted;
 };
-__host__ __device__ constexpr LevelLayout level_layout(int rows, int max_children, bool has_teacher) {
+__host__ __device__ constexpr LevelLayout level_layout(int rows, int max_children, bool has_teacher, bool global_tag = false) {
   std::size_t padded = 1;
   while (padded < std::size_t(rows)) padded *= 2;
   const bool direct_wanted = (max_children > 2);
@@ -793,21 +793,23 @@ __host__ __device__ constexpr LevelLayout level_layout(int rows, int max_childre
   l.cum = at;
   l.ids = l.cum + std::size_t(max_children + 1) * sizeof(int);
   l.tag = l.ids + rows * sizeof(int);
-  l.forced = l.tag + rows;
+  l.forced = global_tag ? l.tag : l.tag + rows;
   l.total = l.forced + (has_teacher ? rows : 0);
   return l;
 }
 
-static_assert(spark_max_node_rows % leaf == 0, "a node holds whole leaves");
-static_assert(level_layout(spark_max_node_rows, fanout, false).total <= spark_smem_ceiling,
-              "spark_max_node_rows overflows the per-block shared-memory opt-in ceiling");
-static_assert(level_layout(max_node_rows, fanout, true).total <= spark_smem_ceiling,
+static_assert(spark_smem_node_rows % leaf == 0 && spark_max_node_rows % leaf == 0, "a node holds whole leaves");
+static_assert(level_layout(spark_smem_node_rows, fanout, false, false).total <= spark_smem_ceiling,
+              "spark_smem_node_rows overflows the per-block shared-memory opt-in ceiling");
+static_assert(level_layout(spark_max_node_rows, fanout, false, true).total <= spark_smem_ceiling,
+              "spark_max_node_rows overflows the per-block shared-memory opt-in ceiling with global tags");
+static_assert(level_layout(max_node_rows, fanout, true, false).total <= spark_smem_ceiling,
               "max_node_rows overflows the per-block shared-memory opt-in ceiling");
 
 template <int Threads>
 __global__ void __launch_bounds__(Threads, Threads == tiny_level_threads ? 3 : 1) level_kernel(const __nv_bfloat16* kp, std::int32_t* perm, const std::int32_t* teacher,
                                                         float* scores, float* margin, int tokens, int leaves, int level,
-                                                        int max_rows, int max_children, Quant quant, int h0) {
+                                                        int max_rows, int max_children, Quant quant, unsigned char* global_tags, int h0) {
   const int h = h0 + blockIdx.y;
   int size = leaves, begin = 0;
   for (int k = 0; k < level; ++k) {
@@ -824,7 +826,7 @@ __global__ void __launch_bounds__(Threads, Threads == tiny_level_threads ? 3 : 1
   const bool is_approx = n > 1024;
   extern __shared__ __align__(16) unsigned char raw[];
   const int threads = blockDim.x;
-  const LevelLayout layout = level_layout(max_rows, max_children, teacher != nullptr);
+  const LevelLayout layout = level_layout(max_rows, max_children, teacher != nullptr, global_tags != nullptr);
   Proxy& p = *reinterpret_cast<Proxy*>(raw);
   Key* keys = reinterpret_cast<Key*>(raw);
   __half* wanted = reinterpret_cast<__half*>(raw + layout.wanted);
@@ -833,7 +835,7 @@ __global__ void __launch_bounds__(Threads, Threads == tiny_level_threads ? 3 : 1
   float* dirs = reinterpret_cast<float*>(raw + layout.dirs);
   int* cum = reinterpret_cast<int*>(raw + layout.cum);
   int* ids = reinterpret_cast<int*>(raw + layout.ids);
-  unsigned char* tag = raw + layout.tag;
+  unsigned char* tag = global_tags ? (global_tags + std::size_t(h) * tokens + std::size_t(begin) * leaf) : (raw + layout.tag);
   unsigned char* forced = teacher ? (raw + layout.forced) : nullptr;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, warps = threads / 32;
   std::int32_t* node_rows = perm + std::size_t(h) * tokens + std::size_t(begin) * leaf;
@@ -993,21 +995,24 @@ void check_call(const Source& src, const Domain& domain) {
 }
 
 void launch_level(const __nv_bfloat16* kp, std::int32_t* perm, const std::int32_t* teacher, float* scores, float* margin, int tokens,
-                  int leaves, int level, const Level& shape, int h0, int g_heads, Quant quant, cudaStream_t stream) {
+                  int leaves, int level, const Level& shape, int h0, int g_heads, Quant quant, unsigned char* tags_pool, cudaStream_t stream) {
   const int rows = shape.max_leaves * leaf;
   const int limit = teacher ? max_node_rows : spark_max_node_rows;
   if (rows > limit) throw std::runtime_error("reblock: a node of " + std::to_string(rows) + " rows at level " + std::to_string(level) + " is over the " + std::to_string(limit) + " the planner sorts");
-  const std::size_t bytes = level_layout(rows, shape.max_children, teacher != nullptr).total;
+  unsigned char* global_tags = (!teacher && rows > spark_smem_node_rows) ? tags_pool : nullptr;
+  if (!teacher && rows > spark_smem_node_rows && !global_tags)
+    throw std::runtime_error("reblock: a node of " + std::to_string(rows) + " rows needs the global tag buffer, which was not carved");
+  const std::size_t bytes = level_layout(rows, shape.max_children, teacher != nullptr, global_tags != nullptr).total;
   const dim3 grid(1u << (4 * level), g_heads);
   if (rows > 512 && teacher) {
     ptx::configure_smem<level_kernel<big_level_threads>>(int(bytes));
-    level_kernel<big_level_threads><<<grid, big_level_threads, bytes, stream>>>(kp, perm, teacher, scores, margin, tokens, leaves, level, rows, shape.max_children, quant, h0);
+    level_kernel<big_level_threads><<<grid, big_level_threads, bytes, stream>>>(kp, perm, teacher, scores, margin, tokens, leaves, level, rows, shape.max_children, quant, global_tags, h0);
   } else if (rows <= 256 && shape.max_children == 2 && !teacher) {
     ptx::configure_smem<level_kernel<tiny_level_threads>>(int(bytes));
-    level_kernel<tiny_level_threads><<<grid, tiny_level_threads, bytes, stream>>>(kp, perm, teacher, scores, margin, tokens, leaves, level, rows, shape.max_children, quant, h0);
+    level_kernel<tiny_level_threads><<<grid, tiny_level_threads, bytes, stream>>>(kp, perm, teacher, scores, margin, tokens, leaves, level, rows, shape.max_children, quant, global_tags, h0);
   } else {
     ptx::configure_smem<level_kernel<small_level_threads>>(int(bytes));
-    level_kernel<small_level_threads><<<grid, small_level_threads, bytes, stream>>>(kp, perm, teacher, scores, margin, tokens, leaves, level, rows, shape.max_children, quant, h0);
+    level_kernel<small_level_threads><<<grid, small_level_threads, bytes, stream>>>(kp, perm, teacher, scores, margin, tokens, leaves, level, rows, shape.max_children, quant, global_tags, h0);
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -1104,7 +1109,7 @@ void run_reblock(const Source& src, const __nv_bfloat16* q_samples, const std::i
   CUDA_CHECK(cudaGetLastError());
 
   for (int level = 1; level < int(levels.size()); ++level)
-    launch_level(kp, key_permutation, teacher, scores, margin, tokens, leaves, level, levels[level], 0, heads, quant, stream);
+    launch_level(kp, key_permutation, teacher, scores, margin, tokens, leaves, level, levels[level], 0, heads, quant, c.tags ? base + c.tags : nullptr, stream);
   if (query_permutation != key_permutation)
     CUDA_CHECK(cudaMemcpyAsync(query_permutation, key_permutation, std::size_t(heads) * tokens * sizeof(std::int32_t), cudaMemcpyDeviceToDevice, stream));
 }
