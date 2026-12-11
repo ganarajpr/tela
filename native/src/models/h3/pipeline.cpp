@@ -18,6 +18,7 @@
 #include "models/h3/adaln_prune.h"
 #include "models/h3/controlnet.h"
 #include "models/h3/dit_graph.h"
+#include "models/h3/dit_spectral.h"
 #include "models/h3/dwd_head.h"
 #include "models/h3/hessian_h3.h"
 #include "models/h3/latent_upscaler.h"
@@ -532,7 +533,8 @@ class H3Pipeline final : public engine::Pipeline {
             .supports_audio = has_audio,
             .supports_controlnet = has_audio,
             .supports_dials = true,
-            .supports_prompt_refs = true};
+            .supports_prompt_refs = true,
+            .supports_spectral_trace = true};
   }
 
   engine::RenderMeta meta() const override {
@@ -654,6 +656,8 @@ class H3Pipeline final : public engine::Pipeline {
       perf::Range nvtx_encode("encode");
       if (s.eff.request) {
         s.request = engine::request::read(s.eff.request);
+        s.request.spectral = options_.spectral;
+        model::coarse::check_request(s.request);
         s.name = parse::utf8_from_path(parse::path_from_utf8(s.eff.request).parent_path().filename());
       } else {
         models::h3::resolve_inputs(options_, model_, s);
@@ -1337,7 +1341,8 @@ const engine::Family& family() {
                                  .supports_audio = has_audio,
                                  .supports_controlnet = has_audio,
                                  .supports_dials = true,
-                                 .supports_prompt_refs = true};
+                                 .supports_prompt_refs = true,
+                                 .supports_spectral_trace = true};
       },
       .options = &model::option_defs,
       .validate = &validate_options,

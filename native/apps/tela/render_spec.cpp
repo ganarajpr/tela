@@ -1083,6 +1083,7 @@ void preflight_validate_options(std::span<const std::string> opts, const engine:
       engine::validate_control(parsed, *eff_spec, true);
       engine::validate_dials(parsed, *eff_spec);
       engine::validate_prompt_refs(parsed, *eff_spec);
+      engine::validate_spectral_trace(parsed, *eff_spec);
     }
     if (target && target->validate) { target->validate(parsed); return; }
     std::exception_ptr first_err;
@@ -1289,7 +1290,8 @@ nlohmann::json scan_diffusion_models(std::span<const parse::ModelRoot> roots, st
                       {"video", e.spec.supports_video},
                       {"audio", e.spec.supports_audio},
                       {"controlnet", e.spec.supports_controlnet},
-                      {"dials", e.spec.supports_dials}}},
+                      {"dials", e.spec.supports_dials},
+                      {"spectral", e.spec.supports_spectral_trace}}},
                     {"default_fps", e.spec.default_fps}});
   }
   return {{"object", "list"}, {"data", std::move(data)}};

@@ -1168,6 +1168,59 @@ void test_controlnet_http_preflight() {
 
   const std::vector<std::string> valid = {"controlnet=union.safetensors:1.0:0.0:1.0", "control=depth.mp4"};
   cli::preflight_validate_options(valid, h3_fam, &tela_video);
+
+  const engine::Family* other_fam = nullptr;
+  for (const engine::Family& f : engine::families())
+    if (std::string_view(f.name) != "h3" && f.validate) { other_fam = &f; break; }
+  require(other_fam != nullptr, "a non-h3 family is registered");
+  const engine::ModelSpec no_spectral{.family = other_fam->name, .supports_spectral_trace = false};
+  const std::vector<std::string> toggled = {"spectral=on", "spectral=off"};
+  cli::preflight_validate_options(toggled, other_fam, &no_spectral);
+  const std::vector<std::string> enabled = {"spectral=on:0.005"};
+  bool threw = false;
+  try {
+    cli::preflight_validate_options(enabled, other_fam, &no_spectral);
+  } catch (const cli::BadRequest& e) {
+    threw = true;
+    require(e.status == 400 && std::string_view(e.what()).find("does not support") != std::string_view::npos,
+            std::string("expected 400 'does not support', got: ") + e.what());
+  }
+  require(threw, "spectral=on on a model without support is rejected upfront");
+}
+
+void test_spectral_http_policy() {
+  const engine::Family* h3_fam = nullptr;
+  for (const engine::Family& f : engine::families())
+    if (std::string_view(f.name) == "h3") { h3_fam = &f; break; }
+  require(h3_fam != nullptr, "h3 family registered");
+
+  const auto in_family = [&](std::string_view key) {
+    for (const engine::OptionDef& def : h3_fam->options())
+      if (def.key == key) return true;
+    return false;
+  };
+  const engine::OptionDef* def = engine::find_option("spectral", nullptr);
+  require(def != nullptr && def->kind == engine::OptionKind::text && def->http == engine::HttpPolicy::allow,
+          "spectral is a text option allowed over HTTP");
+  require(!in_family("spectral"), "spectral lives in the engine table, not the h3 family table");
+  for (const std::string_view key : {"spectral-trace", "spectral-delta", "spectral-min-scale", "spectral-schedule", "spectral-calib"})
+    require(engine::find_option(key, nullptr) == nullptr, "the retired option is gone: " + std::string(key));
+
+  const engine::ModelSpec tela_video{.family = "h3", .supports_video = true, .supports_controlnet = true,
+                                      .supports_spectral_trace = true};
+  const std::vector<std::string> valid = {"spectral=fixed:30x54@0,38x68@1"};
+  cli::preflight_validate_options(valid, h3_fam, &tela_video);
+  for (const char* bad : {"spectral=fixed:garbage", "spectral=fixed:0.65@0,"}) {
+    bool threw = false;
+    try {
+      cli::preflight_validate_options(std::vector<std::string>{bad}, h3_fam, &tela_video);
+    } catch (const cli::BadRequest& e) {
+      threw = true;
+      require(e.status == 400 && std::string_view(e.what()).find("spectral") != std::string_view::npos,
+              std::string("expected 400 naming spectral for ") + bad + ", got: " + e.what());
+    }
+    require(threw, std::string(bad) + " is rejected upfront with HTTP 400");
+  }
 }
 
 void test_extend_media_modifiers() {
@@ -2293,5 +2346,6 @@ int main() {
     test_torture_unlocked_mp4_mux_barrier();
     test_openai_100_parity_images_and_cors();
     test_openai_100_parity_videos_and_remix();
+    test_spectral_http_policy();
   });
 }

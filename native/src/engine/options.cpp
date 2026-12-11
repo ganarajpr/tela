@@ -68,6 +68,33 @@ void apply_dial(Options& opts, std::string_view key, std::string_view value, boo
   else opts.dials.push_back(spec);
 }
 
+void apply_spectral(Options& opts, std::string_view key, std::string_view value) {
+  const std::string_view spec = trim(value);
+  const std::size_t colon = spec.find(':');
+  const std::string head = ascii_lower(spec.substr(0, colon));
+  const std::string_view rest = colon == std::string_view::npos ? std::string_view{} : spec.substr(colon + 1);
+  spectral::Config next;
+  if (head == "on") {
+    next.mode = spectral::Mode::online;
+    if (colon != std::string_view::npos && trim(rest).empty()) fail(key, value, "wanted on[:<delta>[:<min_scale>]]");
+    const std::vector<std::string_view> parts = colon == std::string_view::npos ? std::vector<std::string_view>{} : split(rest, ':');
+    if (parts.size() > 2) fail(key, value, "wanted on[:<delta>[:<min_scale>]]");
+    if (!parts.empty()) next.delta = number<float>(key, value, parts[0]);
+    if (parts.size() > 1) next.min_scale = number<float>(key, value, parts[1]);
+    if (!(next.delta > 0.f && next.delta < 1.f)) fail(key, value, "delta must be in (0, 1)");
+    if (!(next.min_scale == 0.f || (next.min_scale > 0.f && next.min_scale <= 1.f)))
+      fail(key, value, "min_scale must be 0 (auto) or in (0, 1]");
+  } else if (head == "fixed") {
+    next.mode = spectral::Mode::fixed;
+    next.schedule_spec = std::string(trim(rest));
+    if (next.schedule_spec.empty()) fail(key, value, "wanted fixed:<schedule>");
+    spectral::validate_schedule_syntax(next.schedule_spec);
+  } else if (head != "off" || colon != std::string_view::npos) {
+    fail(key, value, "wanted off, on[:<delta>[:<min_scale>]] or fixed:<schedule>");
+  }
+  opts.spectral = std::move(next);
+}
+
 void apply_quant(Options& opts, std::string_view value) {
   const std::size_t eq = value.find('=');
   if (eq == std::string_view::npos || eq == 0 || eq + 1 == value.size() ||
@@ -221,6 +248,7 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
   if (norm == "capture-hessians") { set_path(opts.capture_hessians, norm, value); return true; }
   if (norm == "lora") { apply_lora(opts, norm, value, seen.has_loras); return true; }
   if (norm == "dial") { apply_dial(opts, norm, value, seen.has_dials); return true; }
+  if (norm == "spectral") { apply_spectral(opts, norm, value); return true; }
   if (norm == "format") {
     static constexpr std::pair<std::string_view, linear::Format> k_formats[] = {
         {"int4", linear::Format::int4}, {"int8", linear::Format::int8}, {"nvfp4", linear::Format::nvfp4},
@@ -346,6 +374,7 @@ std::span<const OptionDef> option_defs() noexcept {
       {"capture-hessians", OptionKind::host_path, HttpPolicy::deny},
       {"lora", OptionKind::model_asset, HttpPolicy::deny, OptionRole::none, "loras", true},
       {"dial", OptionKind::model_asset, HttpPolicy::bare_model_id, OptionRole::none, "dials", true, false, true},
+      {"spectral", OptionKind::text, HttpPolicy::allow},
       {"format", OptionKind::text, HttpPolicy::deny},
       {"hadamard", OptionKind::flag, HttpPolicy::deny},
       {"device", OptionKind::integer, HttpPolicy::deny},
@@ -686,6 +715,12 @@ void validate_prompt_refs(const Options& opts, const ModelSpec& spec) {
   if (opts.prompt_refs.empty() || spec.supports_prompt_refs) return;
   const std::string family = (spec.family && *spec.family) ? std::string(spec.family) : std::string("this model");
   throw ValidationError("refs: " + family + " does not support :prompt references", "refs");
+}
+
+void validate_spectral_trace(const Options& opts, const ModelSpec& spec) {
+  if (!opts.spectral.active() || spec.supports_spectral_trace) return;
+  const std::string family = (spec.family && *spec.family) ? std::string(spec.family) : std::string("this model");
+  throw ValidationError("spectral: " + family + " does not support --spectral", "spectral");
 }
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& opts) {
