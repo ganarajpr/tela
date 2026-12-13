@@ -11,6 +11,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace h3::model {
@@ -72,7 +73,6 @@ struct ParseState {
   bool has_loras = false;
   bool has_knots = false;
   bool has_refmods = false;
-  bool has_spectral_schedule = false;
   std::size_t extra_seen = 0;
   std::size_t auto_preset_extra_count = 0;
 };
@@ -258,23 +258,31 @@ void apply_pih3_f1_audio(Options& options, std::string_view key, std::string_vie
   set_path(options.pih3_f1_audio_donor, key, trim(value));
 }
 
-void apply_spectral_trace(Options& options, std::string_view key, std::string_view value, const ParseState& state) {
-  static constexpr std::pair<std::string_view, spectral::Mode> k_modes[] = {
-      {"off", spectral::Mode::off}, {"on", spectral::Mode::online}, {"fixed", spectral::Mode::fixed}};
-  options.spectral.mode = named(key, value, k_modes, ascii_lower(trim(value)));
-  if (options.spectral.mode != spectral::Mode::fixed && !state.has_spectral_schedule) options.spectral.schedule_spec.clear();
-}
-
-void apply_spectral_delta(Options& options, std::string_view key, std::string_view value) {
-  const float delta = number<float>(key, value, value);
-  if (!(delta > 0.f && delta < 1.f)) fail(key, value, "must be in (0, 1)");
-  options.spectral.delta = delta;
-}
-
-void apply_spectral_min_scale(Options& options, std::string_view key, std::string_view value) {
-  const float scale = number<float>(key, value, value);
-  if (!(scale == 0.f || (scale > 0.f && scale <= 1.f))) fail(key, value, "must be 0 (auto) or in (0, 1]");
-  options.spectral.min_scale = scale;
+void apply_spectral(Options& options, std::string_view key, std::string_view value) {
+  const std::string_view spec = trim(value);
+  const std::size_t colon = spec.find(':');
+  const std::string head = ascii_lower(spec.substr(0, colon));
+  const std::string_view rest = colon == std::string_view::npos ? std::string_view{} : spec.substr(colon + 1);
+  spectral::Config next;
+  if (head == "on") {
+    next.mode = spectral::Mode::online;
+    if (colon != std::string_view::npos && trim(rest).empty()) fail(key, value, "wanted on[:<delta>[:<min_scale>]]");
+    const std::vector<std::string_view> parts =
+        colon == std::string_view::npos ? std::vector<std::string_view>{} : split(rest, ':');
+    if (parts.size() > 2) fail(key, value, "wanted on[:<delta>[:<min_scale>]]");
+    if (!parts.empty()) next.delta = number<float>(key, value, parts[0]);
+    if (parts.size() > 1) next.min_scale = number<float>(key, value, parts[1]);
+    if (!(next.delta > 0.f && next.delta < 1.f)) fail(key, value, "delta must be in (0, 1)");
+    if (!(next.min_scale == 0.f || (next.min_scale > 0.f && next.min_scale <= 1.f)))
+      fail(key, value, "min_scale must be 0 (auto) or in (0, 1]");
+  } else if (head == "fixed") {
+    next.mode = spectral::Mode::fixed;
+    next.schedule_spec = std::string(trim(rest));
+    if (next.schedule_spec.empty()) fail(key, value, "wanted fixed:<schedule>");
+  } else if (head != "off" || colon != std::string_view::npos) {
+    fail(key, value, "wanted off, on[:<delta>[:<min_scale>]] or fixed:<schedule>");
+  }
+  options.spectral = std::move(next);
 }
 
 void set_dwd_rgb_fold(Options& options, std::string_view key, std::string_view value) {
@@ -326,18 +334,8 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     set_opt_path(options.save_x0_tail, key, value);
   } else if (key == "context-x0") {
     set_opt_path(options.context_x0, key, value);
-  } else if (key == "spectral-trace") {
-    apply_spectral_trace(options, key, value, state);
-  } else if (key == "spectral-delta") {
-    apply_spectral_delta(options, key, value);
-  } else if (key == "spectral-min-scale") {
-    apply_spectral_min_scale(options, key, value);
-  } else if (key == "spectral-calib") {
-    set_opt_path(options.spectral.calib_path, key, value);
-  } else if (key == "spectral-schedule") {
-    state.has_spectral_schedule = true;
-    options.spectral.schedule_spec = std::string(trim(value));
-    if (options.spectral.schedule_spec.empty()) fail(key, value, "is empty");
+  } else if (key == "spectral") {
+    apply_spectral(options, key, value);
   } else if (key == "pih3-video-mlp") {
     options.is_pih3_video_mlp = toggle(key, ascii_lower(trim(value)));
   } else if (key == "dwd-rgb-fold") {
@@ -528,11 +526,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"pih3-split-b46-lora", K::model_asset, H::bare_model_id, R::none, "loras"},
       {"save-x0-tail", K::host_path, H::deny},
       {"context-x0", K::host_path, H::deny},
-      {"spectral-trace", K::text, H::allow},
-      {"spectral-delta", K::number, H::allow},
-      {"spectral-min-scale", K::number, H::allow},
-      {"spectral-calib", K::host_path, H::deny},
-      {"spectral-schedule", K::text, H::allow},
+      {"spectral", K::text, H::allow},
       {"pih3-video-mlp", K::text, H::allow},
       {"dwd-rgb-fold", K::text, H::allow},
       {"window-frames", K::integer, H::allow},
@@ -688,18 +682,9 @@ engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
 }
 
 void check_spectral(const Options& options) {
-  const spectral::Config& cfg = options.spectral;
-  if (!cfg.active()) {
-    if (!cfg.schedule_spec.empty())
-      throw engine::ValidationError("spectral-schedule: requires --spectral-trace fixed", "spectral-schedule");
-    return;
-  }
-  if (cfg.mode == spectral::Mode::fixed && cfg.schedule_spec.empty())
-    throw engine::ValidationError("spectral-trace: fixed requires --spectral-schedule <spec>", "spectral-schedule");
-  if (cfg.mode != spectral::Mode::fixed && !cfg.schedule_spec.empty())
-    throw engine::ValidationError("spectral-schedule: only valid with --spectral-trace fixed", "spectral-schedule");
+  if (!options.spectral.active()) return;
   const auto conflict = [](const char* flag) {
-    throw engine::ValidationError(std::string("spectral-trace: cannot be combined with --") + flag, flag);
+    throw engine::ValidationError(std::string("spectral: cannot be combined with --") + flag, flag);
   };
   if (options.window_frames > 0) conflict("window-frames");
   if (options.pack.is_remake) conflict("remake");
@@ -708,6 +693,12 @@ void check_spectral(const Options& options) {
   if (!options.mask.empty()) conflict("mask");
   if (options.pack.is_facefix) conflict("facefix");
   if (!options.init_latent.empty()) conflict("init-latent");
+  if (options.pack.keyframe_until > 0.f) conflict("keyframe-until");
+  if (!supports_spectral_trace(options.pack.sampler))
+    throw engine::ValidationError(
+        "spectral: needs a supported single-stage sampler (lcm, euler, piflow, res_multistep or dpmpp_2m), got --sampler " +
+            options.sampler_name,
+        "sampler");
 }
 
 Options parse(const engine::Options& common) {

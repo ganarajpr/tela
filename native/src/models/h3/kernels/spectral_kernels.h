@@ -6,8 +6,8 @@
 
 namespace h3::model::spectral::kernels {
 
-inline constexpr int k_max_spectral_dim = 256;
-inline constexpr int k_max_spectral_rings = 256;
+inline constexpr int k_max_spectral_dim = 512;
+inline constexpr int k_max_spectral_rings = 384;
 inline constexpr int k_max_spectral_slices = 65535;
 
 std::size_t scratch_bytes(int slices, int full_h, int full_w) noexcept;

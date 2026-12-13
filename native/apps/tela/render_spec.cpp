@@ -696,7 +696,7 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
     }
     const bool must_be_string =
         norm == "prompt" || norm == "prompt-neg" || norm == "model" || norm == "out" || norm == "pix-fmt" ||
-        norm == "last-frame-out" || norm == "audio-pcm-out" || norm == "latent-out" ||
+        norm == "last-frame-out" || norm == "audio-pcm-out" || norm == "latent-out" || norm == "spectral" ||
         (def && (def->kind == engine::OptionKind::media_input || def->kind == engine::OptionKind::model_asset ||
                  def->kind == engine::OptionKind::host_path));
     if (must_be_string && !val.is_string()) throw BadRequest("'" + raw_key + "' must be a string", raw_key);

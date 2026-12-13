@@ -1,17 +1,19 @@
 #include "check.h"
 #include "models/h3/spectral_trace.h"
-
-#include <nlohmann/json.hpp>
+#include "models/h3/dit_spectral.h"
+#include "spectral_oracle.h"
 
 #include <algorithm>
 #include <cmath>
-#include <fstream>
-#include <limits>
 #include <random>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 using namespace h3::model::spectral;
+using h3::model::Sampler;
+namespace model = h3::model;
 
 namespace {
 
@@ -40,14 +42,8 @@ void require_throw(auto&& call, const std::string& part, const std::string& what
 }
 
 void test_noise_floor() {
-  for (const double delta : {0.001, 0.01, 0.05}) {
-    for (double power = 1e-6; power <= 1.0; power *= 3.0) {
-      if (power >= delta) break;
-      const double t = transition_time(power, delta);
-      check::require(t > 0.0 && t < 1.0, "transition time lies in (0,1)");
-      require_near(noise_floor(t, delta) / power, 1.0, 1e-6, "F(T(P))/P");
-    }
-  }
+  require_near(noise_floor(0.8, 0.01), 0.1414, 1e-4, "floor at t=0.8");
+  require_near(noise_floor(0.9231, 0.01), 0.803, 1e-3, "floor at t=0.9231");
   check::require(noise_floor(0.0, 0.01) == 0.0 && noise_floor(-0.5, 0.01) == 0.0, "floor is 0 at t<=0");
   check::require(std::isinf(noise_floor(1.0, 0.01)) && std::isinf(noise_floor(1.5, 0.01)), "floor is inf at t>=1");
   check::require(noise_floor(0.3, 0.01) < noise_floor(0.6, 0.01), "floor grows with t");
@@ -69,8 +65,8 @@ void test_dct() {
     const std::size_t count = std::size_t(h) * w * 3;
     const std::vector<float> x = gaussian(rng, count);
     std::vector<float> freq(count), back(count);
-    dct2d_ortho_cpu(x.data(), freq.data(), 3, h, w);
-    idct2d_ortho_cpu(freq.data(), back.data(), 3, h, w);
+    oracle::dct2d_ortho(x.data(), freq.data(), 3, h, w);
+    oracle::idct2d_ortho(freq.data(), back.data(), 3, h, w);
     check::require(check::rel_l2(back, x) < 1e-5, "dct round trip " + std::to_string(h) + "x" + std::to_string(w));
     require_near(mean_square(freq) / mean_square(x), 1.0, 1e-5, "Parseval");
   }
@@ -81,13 +77,13 @@ void test_expand_pure_noise() {
   const int slices = 16, full_h = 64, full_w = 112, h0 = 30, w0 = 54, h1 = 46, w1 = 80;
   const std::vector<float> noise = gaussian(rng, std::size_t(slices) * full_h * full_w);
   std::vector<float> eps_dct(noise.size()), coarse(std::size_t(slices) * h0 * w0), next(std::size_t(slices) * h1 * w1);
-  init_coarse_cpu(noise.data(), eps_dct.data(), coarse.data(), slices, full_h, full_w, h0, w0);
+  oracle::init_coarse(noise.data(), eps_dct.data(), coarse.data(), slices, full_h, full_w, h0, w0);
   require_near(mean_square(coarse), 1.0, 0.06, "coarse noise variance");
-  expand_and_align_cpu(coarse.data(), eps_dct.data(), next.data(), slices, full_h, full_w, h0, w0, h1, w1, 1.0f);
+  oracle::expand_and_align(coarse.data(), eps_dct.data(), next.data(), slices, full_h, full_w, h0, w0, h1, w1, 1.0f);
   require_near(mean_square(next), 1.0, 0.06, "expanded noise variance");
   std::vector<float> freq_cur(coarse.size()), freq_next(next.size());
-  dct2d_ortho_cpu(coarse.data(), freq_cur.data(), slices, h0, w0);
-  dct2d_ortho_cpu(next.data(), freq_next.data(), slices, h1, w1);
+  oracle::dct2d_ortho(coarse.data(), freq_cur.data(), slices, h0, w0);
+  oracle::dct2d_ortho(next.data(), freq_next.data(), slices, h1, w1);
   double worst = 0.0;
   for (int s = 0; s < slices; ++s)
     for (int y = 0; y < h0; ++y)
@@ -102,7 +98,7 @@ void test_expand_signal() {
   const double t = 0.6;
   const std::vector<float> noise = gaussian(rng, std::size_t(slices) * full_h * full_w);
   std::vector<float> eps_dct(noise.size()), eps_cur(std::size_t(slices) * h0 * w0);
-  init_coarse_cpu(noise.data(), eps_dct.data(), eps_cur.data(), slices, full_h, full_w, h0, w0);
+  oracle::init_coarse(noise.data(), eps_dct.data(), eps_cur.data(), slices, full_h, full_w, h0, w0);
   std::vector<float> x0_freq_cur(eps_cur.size(), 0.f), x0_freq_next(std::size_t(slices) * h1 * w1, 0.f);
   const std::vector<float> low = gaussian(rng, std::size_t(slices) * 6 * 8, 4.0);
   for (int s = 0; s < slices; ++s)
@@ -113,16 +109,16 @@ void test_expand_signal() {
         x0_freq_next[(std::size_t(s) * h1 + y) * w1 + x] = v;
       }
   std::vector<float> x0_cur(eps_cur.size()), x0_next(x0_freq_next.size()), x_cur(eps_cur.size());
-  idct2d_ortho_cpu(x0_freq_cur.data(), x0_cur.data(), slices, h0, w0);
-  idct2d_ortho_cpu(x0_freq_next.data(), x0_next.data(), slices, h1, w1);
+  oracle::idct2d_ortho(x0_freq_cur.data(), x0_cur.data(), slices, h0, w0);
+  oracle::idct2d_ortho(x0_freq_next.data(), x0_next.data(), slices, h1, w1);
   for (std::size_t i = 0; i < x_cur.size(); ++i) x_cur[i] = float((1.0 - t) * x0_cur[i] + t * eps_cur[i]);
   std::vector<float> got(x0_next.size()), eps_freq_next(x0_next.size(), 0.f), eps_next(x0_next.size());
-  expand_and_align_cpu(x_cur.data(), eps_dct.data(), got.data(), slices, full_h, full_w, h0, w0, h1, w1, float(t));
+  oracle::expand_and_align(x_cur.data(), eps_dct.data(), got.data(), slices, full_h, full_w, h0, w0, h1, w1, float(t));
   for (int s = 0; s < slices; ++s)
     for (int y = 0; y < h1; ++y)
       for (int x = 0; x < w1; ++x)
         eps_freq_next[(std::size_t(s) * h1 + y) * w1 + x] = eps_dct[(std::size_t(s) * full_h + y) * full_w + x];
-  idct2d_ortho_cpu(eps_freq_next.data(), eps_next.data(), slices, h1, w1);
+  oracle::idct2d_ortho(eps_freq_next.data(), eps_next.data(), slices, h1, w1);
   const double r = effective_ratio(h0, w0, h1, w1), tilde = align_timestep(float(t), r);
   std::vector<float> want(got.size());
   for (std::size_t i = 0; i < want.size(); ++i) want[i] = float((1.0 - tilde) * r * x0_next[i] + tilde * eps_next[i]);
@@ -134,7 +130,7 @@ void test_ring_stats() {
   const int slices = 64, h = 32, w = 32;
   const std::size_t count = std::size_t(slices) * h * w;
   const std::vector<float> noise = gaussian(rng, count);
-  const RingStats white = ring_stats_cpu(noise.data(), noise.data(), slices, h, w);
+  const RingStats white = oracle::ring_stats(noise.data(), noise.data(), slices, h, w);
   check::require(white.counts.size() == white.cross_re.size() && white.counts.size() == white.x0_power.size(), "ring vectors share a size");
   int total = 0;
   for (std::size_t ring = 0; ring < white.counts.size(); ++ring) {
@@ -152,8 +148,8 @@ void test_ring_stats() {
     x_t[i] = float((1.0 - t) * x0[i] + t * eps[i]);
     clean[i] = float((1.0 - t) * x0[i]);
   }
-  const RingStats mixed = ring_stats_cpu(x_t.data(), x0.data(), slices, h, w);
-  const RingStats exact = ring_stats_cpu(clean.data(), x0.data(), slices, h, w);
+  const RingStats mixed = oracle::ring_stats(x_t.data(), x0.data(), slices, h, w);
+  const RingStats exact = oracle::ring_stats(clean.data(), x0.data(), slices, h, w);
   for (std::size_t ring = 0; ring < mixed.counts.size(); ++ring) {
     require_near(exact.cross_re[ring] / (1.0 - t), exact.x0_power[ring], 1e-6 * exact.x0_power[ring], "noise-free C_w == x0 power");
     const double n = double(mixed.counts[ring]) * slices;
@@ -162,127 +158,141 @@ void test_ring_stats() {
   }
 }
 
-Calib markov_calib() {
-  Calib calib;
-  calib.full_h = 64;
-  calib.full_w = 112;
-  calib.full_side = 64;
-  calib.delta_step = 2;
-  for (int w = 0; w <= 32; ++w) {
-    calib.m_omega.push_back(2.0 - 0.35 * w);
-    calib.sigma_omega.push_back(1.0);
-    calib.ell.push_back(8.0);
-  }
-  SideCalib side;
-  side.side = 16;
-  for (int w = 0; w <= 8; ++w) side.w_rings.push_back(w);
-  const std::size_t n = side.w_rings.size();
-  side.a.assign(n, 0.0);
-  side.lambda.assign(n, 1.0);
-  side.r_cov.assign(n * n, 0.0);
-  for (std::size_t i = 0; i < n; ++i) side.r_cov[i * n + i] = 0.01;
-  calib.sides.push_back(side);
-  return calib;
+model::Request valid_request() {
+  model::Request request;
+  request.spectral.mode = Mode::fixed;
+  request.spectral.schedule_spec = "30x54@0,64x112@2";
+  request.sampler = model::Sampler::euler;
+  request.sigmas = {1.f, 0.75f, 0.5f, 0.25f, 0.f};
+  request.video_t = 4;
+  request.video_h = 64;
+  request.video_w = 112;
+  return request;
 }
 
-RingStats markov_stats(const Calib& calib, double t, double log_scale) {
+RingStats law_stats(int full_side, double t, double p1, double s_area, bool alternate_sign) {
   RingStats stats;
-  for (int w = 0; w <= 8; ++w) {
-    const double power = std::exp(calib.m_omega[w] + log_scale);
-    stats.x0_power.push_back(power);
-    stats.cross_re.push_back(power * (1.0 - t));
-    stats.counts.push_back(8 * std::max(w, 1));
+  const int rings = full_side / 2 + 2;
+  for (int w = 0; w < rings; ++w) {
+    const double u = double(w) / (0.5 * full_side);
+    const double power = w == 0 ? 0.0 : p1 * std::pow(u, -k_prior_alpha);
+    const double wobble = alternate_sign ? (w % 2 == 0 ? 1.5 : -1.5) : 0.0;
+    stats.x0_power.push_back(power * s_area);
+    stats.cross_re.push_back(power * (1.0 - t) * s_area * (1.0 + wobble));
+    stats.counts.push_back(w == 0 ? 0 : 16);
   }
   return stats;
 }
 
+void test_nyquist_power() {
+  const double k_area = (46.0 * 80.0) / (72.0 * 128.0);
+  const double prior_mu = std::log(k_prior_p1);
+  const PowerEstimate none = estimate_nyquist_power(nullptr, 0.5, 46, 80, 72, 128, 48, 4);
+  check::require(none.valid && none.mu == prior_mu && none.eta == 0.5 && none.mode == k_prior_p1, "null stats return the prior");
+  const RingStats stats = law_stats(72, 0.5, 0.3, k_area, false);
+  const PowerEstimate hot_t = estimate_nyquist_power(&stats, 0.95, 46, 80, 72, 128, 48, 4);
+  check::require(hot_t.mode == k_prior_p1, "t_cur above 0.90 ignores the statistics");
+  check::require(estimate_nyquist_power(&stats, 0.0, 46, 80, 72, 128, 48, 4).mode == k_prior_p1, "t_cur<=0 returns the prior");
+  const RingStats empty;
+  check::require(estimate_nyquist_power(&empty, 0.5, 46, 80, 72, 128, 48, 4).mode == k_prior_p1, "empty stats return the prior");
+
+  const PowerEstimate mid = estimate_nyquist_power(&stats, 0.5, 46, 80, 72, 128, 48, 4);
+  const RingStats strong = law_stats(72, 0.5, 0.4, k_area, false), weak = law_stats(72, 0.5, 0.2, k_area, false);
+  const PowerEstimate up = estimate_nyquist_power(&strong, 0.5, 46, 80, 72, 128, 48, 4);
+  const PowerEstimate down = estimate_nyquist_power(&weak, 0.5, 46, 80, 72, 128, 48, 4);
+  check::require(mid.valid && mid.mode > k_prior_p1 && mid.mode < 0.3, "observation pulls the prior toward 0.3 and no further");
+  check::require(up.mode > mid.mode && mid.mode > down.mode && down.mode > k_prior_p1, "mode is monotone in the observed power");
+  check::require(mid.eta > 0.0 && mid.eta < 0.5, "observation tightens the posterior");
+  const RingStats huge = law_stats(72, 0.5, 40.0, k_area, false), tiny = law_stats(72, 0.5, 1e-4, k_area, false);
+  check::require(estimate_nyquist_power(&huge, 0.5, 46, 80, 72, 128, 48, 4).mode == 0.60, "mode is clamped above");
+  check::require(estimate_nyquist_power(&tiny, 0.5, 46, 80, 72, 128, 48, 4).mode == 0.05, "mode is clamped below");
+
+  const RingStats quarter = law_stats(72, 0.5, 0.3, 0.25, false);
+  const PowerEstimate from_quarter = estimate_nyquist_power(&quarter, 0.5, 36, 64, 72, 128, 48, 4);
+  check::require(from_quarter.mode > 0.25 && from_quarter.mode < 0.3,
+                 "a 0.25x-area coarse plane recovers P1 instead of underestimating it 4x in area");
+  const RingStats wobbly = law_stats(72, 0.5, 0.3, k_area, true);
+  require_near(estimate_nyquist_power(&wobbly, 0.5, 46, 80, 72, 128, 48, 4).mu, mid.mu, 1e-9,
+               "rings with negative cross power stay in the average (no truncation bias)");
+  RingStats all_negative = stats;
+  for (double& c : all_negative.cross_re) c = -std::abs(c);
+  check::require(estimate_nyquist_power(&all_negative, 0.5, 46, 80, 72, 128, 48, 4).mode == k_prior_p1,
+                 "a non-positive average falls back to the prior");
+}
+
+GrowthDecision decide(const RingStats* stats, double t_cur, double t_end, int cur_h, int cur_w, int full_h, int full_w) {
+  return choose_next_size(stats, t_cur, t_end, 0.01, cur_h, cur_w, full_h, full_w, 48, 4);
+}
+
 void test_growth() {
-  const Calib calib = markov_calib();
-  const double t_cur = 0.5, t_next = 0.4, delta = 0.01;
-  const RingStats high = markov_stats(calib, t_cur, 1.5), low = markov_stats(calib, t_cur, -1.5);
-  const PowerEstimate est_high = estimate_ring_power(calib, high, t_cur, 16, 20, 4, 3);
-  const PowerEstimate est_low = estimate_ring_power(calib, low, t_cur, 16, 20, 4, 3);
-  check::require(est_high.valid && est_low.valid, "estimates are valid");
-  check::require(est_high.mode > est_low.mode * 4.0, "high-power sample has a higher mode");
-  check::require(est_high.eta > 0.0 && est_high.eta < 1.0, "posterior std is finite and small");
-  check::require(!estimate_ring_power(calib, high, t_cur, 99, 20, 4, 3).valid, "unknown side is invalid");
-  check::require(!estimate_ring_power(calib, high, 1.0, 16, 20, 4, 3).valid, "t=1 is invalid");
-  check::require(!estimate_ring_power(calib, high, t_cur, 16, 400, 4, 3).valid, "target ring out of range is invalid");
-  check::require(!estimate_ring_power(calib, RingStats{}, t_cur, 16, 20, 4, 3).valid, "empty stats are invalid");
-
-  const GrowthDecision g_high = choose_next_size(calib, high, t_cur, t_next, delta, 16, 28, 64, 112, 4, 3, false);
-  const GrowthDecision g_low = choose_next_size(calib, low, t_cur, t_next, delta, 16, 28, 64, 112, 4, 3, false);
-  check::require(g_high.grow, "high-power sample grows");
-  check::require(g_high.next_side > g_low.next_side, "high-power sample grows further than low-power sample");
-  check::require(g_high.next_h >= 16 && g_high.next_w >= 28 && g_low.next_h >= 16 && g_low.next_w >= 28, "growth is monotonic");
-  require_near(g_high.floor_val, noise_floor(t_next, delta), 1e-15, "decision carries the floor");
-
-  const GrowthDecision forced = choose_next_size(calib, low, t_cur, t_next, delta, 16, 28, 64, 112, 4, 3, true);
-  check::require(forced.next_h == 64 && forced.next_w == 112 && forced.next_side == 64 && forced.grow, "force_full goes to full");
-  const GrowthDecision last = choose_next_size(calib, low, t_cur, 0.0, delta, 16, 28, 64, 112, 4, 3, false);
-  check::require(last.next_h == 64 && last.next_w == 112 && last.grow, "t_next<=0 goes to full");
-  const GrowthDecision at_full = choose_next_size(calib, low, t_cur, 0.0, delta, 64, 112, 64, 112, 4, 3, true);
-  check::require(!at_full.grow, "already full does not grow");
-
-  const auto prior_mode = [&](int ring) { return std::exp(calib.m_omega[ring] - calib.sigma_omega[ring] * calib.sigma_omega[ring]); };
-  const double t_hi = 0.97, t_lo = 0.8;
-  check::require(prior_mode(16 / 2) < noise_floor(t_hi, delta), "setup: the prior is below the floor at t_next=0.97");
-  const GrowthDecision pure_noise_hi = choose_next_size(calib, high, 1.0, t_hi, delta, 16, 28, 64, 112, 4, 3, false);
-  check::require(!pure_noise_hi.grow && pure_noise_hi.next_h == 16 && pure_noise_hi.next_w == 28,
-                 "t_cur=1 with a high t_next stays at the current size");
-  check::require(prior_mode(16 / 2) >= noise_floor(t_lo, delta) && prior_mode(18 / 2) < noise_floor(t_lo, delta),
-                 "setup: the prior crosses the floor at side 18 for t_next=0.8");
-  const GrowthDecision pure_noise_lo = choose_next_size(calib, high, 1.0, t_lo, delta, 16, 28, 64, 112, 4, 3, false);
-  check::require(pure_noise_lo.grow && pure_noise_lo.next_side == 18 && pure_noise_lo.next_side < 64,
-                 "t_cur=1 with a lower t_next grows to the intermediate side the prior picks");
-  const GrowthDecision empty_stats = choose_next_size(calib, RingStats{}, 0.95, 0.90, delta, 16, 28, 64, 112, 4, 3, false);
-  check::require(!empty_stats.grow && empty_stats.next_side == 16, "empty stats fall back to the prior, not to full");
-  require_near(empty_stats.nyquist_power, prior_mode(16 / 2), 1e-12, "empty stats report the prior mode");
+  const GrowthDecision last = decide(nullptr, 0.3, 0.0, 30, 52, 46, 80);
+  check::require(last.next_h == 46 && last.next_w == 80 && last.grow, "t_end<=0 goes to full");
+  check::require(!decide(nullptr, 0.3, 0.0, 46, 80, 46, 80).grow, "already full does not grow");
+  const GrowthDecision early = decide(nullptr, 0.9730, 0.9231, 30, 52, 46, 80);
+  check::require(!early.grow && early.next_h == 30 && early.next_w == 52, "a high t_end keeps the current size");
+  require_near(early.floor_val, noise_floor(0.9231, 0.01), 1e-15, "the decision carries the floor");
+  const GrowthDecision late = decide(nullptr, 0.9231, 0.8, 30, 52, 46, 80);
+  check::require(late.grow && late.next_h == 46 && late.next_w == 80, "floor under the prior power jumps to full");
+  const GrowthDecision mid = decide(nullptr, 0.9, 0.86, 30, 52, 72, 128);
+  check::require(mid.grow && mid.next_h > 30 && mid.next_h < 72, "an intermediate floor picks an intermediate size");
+  const GrowthDecision thrash = decide(nullptr, 0.9, 0.9, 30, 52, 46, 80);
+  check::require(!thrash.grow, "a +2 pixel step is not worth a resize");
+  const RingStats strong = law_stats(46, 0.5, 0.6, 1560.0 / 3680.0, false), weak = law_stats(46, 0.5, 0.05, 1560.0 / 3680.0, false);
+  const GrowthDecision grows = decide(&strong, 0.5, 0.7, 30, 52, 46, 80), stays = decide(&weak, 0.5, 0.7, 30, 52, 46, 80);
+  check::require(grows.grow && grows.nyquist_power > stays.nyquist_power, "a high-power scene grows earlier than a low-power scene");
 }
 
-nlohmann::json calib_json() {
-  nlohmann::json root;
-  root["version"] = 1;
-  root["model_tag"] = "test";
-  root["full_h"] = 64;
-  root["full_w"] = 112;
-  root["full_side"] = 64;
-  root["delta_step"] = 2;
-  root["m_omega"] = {1.0, 0.5, 0.0};
-  root["sigma_omega"] = {1.0, 1.0, 1.0};
-  root["ell"] = {4.0, 4.0, 4.0};
-  nlohmann::json big = {{"side", 32}, {"w_rings", {0, 1}}, {"a", {0.1, 0.2}}, {"lambda", {1.0, 1.0}}, {"r_cov", {1.0, 0.0, 0.0, 1.0}}};
-  nlohmann::json small = {{"side", 16}, {"w_rings", {1}}, {"a", {0.3}}, {"lambda", {0.5}}, {"r_cov", {0.25}}};
-  root["sides"] = {big, small};
-  return root;
+model::Request online_request(Sampler sampler, std::vector<float> sigmas, int full_h, int full_w, int frames) {
+  model::Request request = valid_request();
+  request.spectral = Config{.mode = Mode::online};
+  request.sampler = sampler;
+  request.sigmas = std::move(sigmas);
+  request.video_h = full_h, request.video_w = full_w, request.video_t = frames;
+  return request;
 }
 
-void test_calib_io() {
-  const std::string text = calib_json().dump();
-  const Calib calib = Calib::parse_json(text);
-  check::require(calib.model_tag == "test" && calib.full_h == 64 && calib.full_w == 112 && calib.delta_step == 2, "scalar fields");
-  check::require(calib.sides.size() == 2 && calib.sides[0].side == 16 && calib.sides[1].side == 32, "sides are sorted");
-  check::require(calib.find_side(32) && calib.find_side(32)->r_cov.size() == 4 && calib.find_side(16)->lambda[0] == 0.5, "find_side");
-  check::require(!calib.find_side(24) && !calib.find_side(99), "missing side is null");
-  const std::filesystem::path path = std::filesystem::temp_directory_path() / "tela-spectral-calib-test.json";
-  {
-    std::ofstream file(path);
-    file << text;
+std::vector<std::pair<int, int>> trajectory(const model::Request& request) {
+  const RunPlan plan = make_run_plan(request);
+  std::vector<std::pair<int, int>> sizes{initial_size(plan)};
+  for (int step = 0; step + 1 < plan.steps; ++step)
+    sizes.push_back(next_size(plan, step, plan.sigmas[std::size_t(step)], sizes.back().first, sizes.back().second, nullptr));
+  return sizes;
+}
+
+void test_trajectories() {
+  const std::vector<float> lcm6 = {1.0f, 0.9730f, 0.9231f, 0.8000f, 0.5714f, 0.3333f, 0.0f};
+  const std::vector<float> pi4 = {1.0f, 0.9545f, 0.8750f, 0.7000f, 0.0f};
+  for (const auto [full_h, full_w] : {std::pair{46, 80}, std::pair{54, 70}, std::pair{72, 128}, std::pair{222, 296}}) {
+    const std::string tag = std::to_string(full_h) + "x" + std::to_string(full_w);
+    const auto start = size_for_side(int(std::lround(0.65 * std::min(full_h, full_w))), full_h, full_w);
+    const auto lcm = trajectory(online_request(Sampler::lcm, lcm6, full_h, full_w, 4));
+    check::require(lcm.size() == 6 && lcm[0] == start && lcm[1] == start && lcm[2] == std::pair(full_h, full_w),
+                   tag + ": 6-step lcm starts at 0.65 and jumps once to full after step 1");
+    check::require(lcm[3] == lcm[2] && lcm[4] == lcm[2] && lcm[5] == lcm[2], tag + ": 6-step lcm stays full");
+    const auto pi = trajectory(online_request(Sampler::piflow, pi4, full_h, full_w, 4));
+    check::require(pi.size() == 4 && pi[0] == start && pi[1] == start && pi[2] == std::pair(full_h, full_w) && pi[3] == pi[2],
+                   tag + ": 4-step piflow holds 0.65 then jumps once to full");
   }
-  const Calib loaded = Calib::load_json(path);
-  std::filesystem::remove(path);
-  check::require(loaded.m_omega == calib.m_omega && loaded.sides[1].a == calib.sides[1].a, "load round trip");
-  require_throw([&] { Calib::load_json(path); }, path.string(), "missing file");
-  require_throw([] { Calib::parse_json("{not json"); }, "malformed", "bad json");
-  nlohmann::json missing = calib_json();
-  missing.erase("m_omega");
-  require_throw([&] { Calib::parse_json(missing.dump()); }, "m_omega", "missing key");
-  nlohmann::json bad_cov = calib_json();
-  bad_cov["sides"][0]["r_cov"] = {1.0};
-  require_throw([&] { Calib::parse_json(bad_cov.dump()); }, "sizes", "r_cov size");
-  nlohmann::json bad_dim = calib_json();
-  bad_dim["full_h"] = 0;
-  require_throw([&] { Calib::parse_json(bad_dim.dump()); }, "positive", "full dims");
+  check::require(trajectory(online_request(Sampler::euler, {1.f, 0.9f, 0.5f, 0.f}, 222, 296, 1)).front() == size_for_side(144, 222, 296),
+                 "the default still starts at 0.65, not 0.25");
+  model::Request tiny = online_request(Sampler::lcm, {1.f, 0.f}, 46, 80, 4);
+  check::require(trajectory(tiny).front() == std::pair(46, 80), "a single step runs at full size");
+
+  std::vector<float> ramp(31);
+  for (std::size_t i = 0; i < ramp.size(); ++i) ramp[i] = 1.f - float(i) / 30.f;
+  for (const auto [full_h, full_w, frames, min_scale] : {std::tuple{222, 296, 1, 0.25f}, std::tuple{222, 296, 1, 0.f}, std::tuple{72, 128, 4, 0.f},
+                                                         std::tuple{46, 80, 4, 0.4f}}) {
+    model::Request request = online_request(Sampler::euler, ramp, full_h, full_w, frames);
+    request.spectral.min_scale = min_scale;
+    const auto sizes = trajectory(request);
+    std::vector<std::pair<int, int>> distinct;
+    for (std::size_t i = 0; i < sizes.size(); ++i) {
+      if (i > 0) check::require(sizes[i].first >= sizes[i - 1].first && sizes[i].second >= sizes[i - 1].second, "ramp never shrinks");
+      if (distinct.empty() || distinct.back() != sizes[i]) distinct.push_back(sizes[i]);
+    }
+    check::require(distinct.size() >= 3 && distinct.back() == std::pair(full_h, full_w),
+                   "a 30-step euler run ramps through intermediate sizes to full: " + std::to_string(full_h) + "x" + std::to_string(full_w));
+  }
 }
 
 void test_schedule() {
@@ -313,6 +323,107 @@ void test_size_for_side() {
   check::require(size_for_side(0, 64, 112) == std::pair(2, 4), "clamped to the step multiple");
 }
 
+void require_rejected(const std::string& part, const std::string& what, auto&& mutate) {
+  model::Request request = valid_request();
+  mutate(request);
+  require_throw([&] { check_request(request); }, part, what);
+}
+
+void test_lcm_upsample() {
+  const int slices = 2, h0 = 12, w0 = 20, h1 = 24, w1 = 40, full_h = 24, full_w = 40;
+  const std::vector<float> ones(std::size_t(slices) * h0 * w0, 1.f), eps(std::size_t(slices) * full_h * full_w, 3.f);
+  std::vector<float> up(std::size_t(slices) * h1 * w1);
+  oracle::expand_and_align(ones.data(), eps.data(), up.data(), slices, full_h, full_w, h0, w0, h1, w1, 0.f);
+  for (const float v : up) require_near(v, 1.0, 1e-5, "a constant field keeps its amplitude through the t=0 upsample");
+  std::mt19937_64 rng(7);
+  const std::vector<float> x = gaussian(rng, ones.size());
+  std::vector<float> freq(x.size()), padded(up.size(), 0.f), want(up.size());
+  oracle::dct2d_ortho(x.data(), freq.data(), slices, h0, w0);
+  const double ratio = effective_ratio(h0, w0, h1, w1);
+  for (int s = 0; s < slices; ++s)
+    for (int y = 0; y < h0; ++y)
+      for (int xx = 0; xx < w0; ++xx)
+        padded[(std::size_t(s) * h1 + y) * w1 + xx] = float(ratio * freq[(std::size_t(s) * h0 + y) * w0 + xx]);
+  oracle::idct2d_ortho(padded.data(), want.data(), slices, h1, w1);
+  oracle::expand_and_align(x.data(), eps.data(), up.data(), slices, full_h, full_w, h0, w0, h1, w1, 0.f);
+  for (std::size_t i = 0; i < up.size(); ++i) require_near(up[i], want[i], 1e-5, "t=0 expand is the exact zero-padded DCT upsample");
+}
+
+void test_request_guards() {
+  check_request(valid_request());
+  model::Request large = valid_request();
+  large.video_h = 222;
+  large.video_w = 296;
+  large.spectral.schedule_spec = "100x134@0,222x296@2";
+  check_request(large);
+  model::Request off = valid_request();
+  off.spectral.mode = Mode::off;
+  off.sampler = model::Sampler::er_sde;
+  check_request(off);
+  check::require(!footprint(off).active() && footprint(valid_request()).active(), "footprint is active only when spectral is on");
+
+  for (const model::Sampler ok : {model::Sampler::lcm, model::Sampler::euler, model::Sampler::piflow, model::Sampler::res_multistep,
+                                  model::Sampler::dpmpp_2m}) {
+    model::Request accepted = valid_request();
+    accepted.sampler = ok;
+    check_request(accepted);
+  }
+  for (const model::Sampler bad : {model::Sampler::euler_ancestral, model::Sampler::er_sde,
+                                   model::Sampler::dpmpp_2m_sde, model::Sampler::dpmpp_3m_sde})
+    require_rejected("single-stage sampler", "unsupported sampler", [bad](model::Request& r) { r.sampler = bad; });
+  require_rejected("mask", "video mask", [](model::Request& r) { r.mask_video = {0.f}; });
+  require_rejected("diff-diffusion", "diff-diffusion", [](model::Request& r) { r.diff_diffusion = true; });
+  require_rejected("windowed", "windowed", [](model::Request& r) { r.extra_layouts.resize(1); });
+  require_rejected("keyframe-until", "keyframe-until", [](model::Request& r) { r.layout_no_kf.rows = 8; });
+  require_rejected("pure-noise", "partial-noise start", [](model::Request& r) { r.sigmas.front() = 0.6f; });
+  require_rejected("denoise step", "single sigma", [](model::Request& r) { r.sigmas = {1.f}; });
+  require_rejected("even", "odd latent", [](model::Request& r) { r.video_h = 63; });
+  require_rejected("at most", "latent over the kernel limit", [](model::Request& r) { r.video_w = 514; });
+  require_rejected("at most", "no frames", [](model::Request& r) { r.video_t = 0; });
+}
+
+void test_stage_attention() {
+  model::Request on = valid_request();
+  h3::plan::Settings spark;
+  spark.variant = h3::plan::Variant::spark;
+  check::require(stage_attention(on, spark).variant == h3::plan::Variant::dense,
+                 "a workspace without Spark scratch stays dense across spectral stages");
+  on.spectral.mode = Mode::off;
+  check::require(stage_attention(on, spark).variant == h3::plan::Variant::spark, "spectral off leaves the attention plan alone");
+  h3::plan::Settings dense;
+  dense.variant = h3::plan::Variant::dense;
+  const auto in_spark_range = [](model::Request& r, bool is_uncond) {
+    h3::plan::Layout& plan = is_uncond ? r.layout_uncond.plan : r.layout.plan;
+    plan.rows = 1 << 15;
+    plan.segments = {{0, 1 << 15, true}};
+  };
+  model::Request cfg = valid_request();
+  in_spark_range(cfg, false);
+  check::require(stage_attention(cfg, spark).variant == h3::plan::Variant::spark, "a Spark-sized layout keeps Spark");
+  cfg.cfg_scale = 2.f;
+  cfg.text_uncond.resize(1);
+  cfg.layout_uncond.rows = 1;
+  check::require(cfg.has_cfg() && stage_attention(cfg, spark).variant == h3::plan::Variant::dense,
+                 "a dense-only uncond layout forces dense even when the cond layout fits Spark");
+  in_spark_range(cfg, true);
+  check::require(stage_attention(cfg, spark).variant == h3::plan::Variant::spark, "Spark stays when cond and uncond both fit");
+  check::require(stage_attention(valid_request(), dense).variant == h3::plan::Variant::dense, "dense stays dense");
+}
+
+void test_fixed_plan() {
+  model::Request request = valid_request();
+  request.spectral.mode = Mode::fixed;
+  request.spectral.schedule_spec = "30x54@1,64x112@2";
+  require_throw([&] { make_run_plan(request); }, "step 0", "fixed schedule must open at step 0");
+  const RunPlan plan = [] {
+    model::Request ok = valid_request();
+    return make_run_plan(ok);
+  }();
+  check::require(initial_size(plan) == std::pair(30, 54), "the fixed plan opens at its first stage");
+  check::require(next_size(plan, 0, 1.f, 30, 54, nullptr) == std::pair(30, 54), "no growth before the next stage");
+  check::require(next_size(plan, 2, 0.5f, 30, 54, nullptr) == std::pair(64, 112), "the last two steps run at full size");
+}
+
 }
 
 int main() {
@@ -324,8 +435,13 @@ int main() {
     test_expand_pure_noise();
     test_expand_signal();
     test_ring_stats();
+    test_nyquist_power();
     test_growth();
-    test_calib_io();
+    test_trajectories();
     test_schedule();
+    test_lcm_upsample();
+    test_request_guards();
+    test_stage_attention();
+    test_fixed_plan();
   });
 }

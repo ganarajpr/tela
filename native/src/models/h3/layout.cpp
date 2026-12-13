@@ -142,6 +142,15 @@ std::vector<double> spatial_axis(int dim, int h, int w) {
   return at;
 }
 
+std::vector<double> aligned_spatial_axis(int full_dim, int full_h, int full_w, int new_dim) {
+  const double ratio = full_dim / std::sqrt(double(full_h) * full_w);
+  const int n_full = full_dim / model::patch, n_new = new_dim / model::patch;
+  std::vector<double> at(n_new);
+  for (int i = 0; i < n_new; ++i)
+    at[i] = (((double(i) + 0.5) / n_new - 0.5 / n_full) * ratio + (1.0 - ratio) / 2.0) * 32.0;
+  return at;
+}
+
 Layout resize_video(const Layout& full, int new_h_lat, int new_w_lat) {
   if (new_h_lat <= 0 || new_w_lat <= 0 || new_h_lat % model::patch || new_w_lat % model::patch)
     throw std::runtime_error("layout: a resized video latent of " + std::to_string(new_h_lat) + "x" +
@@ -158,8 +167,9 @@ Layout resize_video(const Layout& full, int new_h_lat, int new_w_lat) {
   for (int row = 0; row < video->begin; ++row) positions.insert(positions.end(), position_of(row), position_of(row) + 3);
 
   const int rows_h = new_h_lat / model::patch, rows_w = new_w_lat / model::patch;
-  const std::vector<double> row_at = spatial_axis(new_h_lat, new_h_lat, new_w_lat),
-                                   col_at = spatial_axis(new_w_lat, new_h_lat, new_w_lat);
+  const int full_h = video->h * model::patch, full_w = video->w * model::patch;
+  const std::vector<double> row_at = aligned_spatial_axis(full_h, full_h, full_w, new_h_lat),
+                            col_at = aligned_spatial_axis(full_w, full_h, full_w, new_w_lat);
   for (int k = 0; k < video->t; ++k) {
     const double t_coord = *position_of(video->begin + k * frame_rows);
     for (int i = 0; i < rows_h; ++i)

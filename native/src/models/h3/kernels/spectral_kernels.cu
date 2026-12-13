@@ -6,13 +6,14 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 
 namespace h3::model::spectral::kernels {
 namespace {
 
-constexpr int k_block = 256;
+constexpr int k_block = 512;
 static_assert(k_block >= k_max_spectral_dim, "one thread per line element");
 
 struct LineGeometry {
@@ -55,6 +56,18 @@ void require_dims(int h, int w) {
 bool disjoint(const void* a, std::size_t a_bytes, const void* b, std::size_t b_bytes) {
   const auto a0 = reinterpret_cast<std::uintptr_t>(a), b0 = reinterpret_cast<std::uintptr_t>(b);
   return a0 + a_bytes <= b0 || b0 + b_bytes <= a0;
+}
+
+struct Region {
+  const void* ptr;
+  std::size_t bytes;
+};
+
+bool all_disjoint(std::initializer_list<Region> regions) {
+  for (auto a = regions.begin(); a != regions.end(); ++a)
+    for (auto b = a + 1; b != regions.end(); ++b)
+      if (!disjoint(a->ptr, a->bytes, b->ptr, b->bytes)) return false;
+  return true;
 }
 
 std::size_t squared(int n) noexcept { return std::size_t(n) * std::size_t(n); }
@@ -139,7 +152,7 @@ __global__ void compose_kernel(const float* __restrict__ coef, const float* __re
   if (y < h_cur && x < w_cur)
     grid[i] = scale_kappa * coef[(s * h_cur + y) * w_cur + x];
   else
-    grid[i] = scale_tilde * eps[(s * full_h + y) * full_w + x];
+    grid[i] = scale_tilde == 0.f ? 0.f : scale_tilde * eps[(s * full_h + y) * full_w + x];
 }
 
 __global__ void __launch_bounds__(k_block)
@@ -274,24 +287,26 @@ std::size_t scratch_bytes(int slices, int full_h, int full_w) noexcept {
 
 void init_coarse(const float* full_noise, float* eps_dct, float* coarse_out, void* scratch, int slices, int full_h,
                  int full_w, int h0, int w0, cudaStream_t stream) {
-  require(full_noise && eps_dct && coarse_out && scratch, "init_coarse: null pointer");
+  require(full_noise && coarse_out && scratch, "init_coarse: null pointer");
   require_slices(slices);
   require_dims(full_h, full_w);
   require_dims(h0, w0);
   require(h0 <= full_h && w0 <= full_w, "init_coarse: crop larger than the full size");
   const std::size_t full_bytes = plane_floats(slices, full_h, full_w) * sizeof(float);
   const std::size_t coarse_bytes = plane_floats(slices, h0, w0) * sizeof(float);
-  require(disjoint(full_noise, full_bytes, eps_dct, full_bytes) && disjoint(full_noise, full_bytes, coarse_out, coarse_bytes) &&
-              disjoint(eps_dct, full_bytes, coarse_out, coarse_bytes),
+  const std::size_t eps_bytes = eps_dct ? full_bytes : 0;
+  require(all_disjoint({{full_noise, full_bytes}, {eps_dct, eps_bytes}, {coarse_out, coarse_bytes},
+                        {scratch, scratch_bytes(slices, full_h, full_w)}}),
           "init_coarse: buffers overlap");
   const DctLayout layout = dct_layout(scratch, slices, full_h, full_w);
   build_basis(layout.width_forward, full_w, false, stream);
   build_basis(layout.height_forward, full_h, false, stream);
   build_basis(layout.width_inverse, w0, true, stream);
   build_basis(layout.height_inverse, h0, true, stream);
-  forward_dct(full_noise, layout.plane_a, eps_dct, layout.width_forward, layout.height_forward, slices, full_h,
+  float* spectrum = eps_dct ? eps_dct : layout.plane_b;
+  forward_dct(full_noise, layout.plane_a, spectrum, layout.width_forward, layout.height_forward, slices, full_h,
               full_w, stream);
-  inverse_dct(eps_dct, full_w, std::size_t(full_h) * full_w, layout.plane_a, coarse_out, layout.width_inverse,
+  inverse_dct(spectrum, full_w, std::size_t(full_h) * full_w, layout.plane_a, coarse_out, layout.width_inverse,
               layout.height_inverse, slices, h0, w0, stream);
 }
 
@@ -308,8 +323,9 @@ void expand_and_align(const float* x_cur, const float* eps_dct, float* x_next, v
   const std::size_t cur_bytes = plane_floats(slices, h_cur, w_cur) * sizeof(float);
   const std::size_t next_bytes = plane_floats(slices, h_next, w_next) * sizeof(float);
   const std::size_t full_bytes = plane_floats(slices, full_h, full_w) * sizeof(float);
-  require(disjoint(x_next, next_bytes, x_cur, cur_bytes) && disjoint(x_next, next_bytes, eps_dct, full_bytes),
-          "expand_and_align: x_next overlaps an input");
+  require(all_disjoint({{x_next, next_bytes}, {x_cur, cur_bytes}, {eps_dct, full_bytes},
+                        {scratch, scratch_bytes(slices, full_h, full_w)}}),
+          "expand_and_align: x_next or the scratch overlaps an input");
   const DctLayout layout = dct_layout(scratch, slices, full_h, full_w);
   build_basis(layout.width_forward, w_cur, false, stream);
   build_basis(layout.height_forward, h_cur, false, stream);
@@ -332,6 +348,11 @@ void ring_stats(const float* x_t, const float* x0_hat, double* ring_cross_re, do
   require_slices(slices);
   require_dims(h, w);
   require(max_rings > 0 && max_rings <= k_max_spectral_rings, "ring_stats: max_rings out of range");
+  const std::size_t ring_bytes = std::size_t(max_rings) * sizeof(double);
+  require(all_disjoint({{x_t, plane_floats(slices, h, w) * sizeof(float)}, {x0_hat, plane_floats(slices, h, w) * sizeof(float)},
+                        {scratch, ring_floats(slices, h, w) * sizeof(float)}, {ring_cross_re, ring_bytes},
+                        {ring_x0_pow, ring_bytes}, {ring_counts, std::size_t(max_rings) * sizeof(int)}}),
+          "ring_stats: inputs, outputs and scratch must not overlap");
   const RingLayout layout = ring_layout(scratch, slices, h, w);
   CUDA_CHECK(cudaMemsetAsync(ring_cross_re, 0, std::size_t(max_rings) * sizeof(double), stream));
   CUDA_CHECK(cudaMemsetAsync(ring_x0_pow, 0, std::size_t(max_rings) * sizeof(double), stream));

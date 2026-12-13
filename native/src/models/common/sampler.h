@@ -65,6 +65,25 @@ constexpr bool needs_step_noise(Sampler sampler) noexcept {
   return false;
 }
 
+constexpr bool supports_spectral_trace(Sampler sampler) noexcept {
+  switch (sampler) {
+    case Sampler::lcm:
+    case Sampler::euler:
+    case Sampler::piflow:
+    case Sampler::res_multistep:
+    case Sampler::dpmpp_2m: return true;
+    case Sampler::er_sde:
+    case Sampler::euler_ancestral:
+    case Sampler::dpmpp_2m_sde:
+    case Sampler::dpmpp_3m_sde: return false;
+  }
+  return false;
+}
+
+constexpr bool is_posterior_mean_sampler(Sampler sampler) noexcept {
+  return sampler == Sampler::euler || sampler == Sampler::res_multistep || sampler == Sampler::dpmpp_2m;
+}
+
 int noise_count(Sampler sampler, std::span<const float> sigmas);
 
 struct StepCoeffs {

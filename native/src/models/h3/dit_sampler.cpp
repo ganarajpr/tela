@@ -115,10 +115,6 @@ auto max_over_layouts(const Request& r, bool include_uncond, Fn&& fn) {
   return best;
 }
 
-bool has_request_cfg(const Request& req) {
-  return req.cfg_scale > 1.0f && !req.text_uncond.empty() && req.layout_uncond.rows > 0;
-}
-
 plan::Settings effective_step_attention(const Request& request, const plan::Settings& attention, bool log_disable) {
   const bool spectral_on = request.spectral.active();
   if (request.layout_no_kf.rows <= 0 && !spectral_on) return attention;
@@ -362,7 +358,7 @@ std::size_t measure_cfg_arena(const Request& u_req, const plan::Settings& attent
 }
 
 std::size_t cfg_vram_bytes(const Request& request, const plan::Settings& attention, int steps, std::size_t floats) {
-  if (!has_request_cfg(request)) return 0;
+  if (!request.has_cfg()) return 0;
   Request u_req = request;
   u_req.layout = request.layout_uncond;
   u_req.layout_no_kf = request.layout_uncond_no_kf;
@@ -652,19 +648,14 @@ void fill_vmm_spans(std::size_t used, std::size_t non_block, const std::array<st
   }
 }
 
-constexpr int k_spectral_min_timesteps = 4;
-
 DitShape make_dit_shape(const Request& request) {
   if (request.video_h % 2 || request.video_w % 2)
     throw std::runtime_error("request: the video latent's h and w must be even");
   DitShape s;
-  s.has_spectral = request.spectral.active();
-  if (s.has_spectral) {
-    spectral::check_request(request);
-    s.full_h = request.video_h, s.full_w = request.video_w;
-    s.spectral_slices = latent_channels * request.video_t;
-  }
-  s.has_cfg = has_request_cfg(request);
+  const spectral::Footprint footprint = spectral::footprint(request);
+  s.has_spectral = footprint.active();
+  s.full_h = footprint.full_h, s.full_w = footprint.full_w, s.spectral_slices = footprint.slices;
+  s.has_cfg = request.has_cfg();
   s.rows = max_over_layouts(request, s.has_cfg, [](const layout::Layout& l) { return l.rows; });
   s.text = s.has_cfg ? std::max(detail::text_rows(request), int(request.text_uncond.size() / text_dim))
                      : detail::text_rows(request);
@@ -678,7 +669,7 @@ DitShape make_dit_shape(const Request& request) {
   s.has_step_noise = noise_count(request.sampler, request.sigmas) > 0;
   s.has_dyn_layout = request.layout_no_kf.rows > 0;
   s.hist = history_count(request.sampler);
-  s.timesteps = s.has_spectral ? std::max(request.min_timesteps, k_spectral_min_timesteps) : request.min_timesteps;
+  s.timesteps = request.min_timesteps;
   s.range_count = request.min_ranges;
   s.use_row_mod = request.force_row_mod;
   bool has_video_head_t = request.force_video_head_t;
@@ -689,6 +680,7 @@ DitShape make_dit_shape(const Request& request) {
     s.use_row_mod = s.use_row_mod || mod.use_row_mod;
     has_video_head_t = has_video_head_t || !mod.video_head_t.empty();
   }
+  if (s.has_spectral) s.timesteps = std::max(s.timesteps + 2, spectral::k_min_timesteps);
   s.step_ranges_cap = s.range_count;
   if (s.has_cfg) {
     Request u_req = request;
@@ -795,7 +787,7 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   if (s.has_spectral) {
     b.ring_capacity = spectral::ring_capacity(s.full_h, s.full_w);
     slots.add(b.spectral_eps, s.video_floats, setup, head);
-    slots.add(b.spectral_scratch, spectral::kernels::scratch_bytes(s.spectral_slices, s.full_h, s.full_w), setup, head);
+    slots.add(b.spectral_scratch, spectral::kernels::scratch_bytes(s.spectral_slices, s.full_h, s.full_w), refiner, refiner);
     slots.add(b.ring_cross, std::size_t(b.ring_capacity), setup, head);
     slots.add(b.ring_power, std::size_t(b.ring_capacity), setup, head);
     slots.add(b.ring_counts, std::size_t(b.ring_capacity), setup, head);
@@ -1100,7 +1092,7 @@ void upload_modulation_slot(Model& model, const Request& request, const StepView
   Buffers& b = model.buffers;
   const Modulation mod = assign_modulation(request, view, diff_threshold_for_step(request, step));
   if (int(mod.ranges.size()) > slot.range_count || int(mod.timesteps.size()) > b.timesteps)
-    throw std::runtime_error("spectral-trace: a resized layout needs more modulation slots than were planned");
+    throw std::runtime_error("spectral: a resized layout needs more modulation slots than were planned");
   std::vector<norm::Range> ranges(std::size_t(slot.range_count));
   std::copy(mod.ranges.begin(), mod.ranges.end(), ranges.begin());
   upload(slot.ranges + std::size_t(step) * slot.range_count, ranges, stream);
@@ -1152,19 +1144,38 @@ spectral::RingStats observe_rings(const Buffers& b, const SpectralRun& sp, cudaS
   return {std::move(cross), std::move(power), std::move(counts)};
 }
 
-void step_sampler_spectral(const Request& request, const Latents& latents, int step, const SpectralRun& sp,
-                           const float* denoised, const detail::StepHistory& hist, float* x, cudaStream_t stream) {
-  std::vector<float> sub(sp.video_sigmas.begin() + sp.hist_reset, sp.video_sigmas.end());
-  const int rel = step - sp.hist_reset;
-  sub[std::size_t(rel)] = sp.video_sigma;
-  const StepCoeffs video_c = step_coeffs(request.sampler, sub, rel, request.shift_video);
-  steps::linear(x, denoised, hist.d1(rel), hist.d2(rel), nullptr, sp.floats_at(sp.h, sp.w), video_c, stream);
+const float* fit_noise(const Buffers& b, const SpectralRun& sp, const float* full_noise, int h, int w, float* coarse_out,
+                       cudaStream_t stream) {
+  if (h == sp.plan.full_h && w == sp.plan.full_w) return full_noise;
+  spectral::kernels::init_coarse(full_noise, nullptr, coarse_out, b.spectral_scratch, sp.slices, sp.plan.full_h,
+                                 sp.plan.full_w, h, w, stream);
+  return coarse_out;
+}
+
+void step_audio_spectral(const Buffers& b, const Request& request, int step, const float* step_noise, const detail::StepHistory& hist,
+                         cudaStream_t stream) {
+  const Latents& latents = b.latents;
   const std::size_t audio_floats = latents.floats - latents.video_floats;
   if (audio_floats == 0) return;
   const auto at_audio = [&](const float* p) { return p ? p + latents.video_floats : nullptr; };
   const StepCoeffs audio_c = step_coeffs(request.sampler, request.sigmas, step, request.shift_video);
-  steps::linear(x + latents.video_floats, denoised + latents.video_floats, at_audio(hist.d1(step)),
-                at_audio(hist.d2(step)), nullptr, audio_floats, audio_c, stream);
+  const float* audio_eps = audio_c.c_eps != 0.f ? at_audio(step_noise) : nullptr;
+  steps::linear(b.x + latents.video_floats, b.denoised + latents.video_floats, at_audio(hist.d1(step)),
+                at_audio(hist.d2(step)), audio_eps, audio_floats, audio_c, stream);
+}
+
+void step_video_spectral(const Buffers& b, const Request& request, int step, const SpectralRun& sp, const float* step_noise,
+                         const detail::StepHistory& hist, cudaStream_t stream) {
+  std::vector<float> sub(sp.video_sigmas.begin() + sp.hist_reset, sp.video_sigmas.end());
+  const int rel = step - sp.hist_reset;
+  sub[std::size_t(rel)] = sp.video_sigma;
+  const StepCoeffs video_c = step_coeffs(request.sampler, sub, rel, request.shift_video);
+  const float* video_eps = nullptr;
+  if (video_c.c_eps != 0.f) {
+    if (step_noise == nullptr) throw std::runtime_error("spectral: the sampler needs step noise but none was staged");
+    video_eps = fit_noise(b, sp, step_noise, sp.h, sp.w, b.x_in, stream);
+  }
+  steps::linear(b.x, b.denoised, hist.d1(rel), hist.d2(rel), video_eps, sp.floats_at(sp.h, sp.w), video_c, stream);
 }
 
 void grow_spectral(Buffers& b, const Request& request, SpectralRun& sp, int step, std::pair<int, int> next,
@@ -1185,6 +1196,27 @@ void grow_spectral(Buffers& b, const Request& request, SpectralRun& sp, int step
   sp.hist_reset = step + 1;
 }
 
+void grow_spectral_lcm(const Buffers& b, const Request& request, SpectralRun& sp, int step, std::pair<int, int> next,
+                       const float* step_noise, cudaStream_t stream) {
+  const float t_next = request.sigmas[std::size_t(step) + 1];
+  const double ratio = spectral::effective_ratio(sp.h, sp.w, next.first, next.second);
+  spectral::kernels::expand_and_align(b.denoised, b.spectral_eps, b.x, b.spectral_scratch, sp.slices, sp.plan.full_h,
+                                      sp.plan.full_w, sp.h, sp.w, next.first, next.second, 0.f, float(ratio), stream);
+  if (t_next > 0.f) {
+    if (step_noise == nullptr) throw std::runtime_error("spectral: the sampler needs step noise but none was staged");
+    const float* eps = fit_noise(b, sp, step_noise, next.first, next.second, b.x_in, stream);
+    steps::linear(b.x, nullptr, nullptr, nullptr, eps, sp.floats_at(next.first, next.second),
+                  {1.f - t_next, 0.f, 0.f, 0.f, t_next}, stream);
+  }
+  log("spectral", std::format("step={} {}x{}->{}x{} r={:.3f} lcm tv={:.4f}->{:.4f} ta={:.4f}", step, sp.h, sp.w, next.first,
+                              next.second, ratio, sp.video_sigma, t_next, t_next));
+  sp.h = next.first, sp.w = next.second;
+  sp.video_sigma = t_next;
+  sp.video_sigmas[std::size_t(step) + 1] = t_next;
+  sp.hist_reset = step + 1;
+}
+
+constexpr float k_max_observed_sigma = 0.90f;
 constexpr int k_x0_tail_max_t = 17;
 
 struct X0Tail {
@@ -1225,12 +1257,7 @@ struct X0Tail {
 void run_denoise_loop(Model& model, const Request& request, const plan::Settings& planned_attention, bool has_cfg, bool has_dwd,
                       CfgState& cfg, Arena& dwd_cap_arena, DwdCapture& dwd_capture, X0Tail& x0_tail, Result& result,
                       const TimerEvents& timer, cudaStream_t stream) {
-  // Spectral coarse stages share the full-resolution workspace. When that layout fell back to dense (no Spark scratch
-  // carved), every stage must stay dense rather than launch Spark into a dense-only workspace.
-  plan::Settings attention = planned_attention;
-  if (request.spectral.active() && attention.variant == plan::Variant::spark &&
-      plan::scratch_bytes(attention, request.layout.plan, heads) == 0)
-    attention.variant = plan::Variant::dense;
+  const plan::Settings attention = spectral::stage_attention(request, planned_attention);
   if (has_dwd && has_cfg)
     throw std::runtime_error("dwd_adapter: --dwd-adapter does not support CFG (--cfg > 1.0); use --cfg 1.0 or omit --dwd-adapter");
   Buffers& b = model.buffers;
@@ -1310,17 +1337,31 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     if (!coarse_run) {
       step_sampler_staged(request, b.latents, step, b.denoised, hist.d1(step), hist.d2(step), b.x, stream, &noise_stage);
     } else {
+      const float* step_noise = nullptr;
+      if (request.sampler == Sampler::lcm && request.sigmas[std::size_t(step) + 1] > 0.f) {
+        stage_step_noise(request, b.latents, step, stream, &noise_stage);
+        step_noise = b.latents.step_noise;
+      }
       std::pair<int, int> next{coarse_run->h, coarse_run->w};
-      if (step + 1 < steps) {
+      const bool at_full = !coarse_run->coarse();
+      if (!at_full && step + 1 < steps) {
         const bool online = coarse_run->plan.config.mode == spectral::Mode::online && step + 2 < steps;
-        const bool observed = online && coarse_run->video_sigma < 1.0f;
+        const bool observed = online && is_posterior_mean_sampler(request.sampler) && coarse_run->video_sigma <= k_max_observed_sigma;
         const spectral::RingStats stats = observed ? observe_rings(b, *coarse_run, stream) : spectral::RingStats{};
         next = spectral::next_size(coarse_run->plan, step, coarse_run->video_sigma, coarse_run->h, coarse_run->w,
-                                   online ? &stats : nullptr);
+                                   observed ? &stats : nullptr);
       }
-      step_sampler_spectral(request, b.latents, step, *coarse_run, b.denoised, hist, b.x, stream);
-      if (step + 1 < steps) hist.push(b.denoised, floats, stream);
-      if (next.first != coarse_run->h || next.second != coarse_run->w) {
+      const bool grows = next.first != coarse_run->h || next.second != coarse_run->w;
+      step_audio_spectral(b, request, step, step_noise, hist, stream);
+      if (grows && request.sampler == Sampler::lcm) {
+        grow_spectral_lcm(b, request, *coarse_run, step, next, step_noise, stream);
+        bind_spectral_size(model, request, attention, has_cfg, cfg, *coarse_run, stream);
+        cache.consec_skips = 0;
+        return;
+      }
+      step_video_spectral(b, request, step, *coarse_run, step_noise, hist, stream);
+      if (step + 1 < steps && history_count(request.sampler) > 0) hist.push(b.denoised, floats, stream);
+      if (grows) {
         grow_spectral(b, request, *coarse_run, step, next, stream);
         bind_spectral_size(model, request, attention, has_cfg, cfg, *coarse_run, stream);
       } else if (step + 1 < steps) {
@@ -1358,12 +1399,12 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
   for (int step = 0; step < steps; ++step) {
     perf::Range nvtx_step("dit_step");
     const bool skip = cache.should_skip(attention, step, steps);
+    const int eval_h = coarse_run ? coarse_run->h : request.video_h, eval_w = coarse_run ? coarse_run->w : request.video_w;
     result.step_ms.push_back(timer.elapsed_ms(stream, [&] { run_one_step(step, skip); }));
     cache.finish_snapshot();
     if (model.progress && model.progress->on_step_x0) {
       model.progress->on_step_x0(model.progress->ctx, step, steps, b.denoised, true,
-                                 request.video_t, coarse_run ? coarse_run->h : request.video_h, coarse_run ? coarse_run->w : request.video_w,
-                                 result.step_ms.back(), stream);
+                                 request.video_t, eval_h, eval_w, result.step_ms.back(), stream);
     }
     cache.log_step(attention, step, steps, skip, result.step_ms.back());
   }
@@ -1428,7 +1469,7 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
                                                    model.buffers.skip_reuse);
   const int text = detail::text_rows(request);
   const int steps = int(request.sigmas.size()) - 1;
-  const bool has_cfg = has_request_cfg(request);
+  const bool has_cfg = request.has_cfg();
   const int text_u = has_cfg ? int(request.text_uncond.size() / text_dim) : 0;
   const bool has_dwd = !request.dwd_adapter.empty();
 

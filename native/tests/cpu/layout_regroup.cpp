@@ -112,8 +112,27 @@ void check_resize_video(const layout::Layout& full, const Input& in, int latent_
     check::require(std::memcmp(&out.positions[std::size_t(out.engine_row[r]) * 3], &in.positions[std::size_t(r) * 3],
                                3 * sizeof(double)) == 0,
                    "non-video row " + std::to_string(r) + " keeps its position");
-  const std::vector<double> row_at = layout::spatial_axis(latent_h, latent_h, latent_w);
-  const std::vector<double> col_at = layout::spatial_axis(latent_w, latent_h, latent_w);
+  const int full_h = full_video.h * 2, full_w = full_video.w * 2;
+  const double sqrt_area = std::sqrt(double(full_h) * full_w);
+  const auto cell_center = [&](int dim_full, int dim_new, int i) {
+    const double ratio = dim_full / sqrt_area;
+    const double u = (i + 0.5) / (dim_new / 2) - 0.5 / (dim_full / 2);
+    return (u * ratio + (1.0 - ratio) / 2.0) * 32.0;
+  };
+  const std::vector<double> full_row = layout::spatial_axis(full_h, full_h, full_w);
+  const std::vector<double> full_col = layout::spatial_axis(full_w, full_h, full_w);
+  const std::vector<double> row_at = layout::aligned_spatial_axis(full_h, full_h, full_w, latent_h);
+  const std::vector<double> col_at = layout::aligned_spatial_axis(full_w, full_h, full_w, latent_w);
+  check::require(row_at.size() == std::size_t(rows_h) && col_at.size() == std::size_t(rows_w), "aligned axes have one entry per coarse token");
+  check::require(std::abs((row_at.front() + row_at.back()) - (full_row.front() + full_row.back())) <= 1e-12 &&
+                     std::abs((col_at.front() + col_at.back()) - (full_col.front() + full_col.back())) <= 1e-12,
+                 "a coarse axis keeps the full-resolution midpoint");
+  for (int i = 0; i < rows_h; ++i)
+    check::require(std::abs(row_at[i] - cell_center(full_h, latent_h, i)) <= 1e-12, "coarse row sits at its DCT cell center");
+  for (int j = 0; j < rows_w; ++j)
+    check::require(std::abs(col_at[j] - cell_center(full_w, latent_w, j)) <= 1e-12, "coarse column sits at its DCT cell center");
+  if (latent_h == full_h && latent_w == full_w)
+    for (std::size_t i = 0; i < row_at.size(); ++i) check::require(std::abs(row_at[i] - full_row[i]) <= 1e-12, "full size reduces to spatial_axis");
   int row = video.begin;
   for (int k = 0; k < video.t; ++k)
     for (int i = 0; i < rows_h; ++i)

@@ -75,6 +75,7 @@ struct Request {
   std::vector<layout::Layout> extra_layouts;
   spectral::Config spectral;
 
+  bool has_cfg() const noexcept { return cfg_scale > 1.0f && !text_uncond.empty() && layout_uncond.rows > 0; }
   bool use_no_kf_layout(float sigma) const noexcept {
     return layout_no_kf.rows > 0 && keyframe_until > 0.f && sigma < keyframe_until;
   }
