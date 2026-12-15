@@ -156,6 +156,11 @@ void test_x0_options() {
           "save-x0-tail, context-x0, pih3-split-b46-lora and context-video-frames parse");
   const model::Options off = parse({"save-x0-tail=off", "context-x0=none", "pih3-split-b46-lora=off"}, on);
   require(off.save_x0_tail.empty() && off.context_x0.empty() && off.pih3_split_b46_lora.empty(), "off clears the new paths");
+  require(defaults.tone_anchor.empty(), "tone-anchor defaults to off");
+  const model::Options anchored = parse({"tone-anchor=/tmp/tone.txt"});
+  require(anchored.tone_anchor == "/tmp/tone.txt", "tone-anchor parses");
+  require(parse({"tone-anchor=off"}, anchored).tone_anchor.empty(), "tone-anchor=off clears the path");
+  require(!check::error_of([&] { parse({"tone-anchor="}); }).empty(), "an empty tone-anchor path is rejected");
   require(!check::error_of([&] { parse({"context-video-frames=10"}); }).empty(), "context-video-frames must be 17k + 5");
   require(!check::error_of([&] { parse({"save-x0-tail="}); }).empty(), "an empty save-x0-tail path is rejected");
   require(parse({"reset=on"}, on).context_x0.empty() && parse({"reset=on"}, on).pih3_split_b46_lora.empty(),

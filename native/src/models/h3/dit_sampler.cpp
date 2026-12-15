@@ -7,6 +7,7 @@
 #include "core/log.h"
 #include "core/math.h"
 #include "core/os.h"
+#include "core/parse.h"
 #include "core/perf.h"
 #include "core/ring.h"
 #include "kernels/attn/attn.h"
@@ -21,7 +22,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <format>
 #include <functional>
 #include <limits>
@@ -1217,6 +1223,104 @@ void grow_spectral_lcm(const Buffers& b, const Request& request, SpectralRun& sp
 }
 
 constexpr float k_max_observed_sigma = 0.90f;
+
+constexpr int k_tone_phases = 5;
+
+bool read_tone_anchor(const std::filesystem::path& path, std::vector<double>& ref) {
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec)) return false;
+  const std::string name = path.string();
+  std::ifstream in(path);
+  std::string header;
+  if (!in || !std::getline(in, header))
+    throw parse::ValidationError("tone-anchor: cannot read " + name, "tone-anchor");
+  const std::string want = std::format("tela-tone-anchor v1 channels={} phases={}", latent_channels, k_tone_phases);
+  while (!header.empty() && (header.back() == '\r' || header.back() == ' ')) header.pop_back();
+  if (header != want)
+    throw parse::ValidationError("tone-anchor: " + name + " has header '" + header + "', expected '" + want + "'", "tone-anchor");
+  ref.assign(std::size_t(latent_channels) * k_tone_phases, 0.0);
+  for (double& v : ref)
+    if (!(in >> v) || !std::isfinite(v))
+      throw parse::ValidationError("tone-anchor: " + name + " is malformed (expected " +
+                                       std::to_string(ref.size()) + " finite values)", "tone-anchor");
+  std::string extra;
+  if (in >> extra) throw parse::ValidationError("tone-anchor: " + name + " has trailing data", "tone-anchor");
+  return true;
+}
+
+void write_tone_anchor(const std::filesystem::path& path, const std::vector<double>& ref) {
+  std::filesystem::path tmp = path;
+  tmp += ".tmp";
+  {
+    std::ofstream out(tmp, std::ios::trunc);
+    out << std::format("tela-tone-anchor v1 channels={} phases={}\n", latent_channels, k_tone_phases);
+    char buf[64];
+    for (const double v : ref) {
+      std::snprintf(buf, sizeof buf, "%.9g\n", v);
+      out << buf;
+    }
+    out.flush();
+    if (!out) throw std::runtime_error("tone-anchor: cannot write " + tmp.string());
+  }
+  std::error_code ec;
+  std::filesystem::rename(tmp, path, ec);
+  if (ec) throw std::runtime_error("tone-anchor: cannot rename " + tmp.string() + " to " + path.string() + ": " + ec.message());
+}
+
+void apply_tone_anchor(const Request& request, float* denoised, int h, int w, int step, int steps, cudaStream_t stream) {
+  if (request.tone_anchor.empty()) return;
+  const int max_step = steps - 2;
+  if (steps < 3) {
+    static bool logged = false;
+    if (!logged) log("tone-anchor", std::format("needs >= 3 steps, got {}; skipped", steps)), logged = true;
+    return;
+  }
+  const int t = request.video_t;
+  if (step > max_step || t <= 0) return;
+  constexpr int P = k_tone_phases;
+  const std::size_t plane = std::size_t(h) * w, total = std::size_t(latent_channels) * t * plane;
+  std::vector<float> host(total);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  CUDA_CHECK(cudaMemcpy(host.data(), denoised, total * sizeof(float), cudaMemcpyDeviceToHost));
+  std::vector<double> mean(std::size_t(latent_channels) * t);
+  for (int c = 0; c < latent_channels; ++c)
+    for (int f = 0; f < t; ++f) {
+      const float* p = host.data() + (std::size_t(c) * t + f) * plane;
+      double sum = 0.0;
+      for (std::size_t i = 0; i < plane; ++i) sum += p[i];
+      mean[std::size_t(c) * t + f] = sum / double(plane);
+    }
+  std::vector<double> ref;
+  const bool from_file = read_tone_anchor(request.tone_anchor, ref);
+  if (!from_file) {
+    ref.assign(std::size_t(latent_channels) * P, 0.0);
+    for (int c = 0; c < latent_channels; ++c)
+      for (int p = 0; p < P; ++p) {
+        int n = 0;
+        for (int f = p; f < t; f += P) ref[std::size_t(c) * P + p] += mean[std::size_t(c) * t + f], ++n;
+        if (n > 0) ref[std::size_t(c) * P + p] /= n;
+      }
+    if (step == max_step) write_tone_anchor(request.tone_anchor, ref);
+  }
+  if (step < max_step)
+    for (int c = 0; c < latent_channels; ++c) {
+      double level = 0.0;
+      for (int f = 0; f < t; ++f) level += ref[std::size_t(c) * P + f % P] / t;
+      for (int p = 0; p < P; ++p) ref[std::size_t(c) * P + p] = level;
+    }
+  const int apply_from = from_file ? std::clamp(request.tone_anchor_skip_t, 0, t) : 0;
+  double max_dev = 0.0;
+  for (int c = 0; c < latent_channels; ++c)
+    for (int f = apply_from; f < t; ++f) {
+      float* p = host.data() + (std::size_t(c) * t + f) * plane;
+      const double shift = ref[std::size_t(c) * P + f % P] - mean[std::size_t(c) * t + f];
+      max_dev = std::max(max_dev, std::abs(shift));
+      for (std::size_t i = 0; i < plane; ++i) p[i] = float(p[i] + shift);
+    }
+  CUDA_CHECK(cudaMemcpy(denoised, host.data(), total * sizeof(float), cudaMemcpyHostToDevice));
+  log("tone-anchor", std::format("step={} {}x{} ref={} skip_t={} max_dev={:.4f}", step, h, w, from_file ? "file" : "self", apply_from, max_dev));
+}
+
 constexpr int k_x0_tail_max_t = 17;
 
 struct X0Tail {
@@ -1332,6 +1436,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       }
     }
     mask_output(request, b.latents, step, b.denoised, stream);
+    apply_tone_anchor(request, b.denoised, coarse_run ? coarse_run->h : request.video_h, coarse_run ? coarse_run->w : request.video_w, step, steps, stream);
     capture_x0();
     if (step + 1 < steps) cache.snapshot(b, stream);
     if (!coarse_run) {

@@ -334,6 +334,8 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     set_opt_path(options.save_x0_tail, key, value);
   } else if (key == "context-x0") {
     set_opt_path(options.context_x0, key, value);
+  } else if (key == "tone-anchor") {
+    set_opt_path(options.tone_anchor, key, value);
   } else if (key == "spectral") {
     apply_spectral(options, key, value);
   } else if (key == "pih3-video-mlp") {
@@ -526,6 +528,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"pih3-split-b46-lora", K::model_asset, H::bare_model_id, R::none, "loras"},
       {"save-x0-tail", K::host_path, H::deny},
       {"context-x0", K::host_path, H::deny},
+      {"tone-anchor", K::host_path, H::deny},
       {"spectral", K::text, H::allow},
       {"pih3-video-mlp", K::text, H::allow},
       {"dwd-rgb-fold", K::text, H::allow},

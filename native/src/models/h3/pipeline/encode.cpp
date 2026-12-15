@@ -376,6 +376,8 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
     s.request.enable_video_mlp = opts.is_pih3_video_mlp;
     s.request.enable_split_b46 = !opts.pih3_split_b46_lora.empty();
     s.request.capture_x0_prev = !opts.save_x0_tail.empty() && int(s.request.sigmas.size()) - 1 >= 2;
+    s.request.tone_anchor = opts.tone_anchor;
+    s.request.tone_anchor_skip_t = s.geometry.context_video_t;
     out.pack_ms = since_ms(mark);
     return;
   }
