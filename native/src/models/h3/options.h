@@ -64,6 +64,7 @@ struct Options : engine::Options {
   std::filesystem::path pih3_split_b46_lora;
   std::filesystem::path save_x0_tail;
   std::filesystem::path context_x0;
+  std::filesystem::path tone_anchor;
   DwdRgbFold dwd_rgb_fold;
   std::filesystem::path first_frame;
   std::filesystem::path last_frame;

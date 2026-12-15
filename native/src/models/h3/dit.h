@@ -64,6 +64,8 @@ struct Request {
   bool enable_video_mlp = false;
   bool enable_split_b46 = false;
   bool capture_x0_prev = false;
+  std::filesystem::path tone_anchor;
+  int tone_anchor_skip_t = 0;
   float keyframe_until = 0.f;
   layout::Layout layout_no_kf;
   layout::Layout layout_uncond_no_kf;
