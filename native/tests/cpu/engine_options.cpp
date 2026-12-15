@@ -1224,6 +1224,166 @@ TEST_NOINLINE void test_spectral_model_spec() {
   require(check::error_of([] { engine::parse(std::vector<std::string_view>{"spectral=on:2"}); }).find("spectral") != std::string::npos,
           "an out-of-range engine-level delta names the spectral option");
 }
+TEST_NOINLINE void test_multi_audio_and_dry_run(const fs::path& scratch, const fs::path& h3_bin,
+                                                const fs::path& custom_preset) {
+  const fs::path log_models = scratch / "silent_probe_models";
+  fs::create_directories(log_models / "diffusion_models");
+  fs::create_directories(log_models / "vae");
+  fs::create_directories(log_models / "loras");
+  fs::create_directories(log_models / "refmods");
+  fs::create_directories(log_models / "text_encoders");
+  const fs::path ckpt_f = log_models / "diffusion_models" / "minimax-h3-test.safetensors";
+  const fs::path vae_f = log_models / "vae" / model::k_vae_fp16_file;
+  const fs::path vae_d = log_models / "vae" / model::k_vae_int8_file;
+  const fs::path aud_f = log_models / "vae" / "minimax_h3_audio_vae_fp32.safetensors";
+  const fs::path lora_f = log_models / "loras" / "test_lora.safetensors";
+  const fs::path ref_f = log_models / "refmods" / "test_rm.safetensors";
+  const fs::path up_f = log_models / "diffusion_models" / "seedvr2_test.safetensors";
+  write_h3_stub(ckpt_f, true);
+  {
+    const std::uint16_t z = 0x3f80;
+    const tela::TensorView tv{tela::Dtype::bf16, {1, 1}, reinterpret_cast<const std::byte*>(&z), sizeof(z)};
+    const std::vector<std::pair<std::string, tela::TensorView>> lt = {
+        {"blocks.0.attn.qkv_proj.lora_down.weight", tv}};
+    tela::write_safetensors(lora_f, lt);
+  }
+  std::ofstream(vae_f) << "v";
+  std::ofstream(vae_d) << "vd";
+  std::ofstream(aud_f) << "a";
+  std::ofstream(ref_f) << "r";
+  std::ofstream(up_f) << "u";
+  const tela::parse::ModelRoot lroot{log_models, "test"};
+  const std::span<const tela::parse::ModelRoot> lroots(&lroot, 1);
+
+  const auto cap_stderr = [&](auto&& fn) { return check::capture_stderr(scratch / "stderr_probe.log", fn); };
+  const auto count_substr = [](std::string_view hay, std::string_view needle) {
+    std::size_t n = 0;
+    for (std::size_t pos = 0; (pos = hay.find(needle, pos)) != std::string_view::npos; pos += needle.size()) ++n;
+    return n;
+  };
+  const std::string silent_rm = cap_stderr([&] {
+    require(tela::parse::resolve_model("minimax-h3-test.safetensors", "diffusion_models", lroots, "checkpoint",
+                                     true, false) == ckpt_f,
+            "silent resolve_model resolves bare filename");
+    require(engine::resolve_upscaler_path("seedvr2_test.safetensors", lroots, false) == up_f,
+            "silent resolve_upscaler_path resolves bare filename");
+    require(tela::refmod::resolve_path("test_rm", lroots, false) == ref_f,
+            "silent refmod::resolve_path resolves bare name");
+    model::Options mo{};
+    model::resolve_vae_paths(mo, lroots, true, false);
+    engine::Options eo{};
+    eo.loras.push_back({.path = "test_lora.safetensors", .strength = 1.f});
+    engine::resolve_loras(eo, lroots, true, false);
+  });
+  require(silent_rm.empty(), "emit_log=false must suppress all model resolution logs, got: " + silent_rm);
+
+  const std::string loud_rm = cap_stderr([&] {
+    (void)tela::parse::resolve_model("minimax-h3-test.safetensors", "diffusion_models", lroots, "checkpoint",
+                                   true, true);
+  });
+  require(count_substr(loud_rm, "model checkpoint=") == 1,
+          "emit_log=true must emit checkpoint log exactly once, got: " + loud_rm);
+
+  const engine::Family* h3_fam = nullptr;
+  for (const engine::Family& f : engine::families()) {
+    if (std::string_view(f.name) == "h3") h3_fam = &f;
+  }
+  require(h3_fam != nullptr && h3_fam->validate != nullptr, "h3 family available");
+  const std::string val_ckpt = "checkpoint=" + ckpt_f.string();
+  const std::string val_models = "models=" + log_models.string();
+  const std::vector<std::string_view> val_pairs = {
+      val_ckpt, val_models, "lora=test_lora.safetensors:1.0", "refmod=test_rm"};
+  const engine::Options val_opts = engine::parse(val_pairs);
+  const std::string val_stderr = cap_stderr([&] { h3_fam->validate(val_opts); });
+  require(val_stderr.find("model ") == std::string::npos && val_stderr.find("anyflow2") == std::string::npos,
+          "h3 validate_options must emit zero model/anyflow2 logs, got: " + val_stderr);
+
+  const CliResult dry_auto = run_h3(
+      h3_bin, {"render", "--prompt", "hi", "--models", log_models.string(), "--dry-run"});
+  require(dry_auto.code == 0, "--dry-run auto preset succeeded: " + dry_auto.output);
+  require(dry_auto.output.find("model ") == std::string::npos,
+          "--dry-run must not leak model logs to stderr/stdout: " + dry_auto.output);
+  const auto dry_auto_j = nlohmann::json::parse(dry_auto.output);
+  require(dry_auto_j.contains("preset") && dry_auto_j.contains("preset_auto") &&
+              dry_auto_j["preset"].is_string() && dry_auto_j["preset_auto"].is_boolean(),
+          "--dry-run JSON exposes preset and preset_auto");
+  if (!engine::find_default_preset(h3_bin.parent_path()).empty()) {
+    require(!dry_auto_j["preset"].get<std::string>().empty() && dry_auto_j["preset_auto"].get<bool>(),
+            "--dry-run auto-loads default.txt when installed");
+  }
+
+  const CliResult dry_explicit = run_h3(
+      h3_bin,
+      {"render", "--prompt", "hi", "--preset", custom_preset.string(), "--models", log_models.string(),
+       "--dry-run"});
+  require(dry_explicit.code == 0, "--dry-run explicit preset succeeded: " + dry_explicit.output);
+  const auto dry_exp_j = nlohmann::json::parse(dry_explicit.output);
+  require(dry_exp_j["preset"].get<std::string>().find("custom_preset.txt") != std::string::npos &&
+              !dry_exp_j["preset_auto"].get<bool>(),
+          "--dry-run explicit --preset reports path with preset_auto=false");
+
+  const CliResult dry_ckpt = run_h3(
+      h3_bin,
+      {"render", "--prompt", "hi", "--checkpoint", ckpt_f.string(), "--models", log_models.string(),
+       "--dry-run"});
+  require(dry_ckpt.code == 0, "--dry-run explicit checkpoint succeeded: " + dry_ckpt.output);
+  const auto dry_ckpt_j = nlohmann::json::parse(dry_ckpt.output);
+  require(dry_ckpt_j["preset"].get<std::string>().empty() && !dry_ckpt_j["preset_auto"].get<bool>(),
+          "--dry-run explicit --checkpoint clears preset and preset_auto");
+}
+
+TEST_NOINLINE void test_quant_parsing() {
+  require(!parse({"quant=vae-video-enc=fp16"}).is_vae_encode_int8 &&
+              !parse({"quant=VAE-VIDEO-ENC=FP16"}).is_vae_encode_int8 &&
+              parse({"quant=vae-video-enc=fp16", "quant=vae-video-enc=int8"}).is_vae_encode_int8,
+          "quant=vae-video-enc toggles is_vae_encode_int8");
+  const model::Options q = parse({"quant=dit=bf16", "quant=attn-dense=fp8", "quant=attn-sparse=int8",
+                                   "quant=vae-video-enc=fp16", "quant=vae-video-dec=int8", "quant=text=int8"});
+  require(q.overrides.weights == linear::Format::bf16 && q.overrides.dense == attn::Path::mma_fp8 &&
+              q.overrides.sparse == attn::Path::mma_int8 && !q.is_vae_encode_int8 &&
+              q.vae_decode_precision == tela::vae::DecodePrecision::int8 &&
+              q.video_vae_decode == model::k_vae_int8_file,
+          "repeatable quant=<part>=<type> sets all targets");
+  const model::Options qa = parse({"quant=attn=fp8"});
+  require(qa.overrides.dense == attn::Path::mma_fp8 && qa.overrides.sparse == attn::Path::mma_fp8,
+          "quant=attn=fp8 sets both dense and sparse");
+  const model::Options qaf4 = parse({"quant=attn=fp4"});
+  require(qaf4.overrides.dense == attn::Path::mma_fp4 && qaf4.overrides.sparse == attn::Path::mma_fp4,
+          "quant=attn=fp4 sets both dense and sparse");
+  require(parse({"quant=attn-dense=fp4"}).overrides.dense == attn::Path::mma_fp4 &&
+              parse({"quant=attn-sparse=fp4"}).overrides.sparse == attn::Path::mma_fp4,
+          "quant=attn-dense=fp4 and quant=attn-sparse=fp4 parse cleanly");
+  const model::Options qai = parse({"quant=attn=int8"});
+  require(qai.overrides.dense == attn::Path::mma_int8 && qai.overrides.sparse == attn::Path::mma_int8,
+          "quant=attn=int8 sets both dense and sparse");
+  require(parse({"quant=attn-sparse=fp8", "quant=vae-video-dec=int4"}).overrides.sparse == attn::Path::mma_fp8 &&
+              parse({"quant=vae-video-dec=int4"}).vae_decode_precision == tela::vae::DecodePrecision::int4 &&
+              parse({"quant=vae-video-dec=int8:bf16"}).vae_decode_precision == tela::vae::DecodePrecision::int8_bf16 &&
+              parse({"quant=VAE-VIDEO-DEC=INT8:BF16"}).vae_decode_precision == tela::vae::DecodePrecision::int8_bf16 &&
+              parse({"quant=vae-video-dec=int8"}).vae_decode_precision == tela::vae::DecodePrecision::int8,
+          "quant=attn-sparse=fp8 and quant=vae-video-dec=int8|int8:bf16|int4 parse cleanly");
+  const model::Options q2 = parse({"quant=DIT=INT8", "quant=ATTN-DENSE=INT8", "quant=VAE-VIDEO-DEC=INT8"}, q);
+  require(q2.overrides.weights == linear::Format::int8 && q2.overrides.dense == attn::Path::mma_int8 &&
+              q2.video_vae_decode == model::k_vae_int8_file && !q2.is_vae_encode_int8,
+          "incremental quant updates (tela_set path) and case-insensitivity");
+  require(parse({"quant=attn-dense=f16"}).overrides.dense == attn::Path::mma_int8_f16, "quant=attn-dense=f16");
+  require(parse({"quant=dit=w4a4"}).overrides.weights == linear::Format::int4 &&
+              parse({"quant=DIT=W4A4"}).overrides.weights == linear::Format::int4 &&
+              parse({"quant=dit=w4a8"}).overrides.weights == linear::Format::int4 &&
+              parse({"quant=dit=w4a8"}).overrides.linear == linear::Path::w4a8 &&
+              parse({"quant=dit=w4a8", "quant=dit=w4a4"}).overrides.linear == linear::Path::base,
+          "quant=dit=w4a4 and quant=dit=w4a8 parse cleanly");
+  for (const char* bad_quant : {"quant=", "quant=on", "quant=dit=", "quant==int8", "quant=dit=int8=extra",
+                                "quant=foo=int8", "quant=dit=int4", "quant=dit=fp4", "quant=dit=fp4a8", "quant=dit=nvfp4-a8",
+                                "quant=dense=fp8", "quant=sparse=fp8", "quant=vae-enc=fp16", "quant=vae-dec=int8",
+                                "quant=audio=fp32", "quant=attn=f16", "quant=vae-video-enc=fp4", "quant=vae-video-dec=fp4",
+                                "quant=vae-video-dec=fp8", "quant=dit=fp8", "quant=attn-dense=bf16",
+                                "quant=attn-sparse=f16", "quant=text=fp16"}) {
+    expect_rejected(bad_quant, "quant");
+  }
+  require(preset_error("quant=vae-video-enc=fp16\nquant=attn-dense=int8\n").empty(), "quant works in preset files");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1290,55 +1450,7 @@ int main(int argc, char** argv) {
     expect_rejected("quant=vae-video-dec=int4:tile", "vae-video-dec");
     expect_rejected("quant=vae-video-dec=bf16", "vae-video-dec");
 
-    require(!parse({"quant=vae-video-enc=fp16"}).is_vae_encode_int8 &&
-                !parse({"quant=VAE-VIDEO-ENC=FP16"}).is_vae_encode_int8 &&
-                parse({"quant=vae-video-enc=fp16", "quant=vae-video-enc=int8"}).is_vae_encode_int8,
-            "quant=vae-video-enc toggles is_vae_encode_int8");
-    const model::Options q = parse({"quant=dit=bf16", "quant=attn-dense=fp8", "quant=attn-sparse=int8",
-                                     "quant=vae-video-enc=fp16", "quant=vae-video-dec=int8", "quant=text=int8"});
-    require(q.overrides.weights == linear::Format::bf16 && q.overrides.dense == attn::Path::mma_fp8 &&
-                q.overrides.sparse == attn::Path::mma_int8 && !q.is_vae_encode_int8 &&
-                q.vae_decode_precision == tela::vae::DecodePrecision::int8 &&
-                q.video_vae_decode == model::k_vae_int8_file,
-            "repeatable quant=<part>=<type> sets all targets");
-    const model::Options qa = parse({"quant=attn=fp8"});
-    require(qa.overrides.dense == attn::Path::mma_fp8 && qa.overrides.sparse == attn::Path::mma_fp8,
-            "quant=attn=fp8 sets both dense and sparse");
-    const model::Options qaf4 = parse({"quant=attn=fp4"});
-    require(qaf4.overrides.dense == attn::Path::mma_fp4 && qaf4.overrides.sparse == attn::Path::mma_fp4,
-            "quant=attn=fp4 sets both dense and sparse");
-    require(parse({"quant=attn-dense=fp4"}).overrides.dense == attn::Path::mma_fp4 &&
-                parse({"quant=attn-sparse=fp4"}).overrides.sparse == attn::Path::mma_fp4,
-            "quant=attn-dense=fp4 and quant=attn-sparse=fp4 parse cleanly");
-    const model::Options qai = parse({"quant=attn=int8"});
-    require(qai.overrides.dense == attn::Path::mma_int8 && qai.overrides.sparse == attn::Path::mma_int8,
-            "quant=attn=int8 sets both dense and sparse");
-    require(parse({"quant=attn-sparse=fp8", "quant=vae-video-dec=int4"}).overrides.sparse == attn::Path::mma_fp8 &&
-                parse({"quant=vae-video-dec=int4"}).vae_decode_precision == tela::vae::DecodePrecision::int4 &&
-                parse({"quant=vae-video-dec=int8:bf16"}).vae_decode_precision == tela::vae::DecodePrecision::int8_bf16 &&
-                parse({"quant=VAE-VIDEO-DEC=INT8:BF16"}).vae_decode_precision == tela::vae::DecodePrecision::int8_bf16 &&
-                parse({"quant=vae-video-dec=int8"}).vae_decode_precision == tela::vae::DecodePrecision::int8,
-            "quant=attn-sparse=fp8 and quant=vae-video-dec=int8|int8:bf16|int4 parse cleanly");
-    const model::Options q2 = parse({"quant=DIT=INT8", "quant=ATTN-DENSE=INT8", "quant=VAE-VIDEO-DEC=INT8"}, q);
-    require(q2.overrides.weights == linear::Format::int8 && q2.overrides.dense == attn::Path::mma_int8 &&
-                q2.video_vae_decode == model::k_vae_int8_file && !q2.is_vae_encode_int8,
-            "incremental quant updates (tela_set path) and case-insensitivity");
-    require(parse({"quant=attn-dense=f16"}).overrides.dense == attn::Path::mma_int8_f16, "quant=attn-dense=f16");
-    require(parse({"quant=dit=w4a4"}).overrides.weights == linear::Format::int4 &&
-                parse({"quant=DIT=W4A4"}).overrides.weights == linear::Format::int4 &&
-                parse({"quant=dit=w4a8"}).overrides.weights == linear::Format::int4 &&
-                parse({"quant=dit=w4a8"}).overrides.linear == linear::Path::w4a8 &&
-                parse({"quant=dit=w4a8", "quant=dit=w4a4"}).overrides.linear == linear::Path::base,
-            "quant=dit=w4a4 and quant=dit=w4a8 parse cleanly");
-    for (const char* bad_quant : {"quant=", "quant=on", "quant=dit=", "quant==int8", "quant=dit=int8=extra",
-                                  "quant=foo=int8", "quant=dit=int4", "quant=dit=fp4", "quant=dit=fp4a8", "quant=dit=nvfp4-a8",
-                                  "quant=dense=fp8", "quant=sparse=fp8", "quant=vae-enc=fp16", "quant=vae-dec=int8",
-                                  "quant=audio=fp32", "quant=attn=f16", "quant=vae-video-enc=fp4", "quant=vae-video-dec=fp4",
-                                  "quant=vae-video-dec=fp8", "quant=dit=fp8", "quant=attn-dense=bf16",
-                                  "quant=attn-sparse=f16", "quant=text=fp16"}) {
-      expect_rejected(bad_quant, "quant");
-    }
-    require(preset_error("quant=vae-video-enc=fp16\nquant=attn-dense=int8\n").empty(), "quant works in preset files");
+    test_quant_parsing();
     {
       check::ScratchDir scratch("engine_options_quant_preset");
       const fs::path qfile = scratch.dir / "engine_options_quant_preset.txt";
@@ -2671,107 +2783,7 @@ int main(int argc, char** argv) {
                     "two distinct explicit LoRAs preserved untouched with zero warning");
           }
 
-          {
-            const fs::path log_models = scratch / "silent_probe_models";
-            fs::create_directories(log_models / "diffusion_models");
-            fs::create_directories(log_models / "vae");
-            fs::create_directories(log_models / "loras");
-            fs::create_directories(log_models / "refmods");
-            fs::create_directories(log_models / "text_encoders");
-            const fs::path ckpt_f = log_models / "diffusion_models" / "minimax-h3-test.safetensors";
-            const fs::path vae_f = log_models / "vae" / model::k_vae_fp16_file;
-            const fs::path vae_d = log_models / "vae" / model::k_vae_int8_file;
-            const fs::path aud_f = log_models / "vae" / "minimax_h3_audio_vae_fp32.safetensors";
-            const fs::path lora_f = log_models / "loras" / "test_lora.safetensors";
-            const fs::path ref_f = log_models / "refmods" / "test_rm.safetensors";
-            const fs::path up_f = log_models / "diffusion_models" / "seedvr2_test.safetensors";
-            write_h3_stub(ckpt_f, true);
-            {
-              const std::uint16_t z = 0x3f80;
-              const tela::TensorView tv{tela::Dtype::bf16, {1, 1}, reinterpret_cast<const std::byte*>(&z), sizeof(z)};
-              const std::vector<std::pair<std::string, tela::TensorView>> lt = {
-                  {"blocks.0.attn.qkv_proj.lora_down.weight", tv}};
-              tela::write_safetensors(lora_f, lt);
-            }
-            std::ofstream(vae_f) << "v";
-            std::ofstream(vae_d) << "vd";
-            std::ofstream(aud_f) << "a";
-            std::ofstream(ref_f) << "r";
-            std::ofstream(up_f) << "u";
-            const tela::parse::ModelRoot lroot{log_models, "test"};
-            const std::span<const tela::parse::ModelRoot> lroots(&lroot, 1);
-
-            const std::string silent_rm = capture_stderr([&] {
-              require(tela::parse::resolve_model("minimax-h3-test.safetensors", "diffusion_models", lroots, "checkpoint",
-                                               true, false) == ckpt_f,
-                      "silent resolve_model resolves bare filename");
-              require(engine::resolve_upscaler_path("seedvr2_test.safetensors", lroots, false) == up_f,
-                      "silent resolve_upscaler_path resolves bare filename");
-              require(tela::refmod::resolve_path("test_rm", lroots, false) == ref_f,
-                      "silent refmod::resolve_path resolves bare name");
-              model::Options mo{};
-              model::resolve_vae_paths(mo, lroots, true, false);
-              engine::Options eo{};
-              eo.loras.push_back({.path = "test_lora.safetensors", .strength = 1.f});
-              engine::resolve_loras(eo, lroots, true, false);
-            });
-            require(silent_rm.empty(), "emit_log=false must suppress all model resolution logs, got: " + silent_rm);
-
-            const std::string loud_rm = capture_stderr([&] {
-              (void)tela::parse::resolve_model("minimax-h3-test.safetensors", "diffusion_models", lroots, "checkpoint",
-                                             true, true);
-            });
-            require(count_substr(loud_rm, "model checkpoint=") == 1,
-                    "emit_log=true must emit checkpoint log exactly once, got: " + loud_rm);
-
-            const engine::Family* h3_fam = nullptr;
-            for (const engine::Family& f : engine::families()) {
-              if (std::string_view(f.name) == "h3") h3_fam = &f;
-            }
-            require(h3_fam != nullptr && h3_fam->validate != nullptr, "h3 family available");
-            const std::string val_ckpt = "checkpoint=" + ckpt_f.string();
-            const std::string val_models = "models=" + log_models.string();
-            const std::vector<std::string_view> val_pairs = {
-                val_ckpt, val_models, "lora=test_lora.safetensors:1.0", "refmod=test_rm"};
-            const engine::Options val_opts = engine::parse(val_pairs);
-            const std::string val_stderr = capture_stderr([&] { h3_fam->validate(val_opts); });
-            require(val_stderr.find("model ") == std::string::npos && val_stderr.find("anyflow2") == std::string::npos,
-                    "h3 validate_options must emit zero model/anyflow2 logs, got: " + val_stderr);
-
-            const CliResult dry_auto = run_h3(
-                h3_bin, {"render", "--prompt", "hi", "--models", log_models.string(), "--dry-run"});
-            require(dry_auto.code == 0, "--dry-run auto preset succeeded: " + dry_auto.output);
-            require(dry_auto.output.find("model ") == std::string::npos,
-                    "--dry-run must not leak model logs to stderr/stdout: " + dry_auto.output);
-            const auto dry_auto_j = nlohmann::json::parse(dry_auto.output);
-            require(dry_auto_j.contains("preset") && dry_auto_j.contains("preset_auto") &&
-                        dry_auto_j["preset"].is_string() && dry_auto_j["preset_auto"].is_boolean(),
-                    "--dry-run JSON exposes preset and preset_auto");
-            if (!engine::find_default_preset(h3_bin.parent_path()).empty()) {
-              require(!dry_auto_j["preset"].get<std::string>().empty() && dry_auto_j["preset_auto"].get<bool>(),
-                      "--dry-run auto-loads default.txt when installed");
-            }
-
-            const CliResult dry_explicit = run_h3(
-                h3_bin,
-                {"render", "--prompt", "hi", "--preset", custom_preset.string(), "--models", log_models.string(),
-                 "--dry-run"});
-            require(dry_explicit.code == 0, "--dry-run explicit preset succeeded: " + dry_explicit.output);
-            const auto dry_exp_j = nlohmann::json::parse(dry_explicit.output);
-            require(dry_exp_j["preset"].get<std::string>().find("custom_preset.txt") != std::string::npos &&
-                        !dry_exp_j["preset_auto"].get<bool>(),
-                    "--dry-run explicit --preset reports path with preset_auto=false");
-
-            const CliResult dry_ckpt = run_h3(
-                h3_bin,
-                {"render", "--prompt", "hi", "--checkpoint", ckpt_f.string(), "--models", log_models.string(),
-                 "--dry-run"});
-            require(dry_ckpt.code == 0, "--dry-run explicit checkpoint succeeded: " + dry_ckpt.output);
-            const auto dry_ckpt_j = nlohmann::json::parse(dry_ckpt.output);
-            require(dry_ckpt_j["preset"].get<std::string>().empty() && !dry_ckpt_j["preset_auto"].get<bool>(),
-                    "--dry-run explicit --checkpoint clears preset and preset_auto");
-          }
-
+          test_multi_audio_and_dry_run(scratch, h3_bin, custom_preset);
           test_doctor_diagnostics(scratch, h3_bin, argc, argv);
         }
 

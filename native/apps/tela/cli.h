@@ -23,7 +23,7 @@ inline std::string usage_text() {
       "                   [--size <0.92mp|WxH> | --width <w> --height <h>] [--frames <n>] [--seed <n|-1>]\n"
       "                   [--sampler <lcm|euler|piflow|res_multistep|res_2s|er_sde|euler_ancestral|dpmpp_2m|dpmpp_2m_sde|dpmpp_3m_sde>] [--steps <n>] [--knots <csv>] [--cfg <float>] [--shift <vid/aud>]\n"
       "                   [--guidance off|linear|zero-star[:zero-init]|apg[:eta[:norm_thresh[:momentum]]]|tcfg|norm=<f>[:pre|:post],...] [--slg off|<blocks>[:scale=<f>][:range=<a..b>][:rescale=<0..1>]]\n"
-      "                   [--spectral off|on[:<delta>[:<min_scale>]]|fixed:<schedule>]\n"
+      "                   [--spectral [off|on[:<delta>[:<min_scale>]]|fixed:<schedule>]]\n"
       "                   [--audio forced|generate|none|<path>[:<start>-<end>]]\n"
       "                   [--lora none|file[:s[:fold|branch|ref]]] [--dial none|<name|path>[:strength[:hold]] ...]\n"
       "                   [--quant <part>=<type> ...] [--text-encoder <file>] [--plato-key <path>] [--dwd-adapter <path>] [--image-vae auto|off|<path>]\n"
@@ -55,6 +55,7 @@ inline std::string usage_text() {
       "       [--refiner-residency auto|host] (H3 only, host uses about 1.5 GiB of system RAM)\n"
       "       [--window-frames <0|n>] [--window-overlap <0|n>] [--window-rope local|global] [--window-blend auto|average|pin[:carry]|warmup[:steps[:carry]]]\n"
       "output: omit -o (or pass a folder) to auto-name inside $TELA_OUTPUT_DIR (default: ~/tela-output/) using --name / $TELA_OUTPUT_NAME; never overwrites unless TELA_OVERWRITE=1\n"
+      "speed: --spark [on|off] enables sparse attention; --spectral [on|off|fixed:<schedule>] runs coarse-to-fine DCT diffusion, default off, e.g. --spectral on or --spectral fixed:0.65@0,1.0@2\n"
       "hud:   --preview <auto|on|off|linear|vae|path>[:fps=<N>] (default auto: live HUD on TTY; auto-downloads 9.9 MB taeh3_decoder_int8.safetensors or uses taeh3.safetensors / linear fallback)\n"
       "       --preview-scale <0.5..4> (default 1: scale live preview and final Kitty image)\n"
       "env:   TELA_MODELS (primary/write root, default ~/.tela/models), COMFYUI_MODELS (read-only fallback, default ~/ComfyUI/models, set off to disable), TELA_CACHE (default ~/.cache/tela), TELA_SPILL_DIR (default $TELA_CACHE/spill), TELA_OUTPUT_DIR (default ~/tela-output), TELA_OUTPUT_NAME, TELA_OVERWRITE, TELA_CRF (default 16), TELA_FFMPEG, TELA_FFPROBE, TELA_VRAM_BUDGET, TELA_RAM_BUDGET, TELA_GPU_LIMIT, TELA_PRELOAD_CODECS, TELA_PREVIEW_PROTO, TELA_API_KEY, TELA_OFFLINE, HF_TOKEN, CIVITAI_TOKEN";

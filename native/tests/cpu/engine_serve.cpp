@@ -1200,14 +1200,21 @@ void test_spectral_http_policy() {
     return false;
   };
   const engine::OptionDef* def = engine::find_option("spectral", nullptr);
-  require(def != nullptr && def->kind == engine::OptionKind::text && def->http == engine::HttpPolicy::allow,
-          "spectral is a text option allowed over HTTP");
+  require(def != nullptr && def->kind == engine::OptionKind::flag && def->http == engine::HttpPolicy::allow,
+          "spectral is a flag option allowed over HTTP");
   require(!in_family("spectral"), "spectral lives in the engine table, not the h3 family table");
   for (const std::string_view key : {"spectral-trace", "spectral-delta", "spectral-min-scale", "spectral-schedule", "spectral-calib"})
     require(engine::find_option(key, nullptr) == nullptr, "the retired option is gone: " + std::string(key));
 
   const engine::ModelSpec tela_video{.family = "h3", .supports_video = true, .supports_controlnet = true,
                                       .supports_spectral_trace = true};
+  for (const nlohmann::json& body : {nlohmann::json{{"prompt", "p"}, {"spectral", true}},
+                                     nlohmann::json{{"prompt", "p"}, {"spectral", false}},
+                                     nlohmann::json{{"prompt", "p"}, {"spectral", "fixed:0.65@0,1.0@2"}}}) {
+    cli::RenderSpec sp;
+    cli::parse_spec_json(body, sp, cli::SpecPolicy::http_upload, h3_fam);
+    cli::preflight_validate_options(sp.options, h3_fam, &tela_video);
+  }
   const std::vector<std::string> valid = {"spectral=fixed:30x54@0,38x68@1"};
   cli::preflight_validate_options(valid, h3_fam, &tela_video);
   for (const char* bad : {"spectral=fixed:garbage", "spectral=fixed:0.65@0,"}) {

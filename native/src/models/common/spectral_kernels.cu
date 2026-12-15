@@ -53,7 +53,8 @@ void require_dims(int h, int w) {
   require(h >= 2 && h <= k_max_spectral_dim && w >= 2 && w <= k_max_spectral_dim, "plane size out of range");
 }
 
-bool disjoint(const void* a, std::size_t a_bytes, const void* b, std::size_t b_bytes) {
+bool disjoint(const void* a, std::size_t a_bytes, const void* b, std::size_t b_bytes) noexcept {
+  if (a_bytes == 0 || b_bytes == 0) return true;
   const auto a0 = reinterpret_cast<std::uintptr_t>(a), b0 = reinterpret_cast<std::uintptr_t>(b);
   return a0 + a_bytes <= b0 || b0 + b_bytes <= a0;
 }
@@ -63,7 +64,7 @@ struct Region {
   std::size_t bytes;
 };
 
-bool all_disjoint(std::initializer_list<Region> regions) {
+bool all_disjoint(std::initializer_list<Region> regions) noexcept {
   for (auto a = regions.begin(); a != regions.end(); ++a)
     for (auto b = a + 1; b != regions.end(); ++b)
       if (!disjoint(a->ptr, a->bytes, b->ptr, b->bytes)) return false;

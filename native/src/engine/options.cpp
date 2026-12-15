@@ -87,10 +87,11 @@ void apply_spectral(Options& opts, std::string_view key, std::string_view value)
   } else if (head == "fixed") {
     next.mode = spectral::Mode::fixed;
     next.schedule_spec = std::string(trim(rest));
-    if (next.schedule_spec.empty()) fail(key, value, "wanted fixed:<schedule>");
+    if (next.schedule_spec.empty())
+      fail(key, value, "wanted fixed:<schedule>, e.g. fixed:0.65@0,1.0@2 or fixed:30x52@0,46x80@2");
     spectral::validate_schedule_syntax(next.schedule_spec);
   } else if (head != "off" || colon != std::string_view::npos) {
-    fail(key, value, "wanted off, on[:<delta>[:<min_scale>]] or fixed:<schedule>");
+    fail(key, value, "wanted off, on[:<delta>[:<min_scale>]], or fixed:<schedule>");
   }
   opts.spectral = std::move(next);
 }
@@ -374,7 +375,7 @@ std::span<const OptionDef> option_defs() noexcept {
       {"capture-hessians", OptionKind::host_path, HttpPolicy::deny},
       {"lora", OptionKind::model_asset, HttpPolicy::deny, OptionRole::none, "loras", true},
       {"dial", OptionKind::model_asset, HttpPolicy::bare_model_id, OptionRole::none, "dials", true, false, true},
-      {"spectral", OptionKind::text, HttpPolicy::allow},
+      {"spectral", OptionKind::flag, HttpPolicy::allow},
       {"format", OptionKind::text, HttpPolicy::deny},
       {"hadamard", OptionKind::flag, HttpPolicy::deny},
       {"device", OptionKind::integer, HttpPolicy::deny},
