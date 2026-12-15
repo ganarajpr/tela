@@ -146,6 +146,7 @@ struct F1AudioWeights {
   static constexpr int k_block_count = 4;
   bool enabled = false;
   bool video_mlp_enabled = false;
+  bool ref_bf16 = false;
   const __nv_bfloat16* head_adaln = nullptr;
   const float* head_adaln_bias = nullptr;
   const __nv_bfloat16* audio_out_w = nullptr;
@@ -337,6 +338,8 @@ struct W4A4LoadOptions {
   bool enable_video_mlp = false;
   std::size_t vram_budget = 0;
   bool nvfp4_hadamard = false;
+  std::filesystem::path bake_dwd_adapter;
+  bool baked_dwd = false;
   CalibrateProgress on_calibrate;
 };
 

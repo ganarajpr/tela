@@ -32,6 +32,17 @@ tela quantize \
   -o "$TELA_MODELS/diffusion_models/custom-nvfp4.safetensors"
 ```
 
+### 1b. NVFP4 with the pi-H3 DWD adapter baked in
+
+`--dwd-adapter` on an NVFP4 export applies the adapter's DiT overlay and LoRA deltas before quantizing, and records `tela.baked_dwd_adapter` (file name, size, content hash) in the safetensors metadata. The pi-H3 F1 audio reference (blocks 46..49 MLP and the audio head from the unmodified base, or from `--pih3-f1-audio <donor>`) is baked as bf16 `tela_f1_ref.*` tensors (about 1.9 GB). Render with the same adapter: the DiT overlay and fold are skipped and only the DWD head is loaded from the adapter. A different adapter, or `--dwd-adapter` on an NVFP4 file with no baked DWD, is refused. `--pih3-split-b46-lora` is skipped on baked files. Use `--quant attn=fp8` (fp4 attention produces seams through the DWD head).
+
+```bash
+tela quantize --format nvfp4 --in <base_int8.safetensors> --dwd-adapter <pi_h3_adapter.safetensors> \
+  --act-scales <h3-act-scales.safetensors> -o "$TELA_MODELS/diffusion_models/<name>_dwd_nvfp4.safetensors"
+tela render --checkpoint <name>_dwd_nvfp4.safetensors --quant dit=nvfp4 --quant attn=fp8 \
+  --dwd-adapter <pi_h3_adapter.safetensors> --pih3-f1-audio on ...
+```
+
 ### 2. Quantize a text encoder (explicit `--in` path required)
 
 `tela quantize` auto-detects text encoder checkpoints when given their full path and exports W4A8 (`--format int4`) or Blackwell NVFP4 (`--format nvfp4`).

@@ -464,6 +464,7 @@ std::optional<F1Span> find_f1_span(const Model& model, const plan::Position& at,
   const F1AudioWeights& f1 = model.weights.f1_audio;
   const int k = at.block - F1AudioWeights::k_first_block;
   const gpu::Precision& precision = model.profile.precision;
+  if (f1.ref_bf16) return F1Span{begin, rows, make_mlp(f1.fc1[k], f1.fc2[k], linear::Format::bf16, precision.linear, {}, {}, 0)};
   return F1Span{begin, rows, make_mlp(f1.fc1[k], f1.fc2[k], precision.weights, precision.linear, {}, {}, swiglu_chunk)};
 }
 
@@ -764,6 +765,12 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
         if (fuse_gate) split_mlp.add_to(mc, ada, gate, nn::MlpHooks{.tap_fc1_slot = 2});
         else split_mlp.forward(mc, ada, h_full, h_full, nn::MlpHooks{.tap_fc1_slot = 2});
       });
+    }
+    if (w.f1_audio.ref_bf16 && F1AudioWeights::covers(i) && (w.f1_audio.enabled || w.f1_audio.video_mlp_enabled)) {
+      const int k = i - F1AudioWeights::k_first_block;
+      const nn::Tensor<__nv_bfloat16> h_f1{nullptr, std::min(rows, k_video_mlp_chunk), hidden};
+      const nn::Mlp f1_mlp = make_mlp(w.f1_audio.fc1[k], w.f1_audio.fc2[k], linear::Format::bf16, lin_path, {}, {}, 0);
+      scoped(mc, [&] { f1_mlp.forward(mc, ada, h_f1, h_f1); });
     }
     if (model.ref_lora != nullptr && ref_rows > 0) {
       const bool has_fc1 = model.ref_lora->has_fc1(i);

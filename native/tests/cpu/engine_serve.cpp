@@ -900,8 +900,8 @@ void test_status_cancel_and_legacy_sidecars() {
   require(sj.contains("capabilities") && sj["capabilities"]["pih3_f1_audio"] == true &&
               sj["capabilities"]["pih3_video_mlp"] == true && sj["capabilities"]["dwd_rgb_fold"] == true &&
               sj["capabilities"]["motion_context"] == true && sj["capabilities"]["pih3_split_b46"] == true &&
-              sj["capabilities"]["x0_context"] == true,
-          "GET /status advertises pih3_f1_audio, pih3_video_mlp, dwd_rgb_fold, motion_context, pih3_split_b46 and x0_context capabilities: " + status->body);
+              sj["capabilities"]["x0_context"] == true && sj["capabilities"]["nvfp4_dwd"] == true,
+          "GET /status advertises pih3_f1_audio, pih3_video_mlp, dwd_rgb_fold, motion_context, pih3_split_b46, x0_context and nvfp4_dwd capabilities: " + status->body);
   const auto status_post = cli_http.Post("/status", auth, "", "application/json");
   require(status_post && status_post->status == 405 && status_post->get_header_value("Allow") == "GET",
           "POST /status is 405 with Allow: GET");

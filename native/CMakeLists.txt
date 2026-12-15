@@ -229,6 +229,7 @@ h3_apply_warnings(h3_engine_util)
 
 add_library(h3_dit STATIC
   src/models/h3/layout.cpp
+  src/models/h3/baked_dwd.cpp
   src/models/h3/lora_policy.cpp
   src/models/h3/step_head.cpp
   src/models/h3/dit.cpp
@@ -534,6 +535,7 @@ if(H3_TESTS)
   h3_add_test(cpu kernels_w4a4_c tests/cpu/kernels_w4a4_c.cpp h3_kernels tela_w4a4)
   h3_add_test(cpu layout_regroup tests/cpu/layout_regroup.cpp h3_dit)
   h3_add_test(cpu lora_kohya tests/cpu/lora_kohya.cpp h3_lora h3_dit)
+  h3_add_test(cpu model_baked_dwd tests/cpu/model_baked_dwd.cpp h3_dit h3_h3_pipeline h3_engine)
   h3_add_test(cpu model_anyflow2 tests/cpu/model_anyflow2.cpp h3_dit h3_engine)
   h3_add_test(cpu model_linears tests/cpu/model_linears.cpp h3_dit)
   h3_add_test(cpu model_modulation tests/cpu/model_modulation.cpp h3_dit h3_engine)

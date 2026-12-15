@@ -1,4 +1,5 @@
 #include "models/h3/dit_graph.h"
+#include "models/h3/baked_dwd.h"
 #include "models/h3/dit_weights_internal.h"
 #include "models/h3/dit_sampler_internal.h"
 #include "models/h3/lora_policy.h"
@@ -736,6 +737,43 @@ void load_f1_audio(Model& model, const detail::Load& base, const std::filesystem
                               src_path.filename().string(), double(model.heap.used() - heap_before) / (1024.0 * 1024.0)));
 }
 
+void load_f1_baked(Model& model, const detail::Load& base, const std::vector<lora::Linear>& linears,
+                   bool load_audio_head, bool load_video_mlp) {
+  using bf16 = __nv_bfloat16;
+  const std::string prefix(k_baked_f1_prefix);
+  const lora::Linear& probe = linears[std::size_t(F1AudioWeights::k_first_block) * 4 + 2];
+  if (!detail::has_tensor(base, prefix + detail::strip_diffusion_prefix(probe.key) + ".weight")) {
+    log("f1_audio", "skipped: this checkpoint has no baked pi-H3 F1 reference tensors (it was quantized without them or "
+                    "from a base without an audio stream); the pi-H3 audio head runs unmodified, so audio will differ from the INT8 path");
+    return;
+  }
+  const lora::Stack no_stack;
+  std::optional<Safetensors> no_overlay;
+  detail::Load l = detail::make_load(base.path, base.file, no_stack, model.heap, base.stream, {}, no_overlay, base.uploader);
+  F1AudioWeights& f1 = model.weights.f1_audio;
+  const std::size_t heap_before = model.heap.used();
+  if (load_audio_head) {
+    f1.head_adaln = detail::upload<bf16>(l, prefix + "final_layer.adaln_proj.linear.weight", {2 * hidden, curve_dim});
+    f1.head_adaln_bias = detail::upload_adaln_bias(l, prefix + "final_layer.adaln_proj.linear.bias", 2 * hidden);
+    load_output_head(l, prefix + "final_layer.audio_out", audio_in, 1, f1.audio_out_w, f1.audio_out_b, true);
+  }
+  for (int k = 0; k < F1AudioWeights::k_block_count; ++k) {
+    const std::size_t at = std::size_t(F1AudioWeights::k_first_block + k) * 4;
+    for (int j = 2; j < 4; ++j) {
+      lora::Linear lin = linears[at + j];
+      lin.key = prefix + detail::strip_diffusion_prefix(lin.key);
+      (j == 2 ? f1.fc1 : f1.fc2)[k] = detail::load_linear(l, lin, linear::Format::bf16);
+    }
+  }
+  f1.ref_bf16 = true;
+  f1.enabled = load_audio_head;
+  f1.video_mlp_enabled = load_video_mlp;
+  log("f1_audio", std::format("loaded {}baked bf16 reference blocks {}..{} MLP (audio={}, video_mlp={}) ({:.1f} MB)",
+                              load_audio_head ? "head + " : "", F1AudioWeights::k_first_block,
+                              F1AudioWeights::k_first_block + F1AudioWeights::k_block_count - 1, load_audio_head,
+                              load_video_mlp, double(model.heap.used() - heap_before) / (1024.0 * 1024.0)));
+}
+
 void load_split_b46(Model& model, const detail::Load& base, const std::filesystem::path& lora_path,
                     const std::vector<lora::Linear>& linears) {
   using linear::Format;
@@ -997,12 +1035,18 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   load_non_block_weights(file, l, w);
   if (w4a4.enable_f1_audio || w4a4.enable_video_mlp) {
     const bool audio_head = w4a4.enable_f1_audio && w.has_audio;
-    if (!w4a4.adapter_overlay.empty() && (audio_head || w4a4.enable_video_mlp))
+    if (w4a4.baked_dwd && self_contained_nvfp4) {
+      if (!w4a4.f1_audio_donor.empty())
+        log("f1_audio", "the F1 donor was fixed when this checkpoint was quantized; ignoring the --pih3-f1-audio donor path");
+      if (audio_head || w4a4.enable_video_mlp) load_f1_baked(model, l, linears, audio_head, w4a4.enable_video_mlp);
+    } else if (!w4a4.adapter_overlay.empty() && (audio_head || w4a4.enable_video_mlp))
       load_f1_audio(model, l, w4a4.f1_audio_donor, linears, audio_head, w4a4.enable_video_mlp);
     else log("f1_audio", "skipped: needs a pi-H3 adapter overlay (and an audio stream for --pih3-f1-audio)");
   }
   if (!w4a4.split_b46_lora.empty()) {
-    if (!w4a4.adapter_overlay.empty()) load_split_b46(model, l, w4a4.split_b46_lora, linears);
+    if (w4a4.baked_dwd)
+      log("dit", "split_b46: skipped on a baked NVFP4 checkpoint (it needs the pre-overlay INT8/BF16 blocks 46..49); use the INT8 path for --pih3-split-b46-lora");
+    else if (!w4a4.adapter_overlay.empty()) load_split_b46(model, l, w4a4.split_b46_lora, linears);
     else log("dit", "split_b46: skipped, needs a pi-H3 adapter overlay (--dwd-adapter)");
   }
 

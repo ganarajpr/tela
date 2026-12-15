@@ -14,6 +14,7 @@
 #include "lora/ref_branch.h"
 #include "models/common/sampler.h"
 #include "models/common/vram.h"
+#include "models/h3/baked_dwd.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/dwd_head.h"
 #include "models/h3/hessian_h3.h"
@@ -71,15 +72,6 @@ void write_text(const std::string& text) {
 
 std::string meta_quant_name(const gpu::Precision& p) {
   return p.weights == linear::Format::int8 ? "int8" : parse::ascii_lower(model::quant_label(p));
-}
-
-std::vector<lora::File> effective_loras(const model::Options& options, bool dwd_has_dit) {
-  std::vector<lora::File> files = options.loras;
-  if (dwd_has_dit && std::none_of(files.begin(), files.end(), [&](const lora::File& f) {
-        return models::h3::same_file_path(f.path, options.dwd_adapter);
-      }))
-    files.push_back({.path = options.dwd_adapter, .strength = 1.f, .apply = lora::Apply::fold});
-  return files;
 }
 
 std::vector<lora::File> loras_with(std::span<const lora::File> all, lora::Apply apply) {
@@ -154,11 +146,29 @@ void check_files(const model::Options& opts, bool check_render_inputs = false) {
   models::h3::check_canvas_options(opts);
 }
 
+void resolve_baked_dwd(model::Options& options) {
+  options.is_dwd_baked = false;
+  std::error_code ec;
+  if (options.dwd_adapter.empty() || !fs::is_regular_file(options.dwd_adapter, ec) ||
+      !fs::is_regular_file(options.checkpoint, ec))
+    return;
+  std::optional<Safetensors> ckpt;
+  try {
+    ckpt.emplace(options.checkpoint);
+  } catch (const std::exception&) {
+    return;
+  }
+  const std::optional<model::BakedDwd> baked = model::read_baked_dwd(*ckpt);
+  if (!baked) return;
+  model::check_baked_dwd_matches(*baked, options.dwd_adapter, options.checkpoint);
+  options.is_dwd_baked = true;
+}
+
 model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& overlay,
                                       model::CalibrateProgress on_cal = {}) {
   return {.act_scales = o.act_scales, .hessians_dir = o.hessians, .adapter_overlay = overlay,
           .explicit_models_dir = o.has_explicit_models ? o.models : fs::path{}, .spill_dir = o.spill_dir,
-          .f1_audio_donor = o.pih3_f1_audio_donor, .split_b46_lora = o.pih3_split_b46_lora, .enable_f1_audio = o.is_pih3_f1_audio, .enable_video_mlp = o.is_pih3_video_mlp, .vram_budget = o.vram_budget_bytes, .nvfp4_hadamard = o.is_nvfp4_hadamard, .on_calibrate = std::move(on_cal)};
+          .f1_audio_donor = o.pih3_f1_audio_donor, .split_b46_lora = o.pih3_split_b46_lora, .enable_f1_audio = o.is_pih3_f1_audio, .enable_video_mlp = o.is_pih3_video_mlp, .vram_budget = o.vram_budget_bytes, .nvfp4_hadamard = o.is_nvfp4_hadamard, .baked_dwd = o.is_dwd_baked, .on_calibrate = std::move(on_cal)};
 }
 
 void build_default_knots(model::Options& options, const char* head_source = nullptr) {
@@ -225,6 +235,7 @@ model::Options resolve_options(model::Options options, bool query_gpu = true) {
                               ? dm
                               : parse::resolve_model(options.dwd_adapter, "loras", roots, "dwd_adapter");
   }
+  resolve_baked_dwd(options);
   if (!options.pih3_f1_audio_donor.empty())
     options.pih3_f1_audio_donor =
         parse::resolve_model(options.pih3_f1_audio_donor, "diffusion_models", roots, "pih3-f1-audio");
@@ -419,9 +430,9 @@ class H3Pipeline final : public engine::Pipeline {
     const auto start = Clock::now();
     model::Options next = resolve_options(model::parse(common));
     const gpu::Profile profile = model::pick_profile(gpu::read(next.device), next);
-    const std::vector<lora::File> next_eff = effective_loras(next, model::has_dit_adapter_tensors(next.dwd_adapter));
+    const std::vector<lora::File> next_eff = model::effective_loras(next, model::has_dit_adapter_tensors(next.dwd_adapter));
     const std::vector<lora::File> cur_eff =
-        configured_ ? effective_loras(options_, model::has_dit_adapter_tensors(options_.dwd_adapter))
+        configured_ ? model::effective_loras(options_, model::has_dit_adapter_tensors(options_.dwd_adapter))
                     : std::vector<lora::File>{};
     const fs::path next_overlay = model::resolve_adapter_overlay(next);
     check_files(next);
@@ -633,7 +644,11 @@ class H3Pipeline final : public engine::Pipeline {
     const model::Options& next = stage.next_options;
     const bool dwd_has_dit = model::has_dit_adapter_tensors(next.dwd_adapter);
     model::W4A4LoadOptions w4a4_opts = make_w4a4_opts(next, overlay);
-    if (dwd_has_dit)
+    if (next.is_dwd_baked)
+      log("dwd_adapter", std::format("{} has {} baked into its DiT weights; head-only DWD from {}",
+                                     next.checkpoint.filename().string(), next.dwd_adapter.filename().string(),
+                                     next.dwd_adapter.filename().string()));
+    else if (dwd_has_dit)
       log("dwd_adapter", std::format("folding DiT adapter overlay + LoRA from {}", next.dwd_adapter.filename().string()));
     else if (!overlay.empty())
       log("adapter_overlay", std::format("folding DiT adapter overlay + LoRA from {}{}", overlay.filename().string(),
@@ -825,7 +840,7 @@ void validate_options(const engine::Options& common) {
   check_files(opts, true);
   std::error_code ec;
   if (fs::file_size(opts.checkpoint, ec) >= 8 && !ec) {
-    const std::vector<lora::File> eff_loras = effective_loras(opts, model::has_dit_adapter_tensors(opts.dwd_adapter));
+    const std::vector<lora::File> eff_loras = model::effective_loras(opts, model::has_dit_adapter_tensors(opts.dwd_adapter));
     model::validate_head_compat(opts.checkpoint, eff_loras, opts.dwd_adapter, model::resolve_adapter_overlay(opts));
   }
 }
@@ -837,18 +852,21 @@ void quantize_model(const engine::Options& common, const fs::path& out_path, cud
   cudaDeviceProp prop{};
   CUDA_CHECK(cudaGetDeviceProperties(&prop, opts.device));
   const fs::path overlay = model::resolve_adapter_overlay(opts);
-  const std::vector<lora::File> eff_loras = effective_loras(opts, model::has_dit_adapter_tensors(opts.dwd_adapter));
+  const std::vector<lora::File> eff_loras = model::effective_loras(opts, model::has_dit_adapter_tensors(opts.dwd_adapter));
   model::validate_head_compat(opts.checkpoint, eff_loras, opts.dwd_adapter, overlay);
   for (const lora::File& lf : eff_loras)
     if (lf.apply == lora::Apply::branch)
       throw std::runtime_error("tela quantize folds LoRAs into exported weights; drop :branch from --lora " +
                                lf.path.filename().string());
   const lora::Stack stack = lora::open(eff_loras, model::linears(), model::lora_policy());
-  const model::W4A4LoadOptions w4a4_opts = make_w4a4_opts(
+  model::W4A4LoadOptions w4a4_opts = make_w4a4_opts(
       opts, overlay,
       make_calibrate_cb(fn, ctx, prop.major * 10 + prop.minor, parse::clean_gpu_name(prop.name),
                         opts.quantize_format == linear::Format::nvfp4 ? "NVFP4" : "W4A4",
                         opts.vram_budget_bytes, stream, out_path.filename().string()));
+  if (opts.quantize_format == linear::Format::nvfp4 && !opts.dwd_adapter.empty() &&
+      model::has_dit_adapter_tensors(opts.dwd_adapter))
+    w4a4_opts.bake_dwd_adapter = opts.dwd_adapter;
   if (opts.quantize_format == linear::Format::nvfp4)
     model::export_self_contained_nvfp4(opts.checkpoint, stack, out_path, stream, w4a4_opts);
   else
@@ -949,9 +967,20 @@ const char* quant_label(const gpu::Precision& p) noexcept {
   return "W4A4";
 }
 
+std::vector<lora::File> effective_loras(const Options& options, bool dwd_has_dit) {
+  std::vector<lora::File> files = options.loras;
+  const DwdLoadPlan plan = plan_dwd_load(dwd_has_dit, false, options.is_dwd_baked);
+  if (plan.fold_adapter && std::none_of(files.begin(), files.end(), [&](const lora::File& f) {
+        return models::h3::same_file_path(f.path, options.dwd_adapter);
+      }))
+    files.push_back({.path = options.dwd_adapter, .strength = 1.f, .apply = lora::Apply::fold});
+  return files;
+}
+
 std::filesystem::path resolve_adapter_overlay(const Options& options) {
   std::filesystem::path overlay;
-  if (has_dit_overlay_tensors(options.dwd_adapter)) overlay = options.dwd_adapter;
+  if (plan_dwd_load(false, has_dit_overlay_tensors(options.dwd_adapter), options.is_dwd_baked).overlay_adapter)
+    overlay = options.dwd_adapter;
   for (const lora::File& f : options.loras) {
     if (!has_dit_overlay_tensors(f.path)) continue;
     if (!overlay.empty() && models::h3::same_file_path(overlay, f.path)) continue;

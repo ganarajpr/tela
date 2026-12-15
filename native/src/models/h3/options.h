@@ -57,6 +57,7 @@ struct Options : engine::Options {
   bool is_window_rope_global = false;
   engine::WindowBlend window_blend{};
   std::filesystem::path dwd_adapter;
+  bool is_dwd_baked = false;
   bool is_pih3_f1_audio = false;
   std::filesystem::path pih3_f1_audio_donor;
   bool is_pih3_video_mlp = false;
@@ -123,6 +124,7 @@ gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options);
 
 const char* quant_label(const gpu::Precision& p) noexcept;
 std::filesystem::path resolve_adapter_overlay(const Options& options);
+std::vector<lora::File> effective_loras(const Options& options, bool dwd_has_dit);
 bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next, const gpu::Precision& cur_precision,
                          const gpu::Precision& next_precision, const std::vector<lora::File>& cur_eff,
                          const std::vector<lora::File>& next_eff);
