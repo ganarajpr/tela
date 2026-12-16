@@ -1190,6 +1190,14 @@ int main() {
                                 "text-attn-boost=0-20:1:1:0.8:9"})
           expect_rejected(bad, "text-attn-boost");
 
+        require(!f1_default.is_dwd_rows_video, "dwd-adapter-rows defaults to all");
+        require(parse({"dwd-adapter-rows=video"}).is_dwd_rows_video, "dwd-adapter-rows=video selects video rows");
+        require(!parse({"dwd-adapter-rows=all"}, parse({"dwd-adapter-rows=video"})).is_dwd_rows_video,
+                "dwd-adapter-rows=all restores the default");
+        require(parse({"dwd-adapter-rows=VIDEO"}).is_dwd_rows_video, "dwd-adapter-rows is case-insensitive");
+        for (const char* bad : {"dwd-adapter-rows=audio", "dwd-adapter-rows=on", "dwd-adapter-rows="})
+          expect_rejected(bad, "dwd-adapter-rows");
+
         require(f1_default.dwd_rgb_fold.is_identity(), "dwd-rgb-fold defaults to identity");
         {
           const model::Options fold = parse({"dwd-rgb-fold=0.96,0.0,0.96"});

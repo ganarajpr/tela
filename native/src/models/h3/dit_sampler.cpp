@@ -819,7 +819,8 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.h, std::size_t(s.rows) * hidden, inputs, head);
   slots.add(b.video_rows, s.video_floats, inputs, inputs);
   slots.add(b.audio_rows, s.audio_floats, inputs, inputs);
-  slots.add(b.adaln, std::size_t(s.timesteps) * modalities * 6 * hidden, attention_in, mlp);
+  slots.add(b.adaln, std::size_t(s.timesteps) * (model.weights.dwd_rows.enabled ? 2 : 1) * modalities * 6 * hidden,
+            attention_in, mlp);
   if (request) {
     slots.add(b.plan_scratch,
               max_over_layouts(*request, s.has_cfg, [&](const layout::Layout& l) { return plan::scratch_bytes(mode_attn, l.plan, heads); }),

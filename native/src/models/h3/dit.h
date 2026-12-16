@@ -63,6 +63,7 @@ struct Request {
   std::filesystem::path dwd_adapter;
   DwdRgbFold dwd_rgb_fold;
   bool enable_video_mlp = false;
+  bool dwd_rows_video = false;
   TextAttnBoost text_attn_boost;
   bool enable_split_b46 = false;
   bool capture_x0_prev = false;
@@ -180,6 +181,21 @@ struct SplitB46Weights {
 };
 static_assert(SplitB46Weights::k_first_block + SplitB46Weights::k_block_count == block_count);
 
+constexpr bool dwd_rows_base_kind(layout::Kind kind) noexcept {
+  return kind == layout::Kind::text || kind == layout::Kind::audio || kind == layout::Kind::cond_audio ||
+         kind == layout::Kind::ref_audio;
+}
+
+struct DwdRowsWeights {
+  bool enabled = false;
+  std::array<const __nv_bfloat16*, block_count> adaln{};
+  std::array<const float*, block_count> adaln_bias{};
+  std::array<linear::Weight, F1AudioWeights::k_block_count> out{};
+  const __nv_bfloat16* head_norm = nullptr;
+  std::vector<lora::Factors> factors;
+  std::array<std::array<std::span<const lora::Factors>, 3>, block_count> video_branch{};
+};
+
 struct Weights {
   std::array<Block, block_count> blocks;
   std::array<RefinerBlock, refiner_block_count> refiner;
@@ -204,6 +220,7 @@ struct Weights {
   std::size_t branch_non_block_bytes = 0;
   F1AudioWeights f1_audio;
   SplitB46Weights split_b46;
+  DwdRowsWeights dwd_rows;
 };
 
 inline constexpr float k_f1_gate_sigma = 0.92f + 1e-6f;
@@ -345,6 +362,7 @@ struct W4A4LoadOptions {
   std::filesystem::path split_b46_lora;
   bool enable_f1_audio = false;
   bool enable_video_mlp = false;
+  bool dwd_rows_video = false;
   std::size_t vram_budget = 0;
   bool nvfp4_hadamard = false;
   std::filesystem::path bake_dwd_adapter;
@@ -393,6 +411,7 @@ struct Modulation {
   bool f1_audio = false;
   bool video_mlp = false;
   bool split_b46 = false;
+  bool dwd_rows = false;
 };
 float diff_threshold_for_step(const Request& request, int step, bool for_output = false) noexcept;
 Modulation assign_modulation(const Request& request, float sigma, float diff_threshold = -1.f);

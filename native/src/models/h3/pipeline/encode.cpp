@@ -391,6 +391,7 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
     model::spectral::check_request(s.request);
     s.request.dwd_rgb_fold = opts.dwd_rgb_fold;
     s.request.enable_video_mlp = opts.is_pih3_video_mlp;
+    s.request.dwd_rows_video = opts.is_dwd_rows_video;
     s.request.text_attn_boost = opts.text_attn_boost;
     log_text_attn_boost(opts.text_attn_boost, s.request.sigmas);
     s.request.enable_split_b46 = !opts.pih3_split_b46_lora.empty();
@@ -407,6 +408,7 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
   s.wpacked.base_request.dwd_adapter = opts.is_skip_decode ? std::filesystem::path{} : opts.dwd_adapter;
   s.wpacked.base_request.dwd_rgb_fold = opts.dwd_rgb_fold;
   s.wpacked.base_request.enable_video_mlp = opts.is_pih3_video_mlp;
+  s.wpacked.base_request.dwd_rows_video = opts.is_dwd_rows_video;
   s.wpacked.base_request.text_attn_boost = opts.text_attn_boost;
   log_text_attn_boost(opts.text_attn_boost, s.wpacked.base_request.sigmas);
   s.wpacked.base_request.enable_split_b46 = !opts.pih3_split_b46_lora.empty();

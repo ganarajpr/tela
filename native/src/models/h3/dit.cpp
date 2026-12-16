@@ -140,6 +140,14 @@ bool should_fuse_gate(const gpu::Profile& profile) noexcept {
   return linear::is_quantized(profile.precision.weights);
 }
 
+std::span<const lora::Factors> with_extra_factors(std::vector<lora::Factors>& store, std::span<const lora::Factors> base,
+                                                  std::span<const lora::Factors> extra) {
+  if (extra.empty()) return base;
+  store.assign(base.begin(), base.end());
+  store.insert(store.end(), extra.begin(), extra.end());
+  return store;
+}
+
 nn::Linear make_linear(const linear::Weight& w, linear::Format format, linear::Path path,
                        std::span<const lora::Factors> branch) noexcept {
   return {.w = w, .format = format, .path = path, .branch = branch, .chunk_rows = 0};
@@ -523,6 +531,46 @@ nn::Tensor<__nv_bfloat16> run_f1_ref_mlp(const Buffers& b, const F1Span& f1, con
   return m_ref;
 }
 
+struct RowRun {
+  int begin = 0, end = 0;
+  bool base = false;
+};
+
+std::vector<RowRun> dwd_row_runs(const layout::Layout& layout, int n) {
+  std::vector<std::pair<int, int>> base;
+  for (const layout::Segment& seg : layout.segments) {
+    if (!dwd_rows_base_kind(seg.kind) || seg.end <= seg.begin) continue;
+    const int rows = seg.end - seg.begin;
+    const int begin = layout.engine_row[seg.begin];
+    for (int r = 1; r < rows; ++r)
+      if (layout.engine_row[seg.begin + r] != begin + r)
+        throw std::runtime_error("dwd-adapter-rows: non-video rows are not contiguous in engine order");
+    const int lo = std::max(0, begin), hi = std::min(n, begin + rows);
+    if (hi > lo) base.emplace_back(lo, hi);
+  }
+  std::sort(base.begin(), base.end());
+  std::vector<RowRun> runs;
+  int pos = 0;
+  for (const auto& [lo, hi] : base) {
+    if (hi <= pos) continue;
+    if (lo > pos) runs.push_back({pos, lo, false});
+    const int from = std::max(lo, pos);
+    if (!runs.empty() && runs.back().base && runs.back().end == from) runs.back().end = hi;
+    else runs.push_back({from, hi, true});
+    pos = hi;
+  }
+  if (pos < n) runs.push_back({pos, n, false});
+  return runs;
+}
+
+nn::Mlp f1_base_mlp(const Model& model, int block, int swiglu_chunk) {
+  const F1AudioWeights& f1 = model.weights.f1_audio;
+  const int k = block - F1AudioWeights::k_first_block;
+  const gpu::Precision& precision = model.profile.precision;
+  if (f1.ref_bf16) return make_mlp(f1.fc1[k], f1.fc2[k], linear::Format::bf16, precision.linear, {}, {}, 0);
+  return make_mlp(f1.fc1[k], f1.fc2[k], precision.weights, precision.linear, {}, {}, swiglu_chunk);
+}
+
 void run_block_impl(Model& model, const Block& block_in, const plan::Position& at, const Modulation& mod,
                     const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
                     const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base);
@@ -647,8 +695,8 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
   if (mod.f1_audio) {
     norm::project_adaln(curve + std::size_t(mod.audio_t) * curve_dim, 1, w.f1_audio.head_adaln,
                         w.f1_audio.head_adaln_bias, 2 * hidden, b.f1_head_adaln, stream);
-    embed::mix_f32(b.f1_head_adaln, ashift, 2 * hidden, 0.5f, 0.5f, stream);
-    embed::run_head(audio_h, audio_rows, w.head_norm, eps, b.f1_head_adaln, b.f1_head_adaln + hidden,
+    if (!mod.dwd_rows) embed::mix_f32(b.f1_head_adaln, ashift, 2 * hidden, 0.5f, 0.5f, stream);
+    embed::run_head(audio_h, audio_rows, mod.dwd_rows ? w.dwd_rows.head_norm : w.head_norm, eps, b.f1_head_adaln, b.f1_head_adaln + hidden,
                     w.f1_audio.audio_out_w, w.f1_audio.audio_out_b, audio_in, b.head_rows, stream);
   } else {
     const HeadView ah = select_head(w.head, true, a_iv, b.head_scratch, stream);
@@ -790,6 +838,22 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
       });
     };
     measure_mlp(nn::MlpHooks{.tap_fc1_slot = 2});
+    if (w.dwd_rows.enabled) {
+      std::vector<lora::Factors> out_store, fc1_store, fc2_store;
+      scoped(oc, [&] {
+        nn::Linear out_lin = make_linear(sized_weight(blk.out, hidden, k_inner), format, lin_path,
+                                         with_extra_factors(out_store, blk.branch[1], w.dwd_rows.video_branch[i][0]));
+        out_lin.chunk_rows = out.qkv_chunk;
+        if (fuse_gate) out_lin.add_to(oc, attn_full, gate);
+      });
+      const nn::Mlp video_mlp = make_mlp(sized_weight(blk.fc1, 2 * ffn, hidden), sized_weight(blk.fc2, hidden, ffn), format,
+                                         lin_path, with_extra_factors(fc1_store, blk.branch[2], w.dwd_rows.video_branch[i][1]),
+                                         with_extra_factors(fc2_store, blk.branch[3], w.dwd_rows.video_branch[i][2]),
+                                         out.swiglu_chunk);
+      scoped(mc, [&] {
+        if (fuse_gate) video_mlp.add_to(mc, ada, gate, nn::MlpHooks{.tap_fc1_slot = 2});
+      });
+    }
     if (w.split_b46.enabled && SplitB46Weights::covers(i)) {
       const int k = i - SplitB46Weights::k_first_block;
       const SplitB46Weights& sb = w.split_b46;
@@ -928,12 +992,15 @@ Modulation assign_modulation(const Request& request, const StepView& view, float
   mod.video_t = row_of(video);
   mod.audio_t = row_of(audio);
 
+  const int mstride = request.dwd_rows_video ? 2 * modalities : modalities;
+  const auto base_off = [&](layout::Kind kind) { return request.dwd_rows_video && dwd_rows_base_kind(kind) ? modalities : 0; };
+
   auto emit_frame_runs = [&](int first, int total_rows, std::span<const float> per_frame, int tag) {
     const int frames = int(per_frame.size()), rows_per_frame = total_rows / frames;
     for (int f = 0, run = 0; f < frames; ++f) {
       if (f + 1 == frames || per_frame[f + 1] != per_frame[run]) {
         mod.ranges.push_back({first + run * rows_per_frame, first + (f + 1) * rows_per_frame,
-                              row_of(per_frame[run]) * modalities + tag});
+                              row_of(per_frame[run]) * mstride + tag});
         run = f + 1;
       }
     }
@@ -942,7 +1009,7 @@ Modulation assign_modulation(const Request& request, const StepView& view, float
     const int n = int(per_row.size());
     for (int r = 0, run = 0; r < n; ++r) {
       if (r + 1 == n || per_row[r + 1] != per_row[run]) {
-        mod.ranges.push_back({first + run, first + r + 1, row_of(per_row[run]) * modalities + tag});
+        mod.ranges.push_back({first + run, first + r + 1, row_of(per_row[run]) * mstride + tag});
         run = r + 1;
       }
     }
@@ -963,15 +1030,17 @@ Modulation assign_modulation(const Request& request, const StepView& view, float
       const bool uniform = std::all_of(audio_frames_t.begin(), audio_frames_t.end(),
                                        [&](float v) { return v == audio_frames_t.front(); });
       if (uniform) {
-        mod.ranges.push_back({first, first + count, row_of(audio_frames_t.front()) * modalities + tag_of(segment.kind)});
+        mod.ranges.push_back({first, first + count,
+                              row_of(audio_frames_t.front()) * mstride + tag_of(segment.kind) + base_off(segment.kind)});
         continue;
       }
       const int frames = int(audio_frames_t.size());
       const int streams = (frames > 0 && count % frames == 0) ? (count / frames) : 1;
-      for (int s = 0; s < streams; ++s) emit_frame_runs(first + s * frames, frames, audio_frames_t, tag_of(segment.kind));
+      for (int s = 0; s < streams; ++s)
+        emit_frame_runs(first + s * frames, frames, audio_frames_t, tag_of(segment.kind) + base_off(segment.kind));
       continue;
     }
-    const int base = row_of(timestep_of(segment.kind)) * modalities;
+    const int base = row_of(timestep_of(segment.kind)) * mstride + base_off(segment.kind);
     if (segment.kind != layout::Kind::text) {
       mod.ranges.push_back({first, first + count, base + tag_of(segment.kind)});
       continue;
@@ -1071,8 +1140,20 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   const bool split = mod.split_b46 && w.split_b46.enabled && SplitB46Weights::covers(at.block);
   const SplitB46Weights& sb = w.split_b46;
   const int sk = split ? at.block - SplitB46Weights::k_first_block : 0;
+  const DwdRowsWeights& dr = w.dwd_rows;
+  if (mod.dwd_rows && (!dr.enabled || h3_layout == nullptr || split))
+    throw std::logic_error("dwd-adapter-rows: base-row weights or layout missing for this block");
+  const bool rows_split = mod.dwd_rows;
   norm::project_adaln(curve, num_timesteps, split ? sb.adaln[sk] : block.adaln,
-                      split ? sb.adaln_bias[sk] : block.adaln_bias, modalities * stride, b.adaln, stream);
+                      split ? sb.adaln_bias[sk] : block.adaln_bias, modalities * stride, b.adaln, stream,
+                      rows_split ? 2 * modalities * stride : 0);
+  if (rows_split)
+    norm::project_adaln(curve, num_timesteps, dr.adaln[at.block], dr.adaln_bias[at.block], modalities * stride,
+                        b.adaln + std::size_t(modalities) * stride, stream, 2 * modalities * stride);
+  std::vector<RowRun> runs;
+  if (rows_split) runs = dwd_row_runs(*h3_layout, n);
+  const bool in_f1_blocks = F1AudioWeights::covers(at.block);
+  const int dk = at.block - F1AudioWeights::k_first_block;
   const float* table = b.adaln;
   const bool fused_quant = linear::is_quantized(precision.weights);
 
@@ -1129,7 +1210,21 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                                     .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
     perf::Range nvtx_lin("linear");
     nn::Ctx oc = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream, block_tap, true);
-    if (fuse_gate) out_lin.add_to(oc, attn_t, attn_gate, out_hooks);
+    if (rows_split) {
+      if (!fuse_gate) throw std::runtime_error("dwd-adapter-rows: needs quantized (int8) DiT weights");
+      std::vector<lora::Factors> video_store;
+      nn::Linear video_out = make_linear(block.out, precision.weights, precision.linear,
+                                         with_extra_factors(video_store, block.branch[1], dr.video_branch[at.block][0]));
+      nn::Linear base_out = make_linear(in_f1_blocks ? dr.out[dk] : block.out, precision.weights, precision.linear,
+                                        block.branch[1]);
+      video_out.chunk_rows = b.qkv_chunk;
+      base_out.chunk_rows = b.qkv_chunk;
+      for (const RowRun& run : runs) {
+        const int len = run.end - run.begin;
+        (run.base ? base_out : video_out)
+            .add_to(oc, attn_t.slice(run.begin, len), attn_gate.slice(run.begin, len), out_hooks);
+      }
+    } else if (fuse_gate) out_lin.add_to(oc, attn_t, attn_gate, out_hooks);
     else out_lin.forward(oc, attn_t, y_t, out_hooks);
     g1.release();
   }
@@ -1149,18 +1244,30 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                                          sb.fc1_branch[sk], sb.fc2_branch[sk], b.swiglu_chunk)
                               : make_mlp(block.fc1, block.fc2, precision.weights, precision.linear, block.branch[2],
                                          block.branch[3], b.swiglu_chunk);
+    std::vector<lora::Factors> video_fc1_store, video_fc2_store;
+    nn::Mlp rows_video_mlp{}, rows_base_mlp{};
+    if (rows_split) {
+      rows_video_mlp = make_mlp(block.fc1, block.fc2, precision.weights, precision.linear,
+                                with_extra_factors(video_fc1_store, block.branch[2], dr.video_branch[at.block][1]),
+                                with_extra_factors(video_fc2_store, block.branch[3], dr.video_branch[at.block][2]),
+                                b.swiglu_chunk);
+      rows_base_mlp = in_f1_blocks ? f1_base_mlp(model, at.block, b.swiglu_chunk)
+                                   : make_mlp(block.fc1, block.fc2, precision.weights, precision.linear,
+                                              block.branch[2], block.branch[3], b.swiglu_chunk);
+    }
     const nn::MlpHooks mlp_hooks{.tap_fc1_slot = 2,
                                  .post_fc1_pre_act = (ref_active && bool(ref_blk.fc1)) ? &post_ref_fc1 : nullptr,
                                  .post_fc2 = (ref_active && bool(ref_blk.fc2)) ? &post_ref_fc2 : nullptr,
                                  .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
     perf::Range nvtx_lin("linear");
     nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream, block_tap, true);
-    const std::optional<F1Span> f1 = (mod.f1_audio && !split) ? find_f1_span(model, at, h3_layout, layout::Kind::audio, n, b.swiglu_chunk) : std::nullopt;
+    const std::optional<F1Span> f1 = (mod.f1_audio && !split && !rows_split) ? find_f1_span(model, at, h3_layout, layout::Kind::audio, n, b.swiglu_chunk) : std::nullopt;
     const std::optional<F1Span> vmlp = (mod.video_mlp && !split) ? find_f1_span(model, at, h3_layout, layout::Kind::video, n, b.swiglu_chunk) : std::nullopt;
     const auto for_video_chunks = [&](auto&& fn) {
       for (int c0 = 0; c0 < vmlp->rows; c0 += k_video_mlp_chunk)
         fn(F1Span{vmlp->begin + c0, std::min(k_video_mlp_chunk, vmlp->rows - c0), vmlp->mlp});
     };
+    if (rows_split && !fuse_gate) throw std::runtime_error("dwd-adapter-rows: needs quantized (int8) DiT weights");
     if (fuse_gate) {
       const nn::Tensor<__nv_bfloat16> h_pre{b.f1_h_pre, f1 ? f1->rows : 0, hidden};
       if (f1)
@@ -1168,9 +1275,16 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                                    cudaMemcpyDeviceToDevice, stream));
       const auto adapted_rows = [&](int r0, int r1) {
         if (r1 <= r0) return;
-        const nn::Gate gate = nn::Gate::ranged(nn::Tensor<__nv_bfloat16>{h, r1, hidden}, table + 5 * hidden, stride,
-                                               ranges, count, r0, row_mod);
-        mlp.add_to(mc, norm2, gate, mlp_hooks);
+        const auto run_span = [&](int a, int e, const nn::Mlp& m) {
+          const nn::Gate gate = nn::Gate::ranged(nn::Tensor<__nv_bfloat16>{h, e, hidden}, table + 5 * hidden, stride,
+                                                 ranges, count, a, row_mod);
+          m.add_to(mc, norm2, gate, mlp_hooks);
+        };
+        if (!rows_split) return run_span(r0, r1, mlp);
+        for (const RowRun& run : runs) {
+          const int a = std::max(r0, run.begin), e = std::min(r1, run.end);
+          if (e > a) run_span(a, e, run.base ? rows_base_mlp : rows_video_mlp);
+        }
       };
       if (vmlp) {
         adapted_rows(0, vmlp->begin);
@@ -1184,6 +1298,8 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                               count, row_mod, k_video_mlp_mix, k_video_mlp_mix, stream);
         });
         adapted_rows(vmlp->begin + vmlp->rows, n);
+      } else if (rows_split) {
+        adapted_rows(0, n);
       } else {
         mlp.add_to(mc, norm2, mlp_gate, mlp_hooks);
       }
@@ -1349,7 +1465,11 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
   if (request.audio_t > 0 || !request.cond_audio.empty()) require_audio_stream(w.has_audio);
   const StepView view = view_override ? *view_override : step_view(request, step);
   Modulation mod = assign_modulation(request, view, diff_threshold_for_step(request, step));
-  mod.f1_audio = f1_audio_active(w, request.audio_t, view.sigmas.audio);
+  if (request.dwd_rows_video && !w.dwd_rows.enabled)
+    throw std::logic_error("dwd-adapter-rows: video rows requested but the base-row weights are not loaded");
+  mod.dwd_rows = request.dwd_rows_video;
+  mod.f1_audio = f1_audio_active(w, request.audio_t, view.sigmas.audio) ||
+                 (mod.dwd_rows && w.f1_audio.enabled && request.audio_t > 0);
   mod.video_mlp = video_mlp_active(w, request.enable_video_mlp, view.sigmas.video);
   mod.split_b46 = split_b46_active(w, request.enable_split_b46, step, int(request.sigmas.size()) - 1);
   model.text_boost_step = request.text_attn_boost.at_sigma(view.sigmas.video) ? request.text_attn_boost : TextAttnBoost{};

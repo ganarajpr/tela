@@ -136,6 +136,16 @@ void check_files(const model::Options& opts, bool check_render_inputs = false) {
   }
   if (!opts.pih3_f1_audio_donor.empty()) engine::check_file(opts.pih3_f1_audio_donor, "pih3-f1-audio donor");
   if (!opts.pih3_split_b46_lora.empty()) engine::check_file(opts.pih3_split_b46_lora, "pih3-split-b46 LoRA");
+  if (opts.is_dwd_rows_video) {
+    if (opts.dwd_adapter.empty() || !model::has_dit_adapter_tensors(opts.dwd_adapter))
+      throw std::runtime_error("--dwd-adapter-rows video needs a --dwd-adapter that carries DiT weights (pi-H3)");
+    if (!opts.is_pih3_f1_audio)
+      throw std::runtime_error("--dwd-adapter-rows video needs --pih3-f1-audio on (it supplies the base blocks 46-49 MLP and the base audio head)");
+    if (!opts.pih3_split_b46_lora.empty())
+      throw std::runtime_error("--dwd-adapter-rows video cannot be combined with --pih3-split-b46-lora");
+    if (opts.spectral.active())
+      throw std::runtime_error("--dwd-adapter-rows video cannot be combined with --spectral");
+  }
   if (!check_render_inputs) return;
   if (!opts.codec_opsd.lora.empty()) engine::check_file(opts.codec_opsd.lora, "Ref LoRA");
   if (!opts.codec_opsd.ref_mask.empty()) engine::check_file(opts.codec_opsd.ref_mask, "ref_mask");
@@ -170,7 +180,7 @@ model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& o
                                       model::CalibrateProgress on_cal = {}) {
   return {.act_scales = o.act_scales, .hessians_dir = o.hessians, .adapter_overlay = overlay,
           .explicit_models_dir = o.has_explicit_models ? o.models : fs::path{}, .spill_dir = o.spill_dir,
-          .f1_audio_donor = o.pih3_f1_audio_donor, .split_b46_lora = o.pih3_split_b46_lora, .enable_f1_audio = o.is_pih3_f1_audio, .enable_video_mlp = o.is_pih3_video_mlp, .vram_budget = o.vram_budget_bytes, .nvfp4_hadamard = o.is_nvfp4_hadamard, .baked_dwd = o.is_dwd_baked, .on_calibrate = std::move(on_cal)};
+          .f1_audio_donor = o.pih3_f1_audio_donor, .split_b46_lora = o.pih3_split_b46_lora, .enable_f1_audio = o.is_pih3_f1_audio, .enable_video_mlp = o.is_pih3_video_mlp, .dwd_rows_video = o.is_dwd_rows_video, .vram_budget = o.vram_budget_bytes, .nvfp4_hadamard = o.is_nvfp4_hadamard, .baked_dwd = o.is_dwd_baked, .on_calibrate = std::move(on_cal)};
 }
 
 void build_default_knots(model::Options& options, const char* head_source = nullptr) {
@@ -875,6 +885,7 @@ void quantize_model(const engine::Options& common, const fs::path& out_path, cud
   cudaDeviceProp prop{};
   CUDA_CHECK(cudaGetDeviceProperties(&prop, opts.device));
   const fs::path overlay = model::resolve_adapter_overlay(opts);
+  if (opts.is_dwd_rows_video) throw std::runtime_error("tela quantize does not support --dwd-adapter-rows video");
   const std::vector<lora::File> eff_loras = model::effective_loras(opts, model::has_dit_adapter_tensors(opts.dwd_adapter));
   model::validate_head_compat(opts.checkpoint, eff_loras, opts.dwd_adapter, overlay);
   for (const lora::File& lf : eff_loras)
@@ -993,7 +1004,7 @@ const char* quant_label(const gpu::Precision& p) noexcept {
 std::vector<lora::File> effective_loras(const Options& options, bool dwd_has_dit) {
   std::vector<lora::File> files = options.loras;
   const DwdLoadPlan plan = plan_dwd_load(dwd_has_dit, false, options.is_dwd_baked);
-  if (plan.fold_adapter && std::none_of(files.begin(), files.end(), [&](const lora::File& f) {
+  if (plan.fold_adapter && !options.is_dwd_rows_video && std::none_of(files.begin(), files.end(), [&](const lora::File& f) {
         return models::h3::same_file_path(f.path, options.dwd_adapter);
       }))
     files.push_back({.path = options.dwd_adapter, .strength = 1.f, .apply = lora::Apply::fold});
@@ -1023,7 +1034,7 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
                          const std::vector<lora::File>& next_eff) {
   return !is_ready || next.checkpoint != cur.checkpoint || next.device != cur.device ||
          next.dwd_adapter != cur.dwd_adapter || resolve_adapter_overlay(next) != resolve_adapter_overlay(cur) ||
-         next.is_pih3_f1_audio != cur.is_pih3_f1_audio || next.is_pih3_video_mlp != cur.is_pih3_video_mlp ||
+         next.is_pih3_f1_audio != cur.is_pih3_f1_audio || next.is_dwd_rows_video != cur.is_dwd_rows_video || next.is_pih3_video_mlp != cur.is_pih3_video_mlp ||
          next.pih3_f1_audio_donor != cur.pih3_f1_audio_donor || next.pih3_split_b46_lora != cur.pih3_split_b46_lora ||
          next.vram_budget_bytes != cur.vram_budget_bytes || next.ram_budget_bytes != cur.ram_budget_bytes ||
          next.spill_dir != cur.spill_dir || next.act_scales != cur.act_scales ||

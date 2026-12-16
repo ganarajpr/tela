@@ -317,6 +317,13 @@ void set_text_attn_boost(Options& options, std::string_view key, std::string_vie
   options.text_attn_boost = next;
 }
 
+void set_dwd_adapter_rows(Options& options, std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(trim(value));
+  if (low == "all") options.is_dwd_rows_video = false;
+  else if (low == "video") options.is_dwd_rows_video = true;
+  else fail(key, value, "wanted all or video");
+}
+
 void set_dwd_rgb_fold(Options& options, std::string_view key, std::string_view value) {
   const std::string low = ascii_lower(trim(value));
   if (low == "off" || low == "none") {
@@ -372,6 +379,8 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     apply_spectral(options, key, value);
   } else if (key == "pih3-video-mlp") {
     options.is_pih3_video_mlp = toggle(key, ascii_lower(trim(value)));
+  } else if (key == "dwd-adapter-rows") {
+    set_dwd_adapter_rows(options, key, value);
   } else if (key == "text-attn-boost") {
     set_text_attn_boost(options, key, value);
   } else if (key == "dwd-rgb-fold") {
@@ -566,6 +575,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"spectral", K::text, H::allow},
       {"pih3-video-mlp", K::text, H::allow},
       {"text-attn-boost", K::text, H::allow},
+      {"dwd-adapter-rows", K::text, H::allow},
       {"dwd-rgb-fold", K::text, H::allow},
       {"window-frames", K::integer, H::allow},
       {"window-overlap", K::integer, H::allow},

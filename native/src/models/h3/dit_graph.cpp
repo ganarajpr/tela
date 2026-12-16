@@ -191,6 +191,7 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   if (video_mlp_active(model.weights, request.enable_video_mlp, request.sigmas[step])) return {false, "video_mlp"};
   if (request.text_attn_boost.at_sigma(request.sigmas[step])) return {false, "text_attn_boost"};
   if (model.weights.split_b46.enabled && request.enable_split_b46) return {false, "split_b46"};
+  if (model.weights.dwd_rows.enabled && request.dwd_rows_video) return {false, "dwd_rows"};
 
   const layout::Layout& layout = request.layout;
   if (((plan::reuse_max_blocks(attention, block_count) > 0 && step >= attention.reuse_anchor) ||
