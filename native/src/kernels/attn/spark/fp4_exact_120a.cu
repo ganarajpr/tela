@@ -124,7 +124,7 @@ __global__ void __launch_bounds__(k_gather_threads, 4)
     if (do_k) {
       float kx[4];
       if constexpr (IsQkv) {
-        load_head_row(src.k, src.k_norm, src, e, h, lane, kx);
+        load_k_row(src, e, h, lane, kx);
         unpack_bf16x4(pack_bf16x4(kx), kx);
       } else {
         unpack_bf16x4(
@@ -242,7 +242,7 @@ __global__ void __launch_bounds__(k_gather_threads, 3)
     uint2 packed;
     if constexpr (IsQkv) {
       float x[4];
-      load_head_row(src.k, src.k_norm, src, e, h, lane, x);
+      load_k_row(src, e, h, lane, x);
       packed = pack_bf16x4(x);
     } else {
       packed = *reinterpret_cast<const uint2*>(src.k + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane);

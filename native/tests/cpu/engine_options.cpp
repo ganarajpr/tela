@@ -1159,6 +1159,37 @@ int main() {
         }
         expect_rejected("pih3-video-mlp=maybe", "pih3-video-mlp");
 
+        require(!f1_default.text_attn_boost.active(), "text-attn-boost defaults to off");
+        {
+          const model::Options tab = parse({"text-attn-boost=0-20:1.25:1.0:0.85"});
+          require(tab.text_attn_boost.active() && tab.text_attn_boost.k_scale == 1.25f &&
+                      tab.text_attn_boost.v_scale == 1.0f && tab.text_attn_boost.sigma_min == 0.85,
+                  "text-attn-boost parses blocks, k_scale, v_scale and sigma_min");
+          int covered = 0;
+          for (int b = 0; b < 50; ++b) covered += tab.text_attn_boost.covers(b) ? 1 : 0;
+          require(covered == 21 && tab.text_attn_boost.covers(0) && tab.text_attn_boost.covers(20) &&
+                      !tab.text_attn_boost.covers(21),
+                  "text-attn-boost 0-20 covers exactly blocks 0..20");
+          require(tab.text_attn_boost.at_sigma(1.0f) && tab.text_attn_boost.at_sigma(0.85f) &&
+                      !tab.text_attn_boost.at_sigma(0.84f),
+                  "text-attn-boost applies on steps with sigma >= sigma_min");
+          const model::Options defaults = parse({"text-attn-boost=0-20:1.15"});
+          require(defaults.text_attn_boost.v_scale == 1.0f && defaults.text_attn_boost.sigma_min == 0.85,
+                  "text-attn-boost v_scale and sigma_min default to 1.0 and 0.85");
+          const model::Options list = parse({"text-attn-boost=2,5-6,49:1.5"});
+          require(list.text_attn_boost.covers(2) && list.text_attn_boost.covers(5) && list.text_attn_boost.covers(6) &&
+                      list.text_attn_boost.covers(49) && !list.text_attn_boost.covers(3),
+                  "text-attn-boost accepts comma lists and ranges");
+          require(!parse({"text-attn-boost=off"}, tab).text_attn_boost.active(), "text-attn-boost=off disables it");
+          require(!parse({"text-attn-boost=0-20:1.0:1.0"}).text_attn_boost.active(), "unit scales are inert");
+        }
+        for (const char* bad : {"text-attn-boost=0-20", "text-attn-boost=0-50:1.2", "text-attn-boost=5-2:1.2",
+                                "text-attn-boost=0-20:0.1", "text-attn-boost=0-20:3.5", "text-attn-boost=0-20:1.2:4",
+                                "text-attn-boost=0-20:1.2:1.0:1.5", "text-attn-boost=0-20:1.2:1.0:-0.1",
+                                "text-attn-boost=:1.2", "text-attn-boost=a:1.2", "text-attn-boost=0-20:x",
+                                "text-attn-boost=0-20:1:1:0.8:9"})
+          expect_rejected(bad, "text-attn-boost");
+
         require(f1_default.dwd_rgb_fold.is_identity(), "dwd-rgb-fold defaults to identity");
         {
           const model::Options fold = parse({"dwd-rgb-fold=0.96,0.0,0.96"});

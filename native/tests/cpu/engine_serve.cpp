@@ -900,7 +900,7 @@ void test_status_cancel_and_legacy_sidecars() {
   require(sj.contains("capabilities") && sj["capabilities"]["pih3_f1_audio"] == true &&
               sj["capabilities"]["pih3_video_mlp"] == true && sj["capabilities"]["dwd_rgb_fold"] == true &&
               sj["capabilities"]["motion_context"] == true && sj["capabilities"]["pih3_split_b46"] == true &&
-              sj["capabilities"]["x0_context"] == true && sj["capabilities"]["nvfp4_dwd"] == true && sj["capabilities"]["tone_anchor"] == true && sj["capabilities"]["audio_lora"] == true,
+              sj["capabilities"]["x0_context"] == true && sj["capabilities"]["nvfp4_dwd"] == true && sj["capabilities"]["tone_anchor"] == true && sj["capabilities"]["audio_lora"] == true && sj["capabilities"]["text_attn_boost"] == true,
           "GET /status advertises pih3_f1_audio, pih3_video_mlp, dwd_rgb_fold, motion_context, pih3_split_b46, x0_context and nvfp4_dwd capabilities: " + status->body);
   const auto status_post = cli_http.Post("/status", auth, "", "application/json");
   require(status_post && status_post->status == 405 && status_post->get_header_value("Allow") == "GET",
@@ -979,7 +979,7 @@ void test_latent_handoff_render_fields() {
   const nlohmann::json handoff = {{"prompt", "x"}, {"init_latent", latent_in}, {"latent_out", latent_out}, {"skip_decode", true},
                                   {"options", {"window-frames=17", "window-overlap=5", "window-blend=average",
                                                "knots=0.8,0", "pih3-f1-audio=on", "pih3-video-mlp=on",
-                                               "dwd-rgb-fold=0.96,0.0,0.96", "audio=none"}}};
+                                               "dwd-rgb-fold=0.96,0.0,0.96", "text-attn-boost=0-20:1.25:1.0:0.85", "audio=none"}}};
   const auto ok = cli_http.Post("/render", auth, handoff.dump(), "application/json");
   require(ok && ok->status == 200, "POST /render accepts a latent-only handoff without 'out': " + (ok ? ok->body : ""));
   const nlohmann::json oj = nlohmann::json::parse(ok->body);
@@ -991,7 +991,7 @@ void test_latent_handoff_render_fields() {
   }
   for (const char* opt : {"init-latent=", "skip-decode=on", "window-frames=17", "window-overlap=5", "window-blend=average",
                           "knots=0.8,0", "pih3-f1-audio=on", "pih3-video-mlp=on", "dwd-rgb-fold=0.96,0.0,0.96",
-                          "audio=none"}) {
+                          "text-attn-boost=0-20:1.25:1.0:0.85", "audio=none"}) {
     const std::string want = std::string(opt) == "init-latent=" ? "init-latent=" + latent_in : std::string(opt);
     require(has_option(want), "POST /render passes " + want + " through as an engine option");
   }

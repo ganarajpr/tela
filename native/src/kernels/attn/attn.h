@@ -72,10 +72,14 @@ struct Args {
   void* workspace = nullptr;
   std::size_t workspace_bytes = 0;
   __nv_bfloat16* out = nullptr;
+  int k_boost_rows = 0;
+  float k_boost = 1.f;
 };
 
 std::size_t workspace_bytes(Path path, int rows, int heads);
 
 void attend(const Args& args, const Plan& plan, cudaStream_t stream);
+
+void scale_rows(__nv_bfloat16* base, long long row_stride, int rows, int cols, float scale, cudaStream_t stream);
 
 }

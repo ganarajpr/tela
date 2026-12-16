@@ -2,6 +2,7 @@
 #include "kernels/attn/phases.h"
 #include "kernels/attn/spark/buffers.h"
 
+#include "core/check.h"
 #include "core/math.h"
 
 #include <algorithm>
@@ -11,6 +12,11 @@
 
 namespace h3::attn {
 namespace {
+
+__global__ void scale_rows_kernel(__nv_bfloat16* base, long long row_stride, int cols, float scale) {
+  __nv_bfloat16* row = base + blockIdx.x * row_stride;
+  for (int c = threadIdx.x; c < cols; c += blockDim.x) row[c] = __float2bfloat16(__bfloat162float(row[c]) * scale);
+}
 
 void attend_routed(const Args& args, const Plan& plan, const Source& src, cudaStream_t stream) {
   if (args.path != Path::mma_int8 && args.path != Path::mma_fp8 && args.path != Path::mma_fp4)
@@ -33,7 +39,8 @@ void attend_routed(const Args& args, const Plan& plan, const Source& src, cudaSt
 Source source(const Args& args, int queries) {
   const long long width = 1LL * args.heads * head_dim;
   return {.q = args.qkv, .k = args.qkv + width, .v = args.qkv + 2 * width, .row_stride = 3 * width, .head_stride = head_dim,
-          .input = Input::qkv, .q_norm = args.q_norm, .k_norm = args.k_norm, .rope = args.rope, .eps = args.eps, .queries = queries};
+          .input = Input::qkv, .q_norm = args.q_norm, .k_norm = args.k_norm, .rope = args.rope, .eps = args.eps, .queries = queries,
+          .k_boost_rows = args.k_boost_rows, .k_boost = args.k_boost};
 }
 
 std::size_t workspace_bytes(Path path, int rows, int heads) {
@@ -65,6 +72,12 @@ void attend(const Args& args, const Plan& plan, cudaStream_t stream) {
   const DenseOperands ops = carve_dense(args.path, args.workspace, args.rows, args.heads);
   prepare_dense(args.path, src, plan.order, args.rows, args.heads, ops, stream);
   run_dense(args.path, src, plan.order, args.rows, args.heads, ops, pick_shape(args.path, args.device), args.out, stream);
+}
+
+void scale_rows(__nv_bfloat16* base, long long row_stride, int rows, int cols, float scale, cudaStream_t stream) {
+  if (rows <= 0 || scale == 1.f) return;
+  scale_rows_kernel<<<rows, 256, 0, stream>>>(base, row_stride, cols, scale);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 }

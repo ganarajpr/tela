@@ -10,6 +10,7 @@
 #include "models/h3/refmod.h"
 #include "models/h3/spectral_trace.h"
 #include "models/h3/stages.h"
+#include "models/h3/text_attn_boost.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "plan/plan.h"
 
@@ -61,6 +62,7 @@ struct Options : engine::Options {
   bool is_pih3_f1_audio = false;
   std::filesystem::path pih3_f1_audio_donor;
   bool is_pih3_video_mlp = false;
+  TextAttnBoost text_attn_boost;
   std::filesystem::path pih3_split_b46_lora;
   std::filesystem::path save_x0_tail;
   std::filesystem::path context_x0;

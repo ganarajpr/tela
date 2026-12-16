@@ -288,6 +288,35 @@ void apply_spectral(Options& options, std::string_view key, std::string_view val
   options.spectral = std::move(next);
 }
 
+void set_text_attn_boost(Options& options, std::string_view key, std::string_view value) {
+  const std::string_view spec = trim(value);
+  if (ascii_lower(spec) == "off" || ascii_lower(spec) == "none") {
+    options.text_attn_boost = {};
+    return;
+  }
+  const char* wanted = "wanted off or <blocks>:<k_scale>[:<v_scale>[:<sigma_min>]] (e.g. 0-20:1.25:1.0:0.85)";
+  const std::vector<std::string_view> parts = split(spec, ':');
+  if (parts.size() < 2 || parts.size() > 4) fail(key, value, wanted);
+  TextAttnBoost next;
+  for (const std::string_view raw : split(parts[0], ',')) {
+    const std::string_view part = trim(raw);
+    if (part.empty()) continue;
+    const std::size_t dash = part.find('-');
+    const int lo = number<int>(key, value, dash == std::string_view::npos ? part : trim(part.substr(0, dash)));
+    const int hi = dash == std::string_view::npos ? lo : number<int>(key, value, trim(part.substr(dash + 1)));
+    if (lo < 0 || hi < lo || hi >= k_text_boost_blocks) fail(key, value, "blocks must name blocks within 0-49");
+    for (int b = lo; b <= hi; ++b) next.blocks |= std::uint64_t(1) << b;
+  }
+  if (next.blocks == 0) fail(key, value, "blocks must name blocks within 0-49");
+  next.k_scale = number<float>(key, value, trim(parts[1]));
+  if (parts.size() > 2) next.v_scale = number<float>(key, value, trim(parts[2]));
+  if (parts.size() > 3) next.sigma_min = number<double>(key, value, trim(parts[3]));
+  if (!(next.k_scale >= 0.2f && next.k_scale <= 3.0f)) fail(key, value, "k_scale must be in [0.2, 3.0]");
+  if (!(next.v_scale >= 0.2f && next.v_scale <= 3.0f)) fail(key, value, "v_scale must be in [0.2, 3.0]");
+  if (!(next.sigma_min >= 0.0 && next.sigma_min <= 1.0)) fail(key, value, "sigma_min must be in [0.0, 1.0]");
+  options.text_attn_boost = next;
+}
+
 void set_dwd_rgb_fold(Options& options, std::string_view key, std::string_view value) {
   const std::string low = ascii_lower(trim(value));
   if (low == "off" || low == "none") {
@@ -343,6 +372,8 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     apply_spectral(options, key, value);
   } else if (key == "pih3-video-mlp") {
     options.is_pih3_video_mlp = toggle(key, ascii_lower(trim(value)));
+  } else if (key == "text-attn-boost") {
+    set_text_attn_boost(options, key, value);
   } else if (key == "dwd-rgb-fold") {
     set_dwd_rgb_fold(options, key, value);
   } else if (key == "window-frames") {
@@ -534,6 +565,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"tone-anchor", K::host_path, H::deny},
       {"spectral", K::text, H::allow},
       {"pih3-video-mlp", K::text, H::allow},
+      {"text-attn-boost", K::text, H::allow},
       {"dwd-rgb-fold", K::text, H::allow},
       {"window-frames", K::integer, H::allow},
       {"window-overlap", K::integer, H::allow},

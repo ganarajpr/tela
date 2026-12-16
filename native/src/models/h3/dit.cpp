@@ -225,6 +225,17 @@ std::span<const lora::Factors> rebase_branch_span(std::span<const lora::Factors>
   return {dst.data() + begin, src.size()};
 }
 
+struct TextBoostNow {
+  int rows = 0;
+  float k = 1.f, v = 1.f;
+};
+
+TextBoostNow text_boost_for(const Model& model, const plan::Position& at, int active_rows) {
+  const TextAttnBoost& t = model.text_boost_step;
+  if (!t.active() || !t.covers(at.block) || at.layout->segments.empty()) return {};
+  return {std::min(at.layout->segments.front().end, active_rows), t.k_scale, t.v_scale};
+}
+
 void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position& at, const plan::Settings& attention,
                           const attn::Rows& rows, const nn::AdaNorm& norm1, nn::Tensor<__nv_bfloat16> h,
                           const nn::Linear& qkv_lin, const nn::LinearHooks& qkv_hooks, nn::Ctx& ac) {
@@ -242,6 +253,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
   const int g_dim = g_heads * head_dim;
   const bool unaliased = G > 1;
   const bool is_dense = plan::is_dense_step(attention, at);
+  const TextBoostNow boost = text_boost_for(model, at, n);
 
   __nv_bfloat16* reuse_store =
       rows.reuse == attn::Reuse::store ? model.plan.cache->acquire_store(at.block, stream) : nullptr;
@@ -320,6 +332,13 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
           }
           view = attn::chunked::QkvChunkView::planar(parts[0].data, parts[1].data, parts[2].data, g_heads);
         }
+        if (boost.rows > 0) {
+          view.k_boost_rows = boost.k != 1.f ? boost.rows : 0;
+          view.k_boost = boost.k;
+          if (boost.v != 1.f)
+            attn::scale_rows(const_cast<__nv_bfloat16*>(view.v), static_cast<long long>(view.row_stride),
+                             std::clamp(boost.rows - r0, 0, len), g_dim, boost.v, stream);
+        }
         if (reuse_store)
           attn::chunked::extract_reuse_kv_chunk(view, block.k_norm, b.rope, eps, r0, len, tail_begin, total_rows,
                                                 g_heads, reuse_store, stream, heads, h0);
@@ -389,10 +408,14 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
     perf::Range nvtx_lin("linear");
     qkv_lin.forward_slice(ac, norm1, h, 0, rows.active_rows, qkv_full.slice(0, rows.active_rows), qkv_hooks);
   }
+  const TextBoostNow boost = text_boost_for(model, at, rows.active_rows);
+  if (boost.rows > 0 && boost.v != 1.f)
+    attn::scale_rows(qkv_full.data + 2 * k_inner, 3LL * k_inner, boost.rows, k_inner, boost.v, stream);
   auto attn_ws = ac.alloc_ws(b.attn_ws_bytes);
   attn::Args args{.qkv = qkv_full.data, .q_norm = block.q_norm, .k_norm = block.k_norm, .rope = b.rope, .eps = eps,
                   .rows = at.layout->rows, .heads = heads, .device = gpu::device(model.profile.facts),
-                  .path = precision.dense, .workspace = attn_ws.data, .workspace_bytes = attn_ws.bytes, .out = b.attn};
+                  .path = precision.dense, .workspace = attn_ws.data, .workspace_bytes = attn_ws.bytes, .out = b.attn,
+                  .k_boost_rows = boost.k != 1.f ? boost.rows : 0, .k_boost = boost.k};
   perf::Range nvtx_attn("attention");
   const attn::Plan plan = plan::make(attention, at, rows, args, model.plan, b.plan_state, b.plan_scratch, stream);
   if (plan.keys != attn::Keys::all) args.path = precision.sparse;
@@ -1329,6 +1352,7 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
   mod.f1_audio = f1_audio_active(w, request.audio_t, view.sigmas.audio);
   mod.video_mlp = video_mlp_active(w, request.enable_video_mlp, view.sigmas.video);
   mod.split_b46 = split_b46_active(w, request.enable_split_b46, step, int(request.sigmas.size()) - 1);
+  model.text_boost_step = request.text_attn_boost.at_sigma(view.sigmas.video) ? request.text_attn_boost : TextAttnBoost{};
   embed_layout_inputs(w, b, request, view, x_in, stream);
   run_dit_blocks(model, request, view, step, mod, attention, stream);
   capture_head_outputs(w, b, request, step, view, mod, x_in, denoised, capture, stream);

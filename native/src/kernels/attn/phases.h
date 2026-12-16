@@ -31,6 +31,8 @@ struct Source {
   float eps = 0;
   int queries = 0;
   bool reuse_tail = false;
+  int k_boost_rows = 0;
+  float k_boost = 1.f;
 };
 
 struct DenseOperands {

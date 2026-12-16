@@ -14,6 +14,7 @@
 #include "models/h3/spectral_trace.h"
 #include "models/h3/dwd_rgb_fold.h"
 #include "models/h3/step_head.h"
+#include "models/h3/text_attn_boost.h"
 #include "plan/plan.h"
 
 #include <cuda_bf16.h>
@@ -62,6 +63,7 @@ struct Request {
   std::filesystem::path dwd_adapter;
   DwdRgbFold dwd_rgb_fold;
   bool enable_video_mlp = false;
+  TextAttnBoost text_attn_boost;
   bool enable_split_b46 = false;
   bool capture_x0_prev = false;
   std::filesystem::path tone_anchor;
@@ -317,6 +319,7 @@ struct Model {
   std::unique_ptr<lora::RefBranch> ref_lora;
   std::shared_ptr<void> audio_basis_mem;
   std::unique_ptr<DitGraphCache> graph_cache;
+  TextAttnBoost text_boost_step;
 
   Model();
   ~Model();

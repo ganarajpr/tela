@@ -37,6 +37,23 @@ struct EncodeContext {
   std::string_view picture_label;
 };
 
+void log_text_attn_boost(const model::TextAttnBoost& boost, const std::vector<float>& sigmas) {
+  if (!boost.active()) return;
+  std::string blocks;
+  for (int b = 0; b < model::k_text_boost_blocks; ++b) {
+    if (!boost.covers(b)) continue;
+    int e = b;
+    while (e + 1 < model::k_text_boost_blocks && boost.covers(e + 1)) ++e;
+    blocks += (blocks.empty() ? "" : ",") + (e == b ? std::to_string(b) : std::format("{}-{}", b, e));
+    b = e;
+  }
+  const int steps = std::max(0, int(sigmas.size()) - 1);
+  int applied = 0;
+  for (int i = 0; i < steps; ++i) applied += boost.at_sigma(sigmas[std::size_t(i)]) ? 1 : 0;
+  log("text_attn_boost", std::format("blocks={} k_scale={:.3f} v_scale={:.3f} sigma_min={:.3f} steps={}/{} (cuda graph off on those steps)",
+                                     blocks, boost.k_scale, boost.v_scale, boost.sigma_min, applied, steps));
+}
+
 bool host_ram_tight_for(std::size_t next_stage_bytes) noexcept {
   const os::HostMemInfo mem = os::host_mem_info();
   const std::size_t avail = mem.effective_available_bytes();
@@ -374,6 +391,8 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
     model::spectral::check_request(s.request);
     s.request.dwd_rgb_fold = opts.dwd_rgb_fold;
     s.request.enable_video_mlp = opts.is_pih3_video_mlp;
+    s.request.text_attn_boost = opts.text_attn_boost;
+    log_text_attn_boost(opts.text_attn_boost, s.request.sigmas);
     s.request.enable_split_b46 = !opts.pih3_split_b46_lora.empty();
     s.request.capture_x0_prev = !opts.save_x0_tail.empty() && int(s.request.sigmas.size()) - 1 >= 2;
     s.request.tone_anchor = opts.tone_anchor;
@@ -388,6 +407,8 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
   s.wpacked.base_request.dwd_adapter = opts.is_skip_decode ? std::filesystem::path{} : opts.dwd_adapter;
   s.wpacked.base_request.dwd_rgb_fold = opts.dwd_rgb_fold;
   s.wpacked.base_request.enable_video_mlp = opts.is_pih3_video_mlp;
+  s.wpacked.base_request.text_attn_boost = opts.text_attn_boost;
+  log_text_attn_boost(opts.text_attn_boost, s.wpacked.base_request.sigmas);
   s.wpacked.base_request.enable_split_b46 = !opts.pih3_split_b46_lora.empty();
   const int steps = std::max(1, int(s.wpacked.base_request.sigmas.size()) - 1);
   s.window_schedule = engine::resolve_window_schedule(opts.window_blend, steps, cond.has_guide);
