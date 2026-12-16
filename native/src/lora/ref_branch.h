@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string_view>
@@ -41,9 +42,15 @@ struct RefBlock {
   bool has_qkv() const { return bool(q) || bool(k) || bool(v); }
 };
 
+enum class RowKind : std::uint8_t { ref_video, audio };
+
 class RefBranch {
  public:
-  static std::unique_ptr<RefBranch> open(const std::filesystem::path& file, const RefDims& dims, float strength = 1.f);
+  static std::unique_ptr<RefBranch> open(const std::filesystem::path& file, const RefDims& dims, float strength = 1.f,
+                                         RowKind kind = RowKind::ref_video);
+  RowKind row_kind() const noexcept { return kind_; }
+  int active_block_count() const noexcept { return int(active_blocks_.size()); }
+  int slot_count() const noexcept { return slot_total_; }
   ~RefBranch();
   RefBranch(const RefBranch&) = delete;
   RefBranch& operator=(const RefBranch&) = delete;
@@ -92,6 +99,8 @@ class RefBranch {
     std::array<SlotMeta, 6> slots{};
   };
 
+  RowKind kind_ = RowKind::ref_video;
+  int slot_total_ = 0;
   RefDims dims_{};
   std::unique_ptr<Pinned> pinned_;
   std::vector<BlockMeta> blocks_;

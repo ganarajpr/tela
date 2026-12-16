@@ -129,7 +129,8 @@ void run_fc2(const RefPair& fc2, const RefDims& dims, const __nv_bfloat16* fc1_c
 
 }
 
-std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, const RefDims& dims, float strength) {
+std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, const RefDims& dims, float strength,
+                                           RowKind kind) {
   if (dims.blocks <= 0 || dims.hidden <= 0 || dims.ffn <= 0 || dims.heads <= 0 || dims.head_dim <= 0)
     throw std::invalid_argument("RefBranch::open: model dimensions must be positive");
   if (dims.ref_block_prefix.empty())
@@ -141,6 +142,7 @@ std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, co
 
   auto rb = std::unique_ptr<RefBranch>(new RefBranch());
   rb->dims_ = dims;
+  rb->kind_ = kind;
   rb->blocks_.resize(std::size_t(dims.blocks));
   rb->piece_index_.assign(std::size_t(dims.blocks), -1);
   const auto targets = target_specs(dims);
@@ -173,6 +175,7 @@ std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, co
       if (st.has(alpha_name)) { read_into(st, alpha_name, &alpha, 1); consumed.insert(alpha_name); }
       consumed.insert(a_name);
       consumed.insert(b_name);
+      ++rb->slot_total_;
 
       SlotMeta& sm = bm.slots[s];
       sm = {.a_off = off, .rows = targets[s].out_rows, .cols = targets[s].in_cols, .rank = rank,
@@ -190,7 +193,7 @@ std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, co
   }
 
   for (const std::string& name : names)
-    if (!consumed.contains(name))
+    if (kind == RowKind::ref_video && !consumed.contains(name))
       throw std::runtime_error(file.string() + ": unexpected tensor '" + name + "' in ref-row LoRA");
   if (total_host == 0)
     throw std::runtime_error(file.string() + ": contains no " + std::string(dims.ref_block_prefix) + " LoRA weights");

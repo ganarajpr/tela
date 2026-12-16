@@ -39,10 +39,10 @@ void apply_lora(Options& opts, std::string_view key, std::string_view value, boo
   const std::size_t sep = value.find_last_of("/\\");
   const std::size_t base_start = (sep == std::string_view::npos) ? 0 : sep + 1;
   const std::vector<std::string_view> tail = split(value.substr(base_start), ':');
-  if (tail[0].empty() || tail.size() > 3) fail(key, value, "wanted file[:strength[:fold|branch|ref]]");
+  if (tail[0].empty() || tail.size() > 3) fail(key, value, "wanted file[:strength[:fold|branch|ref|audio]]");
   const std::string_view path_sv = value.substr(0, base_start + tail[0].size());
   const float strength = (tail.size() > 1 && !tail[1].empty()) ? number<float>(key, value, tail[1]) : 1.f;
-  if (tail.size() > 2 && ascii_lower(tail[2]) == "ref") {
+  if (tail.size() > 2 && (ascii_lower(tail[2]) == "ref" || ascii_lower(tail[2]) == "audio")) {
     opts.extra.push_back("lora=" + std::string(value));
     return;
   }

@@ -221,13 +221,16 @@ void apply_window_blend(Options& options, std::string_view key, std::string_view
 void apply_ref_lora(Options& options, std::string_view key, std::string_view value) {
   if (value == "none" || value == "off") {
     options.codec_opsd.lora.clear();
+    options.codec_opsd.lora_audio_rows = false;
     return;
   }
   const std::size_t sep = value.find_last_of("/\\");
   const std::size_t base_start = (sep == std::string_view::npos) ? 0 : sep + 1;
   const std::vector<std::string_view> tail = split(value.substr(base_start), ':');
-  if (tail[0].empty() || tail.size() != 3 || ascii_lower(tail[2]) != "ref")
-    fail(key, value, "wanted file[:strength[:fold|branch|ref]]");
+  const std::string mode = tail.size() == 3 ? ascii_lower(tail[2]) : std::string{};
+  if (tail[0].empty() || (mode != "ref" && mode != "audio"))
+    fail(key, value, "wanted file[:strength[:fold|branch|ref|audio]]");
+  options.codec_opsd.lora_audio_rows = mode == "audio";
   options.codec_opsd.lora = std::filesystem::path(value.substr(0, base_start + tail[0].size()));
   options.codec_opsd.lora_strength = !tail[1].empty() ? number<float>(key, value, tail[1]) : 1.f;
 }
@@ -745,7 +748,7 @@ Options parse(std::span<const std::string_view> pairs, Options options) {
 const char* apply_head_defaults(Options& options, const StepHead& head, bool has_audio) {
   options.pack.is_image_model = !has_audio;
   if (!has_audio && !options.has_explicit_audio_mode) options.pack.audio_mode = engine::AudioMode::none;
-  if (head.kind == HeadKind::plain) return nullptr;
+  if (head.kind == HeadKind::plain || head.audio_only_basis) return nullptr;
   if (!options.has_explicit_sampler) {
     options.pack.sampler = Sampler::euler;
     options.sampler_name = "euler";

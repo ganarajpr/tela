@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -38,6 +39,7 @@ struct StepHead {
   basis::Kind basis_kind = basis::Kind::triangular;
   basis::Factors video_basis{}, audio_basis{};
   bool basis_in_main_heap = false;
+  bool audio_only_basis = false;
   float default_final_step_scale = 0.5f;
   int default_steps = 4;
 
@@ -64,6 +66,9 @@ std::optional<BasisSource> resolve_folded_basis(const Safetensors& ckpt, const s
 std::optional<BasisSource> resolve_branch_basis(const lora::Stack& stack, const StepHead& head, bool has_audio);
 void load_basis_head(const BasisSource& src, Heap& dst_heap, bool has_audio, StepHead& head, bool in_main_heap,
                      cudaStream_t stream, PinnedUploader* uploader = nullptr);
+void load_audio_only_basis(const std::filesystem::path& file, float strength, StepHead& head,
+                           std::shared_ptr<void>& device_mem, bool has_audio, cudaStream_t stream);
+void drop_audio_only_basis(StepHead& head) noexcept;
 HeadView select_head(const StepHead& head, bool is_audio, const StepInterval& iv, const HeadScratch& scratch,
                      cudaStream_t stream);
 

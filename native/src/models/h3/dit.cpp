@@ -449,6 +449,23 @@ struct F1Span {
   int begin = 0, rows = 0;
   nn::Mlp mlp;
 };
+}
+
+RowSpan ref_lora_span(const Model& model, const layout::Layout& layout) {
+  if (model.ref_lora == nullptr) return {};
+  if (model.ref_lora->row_kind() == lora::RowKind::ref_video) return {layout.ref_video_begin, layout.ref_video_end};
+  const auto seg = std::find_if(layout.segments.begin(), layout.segments.end(),
+                                [](const layout::Segment& s) { return s.kind == layout::Kind::audio; });
+  if (seg == layout.segments.end() || seg->end <= seg->begin) return {};
+  const int rows = seg->end - seg->begin;
+  const int begin = layout.engine_row[seg->begin];
+  for (int r = 1; r < rows; ++r)
+    if (layout.engine_row[seg->begin + r] != begin + r)
+      throw std::runtime_error("audio lora: audio rows are not contiguous in engine order");
+  return {begin, begin + rows};
+}
+
+namespace {
 
 std::optional<F1Span> find_f1_span(const Model& model, const plan::Position& at, const layout::Layout* layout,
                                    layout::Kind kind, int n, int swiglu_chunk) {
@@ -991,8 +1008,9 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   const int n = rows.active_rows;
   const int count = b.use_step_staging ? b.range_count : count_ranges(mod, n);
   const int num_timesteps = b.use_step_staging ? b.timesteps : int(mod.timesteps.size());
-  const int ref_begin = h3_layout ? h3_layout->ref_video_begin : 0;
-  const int ref_end = h3_layout ? std::min(h3_layout->ref_video_end, n) : 0;
+  const RowSpan ref_span = h3_layout ? ref_lora_span(model, *h3_layout) : RowSpan{};
+  const int ref_begin = ref_span.begin;
+  const int ref_end = std::min(ref_span.end, n);
   const bool ref_active = model.ref_lora != nullptr && ref_end > ref_begin && model.ref_lora->has_block(at.block);
   const lora::RefBlock ref_blk =
       ref_active ? model.ref_lora->acquire(at.block, b.ref_branch_scratch, stream) : lora::RefBlock{};

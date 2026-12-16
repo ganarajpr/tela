@@ -121,6 +121,7 @@ std::string identity_of(const model::Options& o) {
     id += "|codec_opsd=" + (o.codec_opsd.video_drop ? std::to_string(*o.codec_opsd.video_drop) : std::string("threshold")) +
           (o.codec_opsd.is_vlm_drop ? "|vlm=1" : "|vlm=0");
   }
+  if (o.codec_opsd.lora_audio_rows) id += "|audio_lora=" + o.codec_opsd.lora.string() + ":" + std::to_string(o.codec_opsd.lora_strength);
   if (o.pack.is_remake) id += "|remake=1";
   return id;
 }
@@ -263,6 +264,8 @@ model::Options resolve_options(model::Options options, bool query_gpu = true) {
         "--ref-tokens codec needs the CodecOPSD :ref LoRA. Download it once: huggingface-cli download "
         "HikariDawn/CodecOPSD-H3-Ref2VA codecopsd_minimax_h3_ref2va.safetensors --local-dir \"$TELA_MODELS/loras\" "
         "then add --lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref");
+  if (options.codec_opsd.lora_audio_rows && options.codec_opsd.mode == engine::RefTokensMode::codec)
+    throw std::runtime_error("--lora ...:audio cannot be combined with codec-OPSD ref mode");
   if (!options.codec_opsd.lora.empty())
     options.codec_opsd.lora = parse::resolve_model(options.codec_opsd.lora, "loras", roots, "ref_lora");
   return options;
@@ -287,11 +290,16 @@ model::CalibrateProgress make_calibrate_cb(h3_progress_fn fn, void* ctx, int cc,
 std::unique_ptr<lora::RefBranch> open_ref_lora(const model::Options& options) {
   if (options.codec_opsd.lora.empty()) return nullptr;
   engine::check_file(options.codec_opsd.lora, "Ref LoRA");
+  const bool audio = options.codec_opsd.lora_audio_rows;
   auto ref = lora::RefBranch::open(options.codec_opsd.lora,
                                    {model::block_count, model::hidden, model::ffn, model::heads, model::head_dim},
-                                   options.codec_opsd.lora_strength);
-  log("codec_opsd", std::format("ref_lora={} pinned_mib={:.1f}", options.codec_opsd.lora.filename().string(),
-                                double(ref->host_bytes()) / (1024.0 * 1024.0)));
+                                   options.codec_opsd.lora_strength,
+                                   audio ? lora::RowKind::audio : lora::RowKind::ref_video);
+  log(audio ? "audio_lora" : "codec_opsd",
+      std::format("{}={} blocks={} slots={} pinned_mib={:.1f}{}", audio ? "audio_rows_lora" : "ref_lora",
+                  options.codec_opsd.lora.filename().string(), ref->active_block_count(), ref->slot_count(),
+                  double(ref->host_bytes()) / (1024.0 * 1024.0),
+                  audio ? " (token_refiner / video basis tensors ignored; audio rows only)" : ""));
   return ref;
 }
 
@@ -302,7 +310,7 @@ void clear_model_state(model::Model& model, bool release_va) noexcept {
   model.arena.release();
   if (release_va) model.branch_heap.release_va(), model.heap.release_va();
   else model.branch_heap.reset(), model.heap.reset();
-  model.ref_lora.reset(), model.refiner_pinned.reset();
+  model.ref_lora.reset(), model.refiner_pinned.reset(), model.audio_basis_mem.reset();
   model.stream_pieces = {}, model.weights = {}, model.buffers = {}, model.resident_blocks = 0;
 }
 
@@ -335,7 +343,7 @@ void log_head_config(const ConfigurePlan& plan, const model::Options& opts, cons
       write_text("tela: hint: no 2D Image VAE found in models/vae/ (falling back to 3D video VAE); "
                  "download minimax_h3_image_vae_fp16.safetensors from Comfy-Org/MiniMax-H3-Image "
                  "(vae/minimax_h3_image_vae_fp16.safetensors)");
-  } else if (weights.head.kind == model::HeadKind::horizon_basis &&
+  } else if (weights.head.kind == model::HeadKind::horizon_basis && !weights.head.audio_only_basis &&
              (plan.reloads_weights() || plan.weights == WeightAction::rebranch)) {
     log("anyflow2", std::format("active config: steps={} sampler={} cfg={:.1f} shift={:g}/{:g} final_step={:g}",
                                 steps, opts.sampler_name, opts.cfg_scale, opts.pack.shift_video, opts.pack.shift_audio,
@@ -464,6 +472,13 @@ class H3Pipeline final : public engine::Pipeline {
     }};
 
     stage_weights(plan, next_overlay, next_eff, stage, stream, fn, ctx, weights_released, rebranch_started);
+    if (plan.reload_ref_lora) {
+      model::drop_audio_only_basis(model_.weights.head);
+      model_.audio_basis_mem.reset();
+      if (stage.next_options.codec_opsd.lora_audio_rows)
+        model::load_audio_only_basis(stage.next_options.codec_opsd.lora, stage.next_options.codec_opsd.lora_strength,
+                                     model_.weights.head, model_.audio_basis_mem, model_.weights.has_audio, stream);
+    }
     const char* head_src = model::apply_head_defaults(stage.next_options, model_.weights.head, model_.weights.has_audio);
     build_default_knots(stage.next_options, head_src);
     log_head_config(plan, stage.next_options, model_.weights);
@@ -1044,7 +1059,8 @@ ConfigurePlan plan_configure(const ConfigureSnapshot& cur, const model::Options&
   const bool ref_lora_changed =
       cur.configured && (normalized.codec_opsd.is_enabled != cur_opts.codec_opsd.is_enabled ||
                          normalized.codec_opsd.lora != cur_opts.codec_opsd.lora ||
-                         normalized.codec_opsd.lora_strength != cur_opts.codec_opsd.lora_strength);
+                         normalized.codec_opsd.lora_strength != cur_opts.codec_opsd.lora_strength ||
+                         normalized.codec_opsd.lora_audio_rows != cur_opts.codec_opsd.lora_audio_rows);
   plan.reload_ref_lora = plan.reloads_weights() || ref_lora_changed;
   plan.reset_cache = !cur.configured || plan.reloads_weights() || plan.codecs == CodecAction::reset ||
                      identity_of(normalized) != identity_of(cur_opts);

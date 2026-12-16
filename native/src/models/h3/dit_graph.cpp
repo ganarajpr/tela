@@ -201,8 +201,9 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   const plan::Position at0{.step = step, .steps = steps, .block = 0, .blocks = block_count, .layout = &layout.plan};
   if (!plan::is_dense_step(attention, at0)) return {false, "spark_reblock"};
 
-  const int ref_begin = layout.ref_video_begin;
-  const int ref_end = std::min(layout.ref_video_end, layout.rows);
+  const RowSpan ref_span = ref_lora_span(model, layout);
+  const int ref_begin = ref_span.begin;
+  const int ref_end = std::min(ref_span.end, layout.rows);
   if (model.ref_lora != nullptr && ref_end > ref_begin) return {false, "ref_lora"};
 
   const Buffers& b = model.buffers;

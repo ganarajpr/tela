@@ -699,9 +699,14 @@ DitShape make_dit_shape(const Request& request) {
     }
   }
   if (has_video_head_t) s.video_head_rows = video_segment_rows(request.layout);
-  s.ref_rows = std::max(0, max_over_layouts(request, s.has_cfg, [](const layout::Layout& l) {
-                          return l.ref_video_end - l.ref_video_begin;
+  s.ref_rows = std::max(0, max_over_layouts(request, s.has_cfg, [&](const layout::Layout& l) {
+                          const RowSpan span = ref_lora_span(model, l);
+                          return span.end - span.begin;
                         }));
+  if (model.ref_lora != nullptr && model.ref_lora->row_kind() == lora::RowKind::audio)
+    log("audio_lora", std::format("anyflow audio-only LoRA active: audio_rows={} of {} total rows, blocks={} slots={}, "
+                                  "video rows untouched", s.ref_rows, request.layout.rows,
+                                  model.ref_lora->active_block_count(), model.ref_lora->slot_count()));
   s.max_sparse_rows = max_over_layouts(request, s.has_cfg, [](const layout::Layout& l) {
     return plan::spark::sparse_rows(l.plan);
   });

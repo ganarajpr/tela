@@ -315,6 +315,7 @@ struct Model {
   Pieces stream_pieces;
   std::unique_ptr<Pinned> refiner_pinned;
   std::unique_ptr<lora::RefBranch> ref_lora;
+  std::shared_ptr<void> audio_basis_mem;
   std::unique_ptr<DitGraphCache> graph_cache;
 
   Model();
@@ -322,6 +323,9 @@ struct Model {
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 };
+
+struct RowSpan { int begin = 0, end = 0; };
+RowSpan ref_lora_span(const Model& model, const layout::Layout& layout);
 
 std::vector<lora::Linear> linears();
 std::vector<hessian::LayerSpec> default_dit_layers(int blocks = block_count);
