@@ -132,7 +132,7 @@ void run_fc2(const RefPair& fc2, const RefDims& dims, const __nv_bfloat16* fc1_c
 }
 
 std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, const RefDims& dims, float strength,
-                                           RowKind kind) {
+                                           RowKind kind, int last_block) {
   if (dims.blocks <= 0 || dims.hidden <= 0 || dims.ffn <= 0 || dims.heads <= 0 || dims.head_dim <= 0)
     throw std::invalid_argument("RefBranch::open: model dimensions must be positive");
   if (dims.ref_block_prefix.empty())
@@ -158,10 +158,11 @@ std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, co
   std::vector<CopyJob> jobs;
   std::size_t total_host = 0;
 
-  // Probe-only dissection switches for the audio-row LoRA (RowKind::audio):
+  // Probe-only overrides for the audio-row LoRA (RowKind::audio); the env wins over last_block:
   //   TELA_AUDIO_LORA_BLOCKS="first-last" keeps only those transformer blocks (inclusive);
   //   TELA_AUDIO_LORA_SLOTS="attn" (q/k/v/out) or "mlp" (fc1/fc2) keeps only that half of each block.
-  int keep_first = 0, keep_last = dims.blocks - 1;
+  int keep_first = 0, keep_last = (kind == RowKind::audio && last_block >= 0) ? std::min(last_block, dims.blocks - 1)
+                                                                                  : dims.blocks - 1;
   bool keep_attn = true, keep_mlp = true;
   if (kind == RowKind::audio) {
     if (const char* e = std::getenv("TELA_AUDIO_LORA_BLOCKS"); e && *e) {

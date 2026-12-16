@@ -46,8 +46,9 @@ enum class RowKind : std::uint8_t { ref_video, audio };
 
 class RefBranch {
  public:
+  // last_block >= 0 (audio rows only): load no LoRA slots past that block, e.g. so pi-H3 F1 alone owns blocks 46-49.
   static std::unique_ptr<RefBranch> open(const std::filesystem::path& file, const RefDims& dims, float strength = 1.f,
-                                         RowKind kind = RowKind::ref_video);
+                                         RowKind kind = RowKind::ref_video, int last_block = -1);
   RowKind row_kind() const noexcept { return kind_; }
   int active_block_count() const noexcept { return int(active_blocks_.size()); }
   int slot_count() const noexcept { return slot_total_; }

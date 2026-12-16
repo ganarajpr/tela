@@ -295,7 +295,10 @@ std::unique_ptr<lora::RefBranch> open_ref_lora(const model::Options& options) {
   auto ref = lora::RefBranch::open(options.codec_opsd.lora,
                                    {model::block_count, model::hidden, model::ffn, model::heads, model::head_dim},
                                    options.codec_opsd.lora_strength,
-                                   audio ? lora::RowKind::audio : lora::RowKind::ref_video);
+                                   audio ? lora::RowKind::audio : lora::RowKind::ref_video,
+                                   // F1 restores the base model's blocks 46-49 for audio; the audio LoRA stops before them
+                                   // (founder A/B 2026-12-16: F1 + LoRA blocks 0-45 beat LoRA 0-49 under F1).
+                                   audio && options.is_pih3_f1_audio ? model::F1AudioWeights::k_first_block - 1 : -1);
   log(audio ? "audio_lora" : "codec_opsd",
       std::format("{}={} blocks={} slots={} pinned_mib={:.1f}{}", audio ? "audio_rows_lora" : "ref_lora",
                   options.codec_opsd.lora.filename().string(), ref->active_block_count(), ref->slot_count(),
@@ -1065,7 +1068,9 @@ ConfigurePlan plan_configure(const ConfigureSnapshot& cur, const model::Options&
       cur.configured && (normalized.codec_opsd.is_enabled != cur_opts.codec_opsd.is_enabled ||
                          normalized.codec_opsd.lora != cur_opts.codec_opsd.lora ||
                          normalized.codec_opsd.lora_strength != cur_opts.codec_opsd.lora_strength ||
-                         normalized.codec_opsd.lora_audio_rows != cur_opts.codec_opsd.lora_audio_rows);
+                         normalized.codec_opsd.lora_audio_rows != cur_opts.codec_opsd.lora_audio_rows ||
+                         (normalized.codec_opsd.lora_audio_rows &&
+                          normalized.is_pih3_f1_audio != cur_opts.is_pih3_f1_audio));   // F1 sets the LoRA's last block
   plan.reload_ref_lora = plan.reloads_weights() || ref_lora_changed;
   plan.reset_cache = !cur.configured || plan.reloads_weights() || plan.codecs == CodecAction::reset ||
                      identity_of(normalized) != identity_of(cur_opts);
