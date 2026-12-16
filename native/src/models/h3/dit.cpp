@@ -964,6 +964,7 @@ DwdRowsProbe parse_dwd_rows_probe(const char* blocks, const char* text, const ch
     probe.last_block = dash == std::string::npos ? probe.first_block : number(v.substr(dash + 1));
     if (probe.first_block > probe.last_block || probe.last_block >= block_count)
       fail("TELA_VROWS_BLOCKS='" + v + "' must satisfy 0 <= a <= b <= " + std::to_string(block_count - 1));
+    probe.blocks_set = true;
   }
   if (text != nullptr && *text != '\0') {
     const std::string v = text;
@@ -983,6 +984,15 @@ DwdRowsProbe parse_dwd_rows_probe(const char* blocks, const char* text, const ch
 const DwdRowsProbe& dwd_rows_probe() {
   static const DwdRowsProbe probe =
       parse_dwd_rows_probe(std::getenv("TELA_VROWS_BLOCKS"), std::getenv("TELA_VROWS_TEXT"), std::getenv("TELA_VROWS_HEAD"));
+  return probe;
+}
+
+DwdRowsProbe dwd_rows_probe_for(int first_block, int last_block) {
+  DwdRowsProbe probe = dwd_rows_probe();
+  if (!probe.blocks_set) {
+    probe.first_block = first_block;
+    probe.last_block = last_block;
+  }
   return probe;
 }
 
@@ -1185,7 +1195,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   if (mod.dwd_rows && (!dr.enabled || h3_layout == nullptr || split))
     throw std::logic_error("dwd-adapter-rows: base-row weights or layout missing for this block");
   const bool rows_split = mod.dwd_rows;
-  const DwdRowsProbe& probe = dwd_rows_probe();
+  const DwdRowsProbe& probe = mod.dwd_probe;
   const bool rows_in_range = rows_split && probe.covers(at.block);
   norm::project_adaln(curve, num_timesteps, split ? sb.adaln[sk] : block.adaln,
                       split ? sb.adaln_bias[sk] : block.adaln_bias, modalities * stride, b.adaln, stream,
@@ -1513,6 +1523,7 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
   if (request.dwd_rows_video && !w.dwd_rows.enabled)
     throw std::logic_error("dwd-adapter-rows: video rows requested but the base-row weights are not loaded");
   mod.dwd_rows = request.dwd_rows_video;
+  if (mod.dwd_rows) mod.dwd_probe = dwd_rows_probe_for(request.dwd_rows_first, request.dwd_rows_last);
   mod.f1_audio = f1_audio_active(w, request.audio_t, view.sigmas.audio);
   mod.dwd_head_base = mod.dwd_rows && !dwd_rows_probe().head_f1 && w.f1_audio.enabled && request.audio_t > 0;
   mod.video_mlp = video_mlp_active(w, request.enable_video_mlp, view.sigmas.video);

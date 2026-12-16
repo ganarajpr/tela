@@ -319,9 +319,29 @@ void set_text_attn_boost(Options& options, std::string_view key, std::string_vie
 
 void set_dwd_adapter_rows(Options& options, std::string_view key, std::string_view value) {
   const std::string low = ascii_lower(trim(value));
-  if (low == "all") options.is_dwd_rows_video = false;
-  else if (low == "video") options.is_dwd_rows_video = true;
-  else fail(key, value, "wanted all or video");
+  const auto reset = [&] { options.dwd_rows_first = 0; options.dwd_rows_last = block_count - 1; };
+  if (low == "all") {
+    options.is_dwd_rows_video = false;
+    reset();
+  } else if (low == "video") {
+    options.is_dwd_rows_video = true;
+    reset();
+  } else if (low.rfind("video:", 0) == 0) {
+    const std::string range = low.substr(6);
+    const auto number = [&](const std::string& t) {
+      if (t.empty() || t.size() > 3 || t.find_first_not_of("0123456789") != std::string::npos)
+        fail(key, value, "video:<a-b> wants a block range such as video:12-24");
+      return std::stoi(t);
+    };
+    const std::size_t dash = range.find('-');
+    const int first = number(dash == std::string::npos ? range : range.substr(0, dash));
+    const int last = dash == std::string::npos ? first : number(range.substr(dash + 1));
+    if (first > last || last >= block_count)
+      fail(key, value, "video:<a-b> must satisfy 0 <= a <= b <= " + std::to_string(block_count - 1));
+    options.is_dwd_rows_video = true;
+    options.dwd_rows_first = first;
+    options.dwd_rows_last = last;
+  } else fail(key, value, "wanted all, video or video:<a-b>");
 }
 
 void set_dwd_rgb_fold(Options& options, std::string_view key, std::string_view value) {

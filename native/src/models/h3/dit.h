@@ -64,6 +64,7 @@ struct Request {
   DwdRgbFold dwd_rgb_fold;
   bool enable_video_mlp = false;
   bool dwd_rows_video = false;
+  int dwd_rows_first = 0, dwd_rows_last = block_count - 1;
   TextAttnBoost text_attn_boost;
   bool enable_split_b46 = false;
   bool capture_x0_prev = false;
@@ -190,10 +191,12 @@ struct DwdRowsProbe {
   int first_block = 0, last_block = block_count - 1;
   bool text_base = true;
   bool head_f1 = false;
+  bool blocks_set = false;
   constexpr bool covers(int block) const noexcept { return block >= first_block && block <= last_block; }
 };
 DwdRowsProbe parse_dwd_rows_probe(const char* blocks, const char* text, const char* head);
 const DwdRowsProbe& dwd_rows_probe();
+DwdRowsProbe dwd_rows_probe_for(int first_block, int last_block);
 
 struct DwdRowsWeights {
   bool enabled = false;
@@ -422,6 +425,7 @@ struct Modulation {
   bool split_b46 = false;
   bool dwd_rows = false;
   bool dwd_head_base = false;
+  DwdRowsProbe dwd_probe;
 };
 float diff_threshold_for_step(const Request& request, int step, bool for_output = false) noexcept;
 Modulation assign_modulation(const Request& request, float sigma, float diff_threshold = -1.f);

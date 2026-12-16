@@ -63,6 +63,7 @@ struct Options : engine::Options {
   std::filesystem::path pih3_f1_audio_donor;
   bool is_pih3_video_mlp = false;
   bool is_dwd_rows_video = false;
+  int dwd_rows_first = 0, dwd_rows_last = 49;
   TextAttnBoost text_attn_boost;
   std::filesystem::path pih3_split_b46_lora;
   std::filesystem::path save_x0_tail;

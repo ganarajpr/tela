@@ -1195,6 +1195,18 @@ int main() {
         require(!parse({"dwd-adapter-rows=all"}, parse({"dwd-adapter-rows=video"})).is_dwd_rows_video,
                 "dwd-adapter-rows=all restores the default");
         require(parse({"dwd-adapter-rows=VIDEO"}).is_dwd_rows_video, "dwd-adapter-rows is case-insensitive");
+        {
+          const model::Options r = parse({"dwd-adapter-rows=video:12-24"});
+          require(r.is_dwd_rows_video && r.dwd_rows_first == 12 && r.dwd_rows_last == 24, "dwd-adapter-rows=video:12-24 parses the range");
+          const model::Options one = parse({"dwd-adapter-rows=video:7"});
+          require(one.dwd_rows_first == 7 && one.dwd_rows_last == 7, "dwd-adapter-rows=video:7 is a single block");
+          const model::Options v = parse({"dwd-adapter-rows=video"});
+          require(v.dwd_rows_first == 0 && v.dwd_rows_last == 49, "dwd-adapter-rows=video is blocks 0-49");
+          require(!parse({"dwd-adapter-rows=all"}, r).is_dwd_rows_video && parse({"dwd-adapter-rows=all"}, r).dwd_rows_first == 0,
+                  "dwd-adapter-rows=all resets the range");
+          for (const char* bad : {"dwd-adapter-rows=video:", "dwd-adapter-rows=video:24-12", "dwd-adapter-rows=video:0-50", "dwd-adapter-rows=video:a-b"})
+            expect_rejected(bad, "dwd-adapter-rows");
+        }
         for (const char* bad : {"dwd-adapter-rows=audio", "dwd-adapter-rows=on", "dwd-adapter-rows="})
           expect_rejected(bad, "dwd-adapter-rows");
 

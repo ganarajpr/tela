@@ -953,8 +953,10 @@ void load_dwd_rows(Model& model, const detail::Load& base, const std::filesystem
                                            : std::span<const lora::Factors>{dr.factors.data() + begin, count};
     }
   dr.enabled = true;
-  log("dwd_rows_probe", std::format("blocks={}-{} text={} head={}", probe.first_block, probe.last_block,
-                                    probe.text_base ? "base" : "adapter", probe.head_f1 ? "f1" : "base"));
+  if (probe.blocks_set || !probe.text_base || probe.head_f1)
+    log("dwd_rows_probe", std::format("env override: blocks={} text={} head={}",
+                                      probe.blocks_set ? std::format("{}-{}", probe.first_block, probe.last_block) : "per option",
+                                      probe.text_base ? "base" : "adapter", probe.head_f1 ? "f1" : "base"));
   log("dwd_rows", std::format("video rows only: base adaln for all {} blocks, base out_proj for blocks {}..{}, {} adapter LoRA factor pairs as a video-row branch from {} ({:.1f} MiB)",
                               block_count, F1AudioWeights::k_first_block, block_count - 1, factor_pairs,
                               adapter.filename().string(), double(model.heap.used() - heap_before) / (1024.0 * 1024.0)));
