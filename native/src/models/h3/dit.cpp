@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "models/h3/dit_graph.h"
 #include "models/h3/dit.h"
 #include "models/h3/hessian_h3.h"
@@ -536,10 +537,10 @@ struct RowRun {
   bool base = false;
 };
 
-std::vector<RowRun> dwd_row_runs(const layout::Layout& layout, int n) {
+std::vector<RowRun> dwd_row_runs(const layout::Layout& layout, int n, bool text_base) {
   std::vector<std::pair<int, int>> base;
   for (const layout::Segment& seg : layout.segments) {
-    if (!dwd_rows_base_kind(seg.kind) || seg.end <= seg.begin) continue;
+    if (!dwd_rows_base_kind(seg.kind, text_base) || seg.end <= seg.begin) continue;
     const int rows = seg.end - seg.begin;
     const int begin = layout.engine_row[seg.begin];
     for (int r = 1; r < rows; ++r)
@@ -692,11 +693,11 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
   const StepInterval a_iv{view.sigmas.audio, view.sigmas.next_audio, request.shift_video, audio_shift_to};
   const __nv_bfloat16* audio_h = b.h + std::size_t(layout.engine_row[audio->begin]) * hidden;
   const int audio_rows = audio->end - audio->begin;
-  if (mod.f1_audio) {
+  if (mod.f1_audio || mod.dwd_head_base) {
     norm::project_adaln(curve + std::size_t(mod.audio_t) * curve_dim, 1, w.f1_audio.head_adaln,
                         w.f1_audio.head_adaln_bias, 2 * hidden, b.f1_head_adaln, stream);
-    if (!mod.dwd_rows) embed::mix_f32(b.f1_head_adaln, ashift, 2 * hidden, 0.5f, 0.5f, stream);
-    embed::run_head(audio_h, audio_rows, mod.dwd_rows ? w.dwd_rows.head_norm : w.head_norm, eps, b.f1_head_adaln, b.f1_head_adaln + hidden,
+    if (!mod.dwd_head_base) embed::mix_f32(b.f1_head_adaln, ashift, 2 * hidden, 0.5f, 0.5f, stream);
+    embed::run_head(audio_h, audio_rows, mod.dwd_head_base ? w.dwd_rows.head_norm : w.head_norm, eps, b.f1_head_adaln, b.f1_head_adaln + hidden,
                     w.f1_audio.audio_out_w, w.f1_audio.audio_out_b, audio_in, b.head_rows, stream);
   } else {
     const HeadView ah = select_head(w.head, true, a_iv, b.head_scratch, stream);
@@ -946,6 +947,45 @@ StepView step_view(const Request& request, int step) {
   return {&request.active_layout(sigma), request.video_h, request.video_w, {sigma, sigma, next, next}};
 }
 
+DwdRowsProbe parse_dwd_rows_probe(const char* blocks, const char* text, const char* head) {
+  DwdRowsProbe probe;
+  const auto fail = [](const std::string& what) {
+    throw std::runtime_error("dwd-adapter-rows video probe: " + what);
+  };
+  if (blocks != nullptr && *blocks != '\0') {
+    const std::string v = blocks;
+    const auto number = [&](const std::string& t) {
+      if (t.empty() || t.find_first_not_of("0123456789") != std::string::npos || t.size() > 3)
+        fail("TELA_VROWS_BLOCKS='" + v + "' is not a block range a-b");
+      return std::stoi(t);
+    };
+    const std::size_t dash = v.find('-');
+    probe.first_block = number(dash == std::string::npos ? v : v.substr(0, dash));
+    probe.last_block = dash == std::string::npos ? probe.first_block : number(v.substr(dash + 1));
+    if (probe.first_block > probe.last_block || probe.last_block >= block_count)
+      fail("TELA_VROWS_BLOCKS='" + v + "' must satisfy 0 <= a <= b <= " + std::to_string(block_count - 1));
+  }
+  if (text != nullptr && *text != '\0') {
+    const std::string v = text;
+    if (v == "base") probe.text_base = true;
+    else if (v == "adapter") probe.text_base = false;
+    else fail("TELA_VROWS_TEXT='" + v + "' must be base or adapter");
+  }
+  if (head != nullptr && *head != '\0') {
+    const std::string v = head;
+    if (v == "base") probe.head_f1 = false;
+    else if (v == "f1") probe.head_f1 = true;
+    else fail("TELA_VROWS_HEAD='" + v + "' must be base or f1");
+  }
+  return probe;
+}
+
+const DwdRowsProbe& dwd_rows_probe() {
+  static const DwdRowsProbe probe =
+      parse_dwd_rows_probe(std::getenv("TELA_VROWS_BLOCKS"), std::getenv("TELA_VROWS_TEXT"), std::getenv("TELA_VROWS_HEAD"));
+  return probe;
+}
+
 Modulation assign_modulation(const Request& request, float sigma, float diff_threshold) {
   const StepView view{&request.active_layout(sigma), request.video_h, request.video_w, {sigma, sigma, sigma, sigma}};
   return assign_modulation(request, view, diff_threshold);
@@ -993,7 +1033,8 @@ Modulation assign_modulation(const Request& request, const StepView& view, float
   mod.audio_t = row_of(audio);
 
   const int mstride = request.dwd_rows_video ? 2 * modalities : modalities;
-  const auto base_off = [&](layout::Kind kind) { return request.dwd_rows_video && dwd_rows_base_kind(kind) ? modalities : 0; };
+  const bool text_base = !request.dwd_rows_video || dwd_rows_probe().text_base;
+  const auto base_off = [&](layout::Kind kind) { return request.dwd_rows_video && dwd_rows_base_kind(kind, text_base) ? modalities : 0; };
 
   auto emit_frame_runs = [&](int first, int total_rows, std::span<const float> per_frame, int tag) {
     const int frames = int(per_frame.size()), rows_per_frame = total_rows / frames;
@@ -1144,14 +1185,18 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   if (mod.dwd_rows && (!dr.enabled || h3_layout == nullptr || split))
     throw std::logic_error("dwd-adapter-rows: base-row weights or layout missing for this block");
   const bool rows_split = mod.dwd_rows;
+  const DwdRowsProbe& probe = dwd_rows_probe();
+  const bool rows_in_range = rows_split && probe.covers(at.block);
   norm::project_adaln(curve, num_timesteps, split ? sb.adaln[sk] : block.adaln,
                       split ? sb.adaln_bias[sk] : block.adaln_bias, modalities * stride, b.adaln, stream,
                       rows_split ? 2 * modalities * stride : 0);
   if (rows_split)
-    norm::project_adaln(curve, num_timesteps, dr.adaln[at.block], dr.adaln_bias[at.block], modalities * stride,
+    norm::project_adaln(curve, num_timesteps, rows_in_range ? dr.adaln[at.block] : block.adaln,
+                        rows_in_range ? dr.adaln_bias[at.block] : block.adaln_bias, modalities * stride,
                         b.adaln + std::size_t(modalities) * stride, stream, 2 * modalities * stride);
   std::vector<RowRun> runs;
-  if (rows_split) runs = dwd_row_runs(*h3_layout, n);
+  if (rows_in_range) runs = dwd_row_runs(*h3_layout, n, probe.text_base);
+  else if (rows_split) runs.push_back({0, n, false});
   const bool in_f1_blocks = F1AudioWeights::covers(at.block);
   const int dk = at.block - F1AudioWeights::k_first_block;
   const float* table = b.adaln;
@@ -1261,7 +1306,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                                  .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
     perf::Range nvtx_lin("linear");
     nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream, block_tap, true);
-    const std::optional<F1Span> f1 = (mod.f1_audio && !split && !rows_split) ? find_f1_span(model, at, h3_layout, layout::Kind::audio, n, b.swiglu_chunk) : std::nullopt;
+    const std::optional<F1Span> f1 = (mod.f1_audio && !split && !rows_in_range) ? find_f1_span(model, at, h3_layout, layout::Kind::audio, n, b.swiglu_chunk) : std::nullopt;
     const std::optional<F1Span> vmlp = (mod.video_mlp && !split) ? find_f1_span(model, at, h3_layout, layout::Kind::video, n, b.swiglu_chunk) : std::nullopt;
     const auto for_video_chunks = [&](auto&& fn) {
       for (int c0 = 0; c0 < vmlp->rows; c0 += k_video_mlp_chunk)
@@ -1468,8 +1513,8 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
   if (request.dwd_rows_video && !w.dwd_rows.enabled)
     throw std::logic_error("dwd-adapter-rows: video rows requested but the base-row weights are not loaded");
   mod.dwd_rows = request.dwd_rows_video;
-  mod.f1_audio = f1_audio_active(w, request.audio_t, view.sigmas.audio) ||
-                 (mod.dwd_rows && w.f1_audio.enabled && request.audio_t > 0);
+  mod.f1_audio = f1_audio_active(w, request.audio_t, view.sigmas.audio);
+  mod.dwd_head_base = mod.dwd_rows && !dwd_rows_probe().head_f1 && w.f1_audio.enabled && request.audio_t > 0;
   mod.video_mlp = video_mlp_active(w, request.enable_video_mlp, view.sigmas.video);
   mod.split_b46 = split_b46_active(w, request.enable_split_b46, step, int(request.sigmas.size()) - 1);
   model.text_boost_step = request.text_attn_boost.at_sigma(view.sigmas.video) ? request.text_attn_boost : TextAttnBoost{};

@@ -1198,6 +1198,21 @@ int main() {
         for (const char* bad : {"dwd-adapter-rows=audio", "dwd-adapter-rows=on", "dwd-adapter-rows="})
           expect_rejected(bad, "dwd-adapter-rows");
 
+        {
+          const model::DwdRowsProbe def = model::parse_dwd_rows_probe(nullptr, nullptr, nullptr);
+          require(def.first_block == 0 && def.last_block == 49 && def.text_base && !def.head_f1, "vrows probe defaults");
+          const model::DwdRowsProbe p = model::parse_dwd_rows_probe("0-24", "adapter", "f1");
+          require(p.covers(24) && !p.covers(25) && !p.text_base && p.head_f1, "vrows probe parses a-b/adapter/f1");
+          require(model::parse_dwd_rows_probe("7", "", "").covers(7), "vrows probe single block");
+          const auto rejects = [&](const char* b, const char* t, const char* h) {
+            try { model::parse_dwd_rows_probe(b, t, h); } catch (const std::runtime_error&) { return true; }
+            return false;
+          };
+          require(rejects("5-2", nullptr, nullptr) && rejects("0-50", nullptr, nullptr) && rejects("a-b", nullptr, nullptr) &&
+                      rejects(nullptr, "video", nullptr) && rejects(nullptr, nullptr, "all"),
+                  "vrows probe rejects bad values");
+        }
+
         require(f1_default.dwd_rgb_fold.is_identity(), "dwd-rgb-fold defaults to identity");
         {
           const model::Options fold = parse({"dwd-rgb-fold=0.96,0.0,0.96"});

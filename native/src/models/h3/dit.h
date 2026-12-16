@@ -181,10 +181,19 @@ struct SplitB46Weights {
 };
 static_assert(SplitB46Weights::k_first_block + SplitB46Weights::k_block_count == block_count);
 
-constexpr bool dwd_rows_base_kind(layout::Kind kind) noexcept {
-  return kind == layout::Kind::text || kind == layout::Kind::audio || kind == layout::Kind::cond_audio ||
+constexpr bool dwd_rows_base_kind(layout::Kind kind, bool text_base = true) noexcept {
+  return (text_base && kind == layout::Kind::text) || kind == layout::Kind::audio || kind == layout::Kind::cond_audio ||
          kind == layout::Kind::ref_audio;
 }
+
+struct DwdRowsProbe {
+  int first_block = 0, last_block = block_count - 1;
+  bool text_base = true;
+  bool head_f1 = false;
+  constexpr bool covers(int block) const noexcept { return block >= first_block && block <= last_block; }
+};
+DwdRowsProbe parse_dwd_rows_probe(const char* blocks, const char* text, const char* head);
+const DwdRowsProbe& dwd_rows_probe();
 
 struct DwdRowsWeights {
   bool enabled = false;
@@ -412,6 +421,7 @@ struct Modulation {
   bool video_mlp = false;
   bool split_b46 = false;
   bool dwd_rows = false;
+  bool dwd_head_base = false;
 };
 float diff_threshold_for_step(const Request& request, int step, bool for_output = false) noexcept;
 Modulation assign_modulation(const Request& request, float sigma, float diff_threshold = -1.f);
