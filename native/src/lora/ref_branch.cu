@@ -9,6 +9,8 @@
 #include "core/safetensors.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -156,11 +158,34 @@ std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, co
   std::vector<CopyJob> jobs;
   std::size_t total_host = 0;
 
+  // Probe-only dissection switches for the audio-row LoRA (RowKind::audio):
+  //   TELA_AUDIO_LORA_BLOCKS="first-last" keeps only those transformer blocks (inclusive);
+  //   TELA_AUDIO_LORA_SLOTS="attn" (q/k/v/out) or "mlp" (fc1/fc2) keeps only that half of each block.
+  int keep_first = 0, keep_last = dims.blocks - 1;
+  bool keep_attn = true, keep_mlp = true;
+  if (kind == RowKind::audio) {
+    if (const char* e = std::getenv("TELA_AUDIO_LORA_BLOCKS"); e && *e) {
+      if (std::sscanf(e, "%d-%d", &keep_first, &keep_last) != 2)
+        throw std::runtime_error("TELA_AUDIO_LORA_BLOCKS: expected first-last, got " + std::string(e));
+    }
+    if (const char* e = std::getenv("TELA_AUDIO_LORA_SLOTS"); e && *e) {
+      const std::string v(e);
+      if (v == "attn") keep_mlp = false;
+      else if (v == "mlp") keep_attn = false;
+      else if (v != "all") throw std::runtime_error("TELA_AUDIO_LORA_SLOTS: expected attn|mlp|all, got " + v);
+    }
+    std::fprintf(stderr, "[audio_lora] dissect: blocks %d-%d attn=%d mlp=%d\n", keep_first, keep_last, int(keep_attn),
+                 int(keep_mlp));
+  }
+
   for (int b = 0; b < dims.blocks; ++b) {
     BlockMeta& bm = rb->blocks_[b];
     bm.host_off = total_host;
     std::size_t off = 0;
     for (int s = 0; s < 6; ++s) {
+      if (kind == RowKind::audio &&
+          (b < keep_first || b > keep_last || (s < 4 && !keep_attn) || (s >= 4 && !keep_mlp)))
+        continue;
       const std::string key = std::string(dims.ref_block_prefix) + std::to_string(b) + "." + targets[s].suffix;
       const std::string a_name = key + ".lora_A.weight", b_name = key + ".lora_B.weight", alpha_name = key + ".alpha";
       if (!st.has(a_name)) continue;

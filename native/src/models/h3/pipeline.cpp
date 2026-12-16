@@ -35,6 +35,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -475,7 +476,11 @@ class H3Pipeline final : public engine::Pipeline {
     if (plan.reload_ref_lora) {
       model::drop_audio_only_basis(model_.weights.head);
       model_.audio_basis_mem.reset();
-      if (stage.next_options.codec_opsd.lora_audio_rows)
+      const char* basis_env = std::getenv("TELA_AUDIO_LORA_BASIS");     // probe-only: "0" keeps the pi-H3 audio head
+      const bool want_basis = !(basis_env && std::string(basis_env) == "0");
+      if (stage.next_options.codec_opsd.lora_audio_rows && !want_basis)
+        log("audio_lora", "audio basis head OFF (TELA_AUDIO_LORA_BASIS=0): pi-H3 audio head kept");
+      if (stage.next_options.codec_opsd.lora_audio_rows && want_basis)
         model::load_audio_only_basis(stage.next_options.codec_opsd.lora, stage.next_options.codec_opsd.lora_strength,
                                      model_.weights.head, model_.audio_basis_mem, model_.weights.has_audio, stream);
     }
