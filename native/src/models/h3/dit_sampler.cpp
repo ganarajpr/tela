@@ -654,7 +654,7 @@ void fill_vmm_spans(std::size_t used, std::size_t non_block, const std::array<st
   }
 }
 
-DitShape make_dit_shape(const Request& request) {
+DitShape make_dit_shape(const Model& model, const Request& request) {
   if (request.video_h % 2 || request.video_w % 2)
     throw std::runtime_error("request: the video latent's h and w must be even");
   DitShape s;
@@ -934,7 +934,7 @@ DitPlanPick eval_dit_modes(const Model& model, const DitShape& shape, const Requ
 void prepare_dit_plan(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
                       cudaStream_t stream) {
   const Weights& w = model.weights;
-  const DitShape shape = make_dit_shape(request);
+  const DitShape shape = make_dit_shape(model, request);
   const DitPlanPick plan = eval_dit_modes(model, shape, &request, attention, true, [&](const plan::Settings& ma) {
     return cfg_vram_bytes(request, ma, shape.steps, shape.floats) +
            dwd_capture_bytes(request.layout, !request.dwd_adapter.empty());
