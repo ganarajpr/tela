@@ -143,8 +143,6 @@ void check_files(const model::Options& opts, bool check_render_inputs = false) {
       throw std::runtime_error("--dwd-adapter-rows video needs --pih3-f1-audio on (it supplies the base blocks 46-49 MLP and the base audio head)");
     if (!opts.pih3_split_b46_lora.empty())
       throw std::runtime_error("--dwd-adapter-rows video cannot be combined with --pih3-split-b46-lora");
-    if (opts.spectral.active())
-      throw std::runtime_error("--dwd-adapter-rows video cannot be combined with --spectral");
   }
   if (!check_render_inputs) return;
   if (!opts.codec_opsd.lora.empty()) engine::check_file(opts.codec_opsd.lora, "Ref LoRA");
