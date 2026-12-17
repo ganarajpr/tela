@@ -620,7 +620,7 @@ void handle_status(serve_detail::ServerCore& s, httplib::Response& res) {
   const RenderStatus st = s.backend.status ? s.backend.status() : RenderStatus{};
   send_json(res, 200, {{"ok", true}, {"busy", st.busy}, {"stage", st.stage}, {"step", st.step}, {"steps", st.steps},
                        {"block", st.block}, {"blocks", st.blocks}, {"pct", st.pct},
-                       {"capabilities", {{"pih3_f1_audio", true}, {"pih3_video_mlp", true}, {"dwd_rgb_fold", true}, {"motion_context", true}, {"pih3_split_b46", true}, {"x0_context", true}, {"tone_anchor", true}, {"nvfp4_dwd", true}, {"audio_lora", true}, {"text_attn_boost", true}, {"dwd_adapter_rows", true}, {"dwd_adapter_rows_range", true}}}});
+                       {"capabilities", {{"pih3_f1_audio", true}, {"pih3_video_mlp", true}, {"dwd_rgb_fold", true}, {"motion_context", true}, {"pih3_split_b46", true}, {"x0_context", true}, {"tone_anchor", true}, {"nvfp4_dwd", true}, {"audio_lora", true}, {"text_attn_boost", true}, {"dwd_adapter_rows", true}, {"dwd_adapter_rows_range", true}, {"nvfp4_dwd_rows", true}}}});
 }
 
 void handle_cancel(serve_detail::ServerCore& s, httplib::Response& res) {

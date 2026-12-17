@@ -127,7 +127,7 @@ std::string identity_of(const model::Options& o) {
   return id;
 }
 
-void check_files(const model::Options& opts, bool check_render_inputs = false) {
+void check_files(const model::Options& opts, bool check_render_inputs = false, bool for_quantize = false) {
   engine::check_file(opts.checkpoint, "checkpoint");
   for (const lora::File& f : opts.loras) engine::check_file(f.path, "LoRA");
   if (!opts.dwd_adapter.empty()) {
@@ -139,7 +139,7 @@ void check_files(const model::Options& opts, bool check_render_inputs = false) {
   if (opts.is_dwd_rows_video) {
     if (opts.dwd_adapter.empty() || !model::has_dit_adapter_tensors(opts.dwd_adapter))
       throw std::runtime_error("--dwd-adapter-rows video needs a --dwd-adapter that carries DiT weights (pi-H3)");
-    if (!opts.is_pih3_f1_audio)
+    if (!opts.is_pih3_f1_audio && !for_quantize)
       throw std::runtime_error("--dwd-adapter-rows video needs --pih3-f1-audio on (it supplies the base blocks 46-49 MLP and the base audio head)");
     if (!opts.pih3_split_b46_lora.empty())
       throw std::runtime_error("--dwd-adapter-rows video cannot be combined with --pih3-split-b46-lora");
@@ -158,10 +158,9 @@ void check_files(const model::Options& opts, bool check_render_inputs = false) {
 
 void resolve_baked_dwd(model::Options& options) {
   options.is_dwd_baked = false;
+  options.is_dwd_baked_rows = false;
   std::error_code ec;
-  if (options.dwd_adapter.empty() || !fs::is_regular_file(options.dwd_adapter, ec) ||
-      !fs::is_regular_file(options.checkpoint, ec))
-    return;
+  if (!fs::is_regular_file(options.checkpoint, ec)) return;
   std::optional<Safetensors> ckpt;
   try {
     ckpt.emplace(options.checkpoint);
@@ -170,15 +169,18 @@ void resolve_baked_dwd(model::Options& options) {
   }
   const std::optional<model::BakedDwd> baked = model::read_baked_dwd(*ckpt);
   if (!baked) return;
+  model::check_baked_dwd_rows_mode(*baked, options.is_dwd_rows_video, !options.dwd_adapter.empty(), options.checkpoint);
+  if (options.dwd_adapter.empty() || !fs::is_regular_file(options.dwd_adapter, ec)) return;
   model::check_baked_dwd_matches(*baked, options.dwd_adapter, options.checkpoint);
   options.is_dwd_baked = true;
+  options.is_dwd_baked_rows = baked->is_rows;
 }
 
 model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& overlay,
                                       model::CalibrateProgress on_cal = {}) {
   return {.act_scales = o.act_scales, .hessians_dir = o.hessians, .adapter_overlay = overlay,
           .explicit_models_dir = o.has_explicit_models ? o.models : fs::path{}, .spill_dir = o.spill_dir,
-          .f1_audio_donor = o.pih3_f1_audio_donor, .split_b46_lora = o.pih3_split_b46_lora, .enable_f1_audio = o.is_pih3_f1_audio, .enable_video_mlp = o.is_pih3_video_mlp, .dwd_rows_video = o.is_dwd_rows_video, .vram_budget = o.vram_budget_bytes, .nvfp4_hadamard = o.is_nvfp4_hadamard, .baked_dwd = o.is_dwd_baked, .on_calibrate = std::move(on_cal)};
+          .f1_audio_donor = o.pih3_f1_audio_donor, .split_b46_lora = o.pih3_split_b46_lora, .enable_f1_audio = o.is_pih3_f1_audio, .enable_video_mlp = o.is_pih3_video_mlp, .dwd_rows_video = o.is_dwd_rows_video, .dwd_adapter = o.dwd_adapter, .baked_dwd_rows = o.is_dwd_baked_rows, .vram_budget = o.vram_budget_bytes, .nvfp4_hadamard = o.is_nvfp4_hadamard, .baked_dwd = o.is_dwd_baked, .on_calibrate = std::move(on_cal)};
 }
 
 void build_default_knots(model::Options& options, const char* head_source = nullptr) {
@@ -879,11 +881,12 @@ void validate_options(const engine::Options& common) {
 void quantize_model(const engine::Options& common, const fs::path& out_path, cudaStream_t stream, h3_progress_fn fn,
                     void* ctx) {
   const model::Options opts = resolve_options(model::parse(common));
-  check_files(opts);
+  check_files(opts, false, true);
   cudaDeviceProp prop{};
   CUDA_CHECK(cudaGetDeviceProperties(&prop, opts.device));
   const fs::path overlay = model::resolve_adapter_overlay(opts);
-  if (opts.is_dwd_rows_video) throw std::runtime_error("tela quantize does not support --dwd-adapter-rows video");
+  if (opts.is_dwd_rows_video && opts.quantize_format != linear::Format::nvfp4)
+    throw std::runtime_error("tela quantize --dwd-adapter-rows video is only supported with --format nvfp4");
   const std::vector<lora::File> eff_loras = model::effective_loras(opts, model::has_dit_adapter_tensors(opts.dwd_adapter));
   model::validate_head_compat(opts.checkpoint, eff_loras, opts.dwd_adapter, overlay);
   for (const lora::File& lf : eff_loras)
@@ -899,6 +902,7 @@ void quantize_model(const engine::Options& common, const fs::path& out_path, cud
   if (opts.quantize_format == linear::Format::nvfp4 && !opts.dwd_adapter.empty() &&
       model::has_dit_adapter_tensors(opts.dwd_adapter))
     w4a4_opts.bake_dwd_adapter = opts.dwd_adapter;
+  w4a4_opts.bake_dwd_rows = opts.is_dwd_rows_video;
   if (opts.quantize_format == linear::Format::nvfp4)
     model::export_self_contained_nvfp4(opts.checkpoint, stack, out_path, stream, w4a4_opts);
   else
