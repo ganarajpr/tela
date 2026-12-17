@@ -879,13 +879,16 @@ void load_split_b46(Model& model, const detail::Load& base, const std::filesyste
 }
 
 void load_dwd_rows(Model& model, const detail::Load& base, const std::filesystem::path& adapter,
-                   const std::vector<lora::Linear>& linears) {
+                   const std::vector<lora::Linear>& linears, bool baked) {
   using linear::Format;
   using bf16 = __nv_bfloat16;
   const DwdRowsProbe& probe = dwd_rows_probe();
-  const Format target = model.profile.precision.weights;
-  if (target != Format::int8 && target != Format::bf16)
-    throw std::runtime_error("dwd-adapter-rows video: requires int8 or bf16 DiT weights");
+  const Format weights = model.profile.precision.weights;
+  if (baked ? weights != Format::nvfp4 : (weights != Format::int8 && weights != Format::bf16))
+    throw std::runtime_error(baked ? "dwd-adapter-rows video on a rows bake requires --quant dit=nvfp4"
+                                   : "dwd-adapter-rows video: requires int8 or bf16 DiT weights");
+  const Format target = baked ? Format::bf16 : weights;
+  const std::string prefix = baked ? std::string(k_baked_rows_prefix) : std::string{};
   const F1AudioWeights& f1 = model.weights.f1_audio;
   if (!f1.enabled || f1.fc1[0].codes == nullptr)
     throw std::runtime_error("dwd-adapter-rows video: needs --pih3-f1-audio on and an audio stream (it supplies the base blocks 46-49 MLP and audio head)");
@@ -897,16 +900,18 @@ void load_dwd_rows(Model& model, const detail::Load& base, const std::filesystem
   DwdRowsWeights& dr = model.weights.dwd_rows;
   const std::size_t heap_before = model.heap.used();
 
-  dr.head_norm = detail::upload<bf16>(l, "final_layer.norm.weight", {hidden});
+  dr.out_bf16 = baked;
+  dr.head_norm = detail::upload<bf16>(l, prefix + "final_layer.norm.weight", {hidden});
   for (int blk = 0; blk < block_count; ++blk) {
-    const std::string at = "blocks." + std::to_string(blk) + ".";
+    const std::string at = prefix + "blocks." + std::to_string(blk) + ".";
     dr.adaln[blk] = detail::upload<bf16>(l, at + "adaln_proj.linear.weight", {k_adaln_rows, curve_dim});
     dr.adaln_bias[blk] = detail::upload_adaln_bias(l, at + "adaln_proj.linear.bias", k_adaln_rows);
   }
 
   std::size_t value_bytes = 0, stage_bytes = 0;
   for (int k = 0; k < k_f1_blocks; ++k) {
-    const lora::Linear& lin = linears[std::size_t(F1AudioWeights::k_first_block + k) * 4 + 1];
+    lora::Linear lin = linears[std::size_t(F1AudioWeights::k_first_block + k) * 4 + 1];
+    if (baked) lin.key = prefix + detail::strip_diffusion_prefix(lin.key);
     const Format stored = detail::check_linear(l, lin);
     if (stored == target) continue;
     value_bytes = std::max(value_bytes, std::size_t(lin.rows) * lin.cols * sizeof(float));
@@ -917,8 +922,11 @@ void load_dwd_rows(Model& model, const detail::Load& base, const std::filesystem
     l.values = static_cast<float*>(scratch.alloc(value_bytes));
     l.stage = scratch.alloc(stage_bytes);
   }
-  for (int k = 0; k < k_f1_blocks; ++k)
-    dr.out[k] = detail::load_linear(l, linears[std::size_t(F1AudioWeights::k_first_block + k) * 4 + 1], target);
+  for (int k = 0; k < k_f1_blocks; ++k) {
+    lora::Linear lin = linears[std::size_t(F1AudioWeights::k_first_block + k) * 4 + 1];
+    if (baked) lin.key = prefix + detail::strip_diffusion_prefix(lin.key);
+    dr.out[k] = detail::load_linear(l, lin, target);
+  }
 
   const lora::File adapter_file{adapter, 1.f, lora::Apply::branch};
   const lora::Stack stack = lora::open(std::span<const lora::File>(&adapter_file, 1), linears, lora_policy());
@@ -957,7 +965,8 @@ void load_dwd_rows(Model& model, const detail::Load& base, const std::filesystem
     log("dwd_rows_probe", std::format("env override: blocks={} text={} head={}",
                                       probe.blocks_set ? std::format("{}-{}", probe.first_block, probe.last_block) : "per option",
                                       probe.text_base ? "base" : "adapter", probe.head_f1 ? "f1" : "base"));
-  log("dwd_rows", std::format("video rows only: base adaln for all {} blocks, base out_proj for blocks {}..{}, {} adapter LoRA factor pairs as a video-row branch from {} ({:.1f} MiB)",
+  log("dwd_rows", std::format("video rows only{}: base adaln for all {} blocks, base out_proj for blocks {}..{}, {} adapter LoRA factor pairs as a video-row branch from {} ({:.1f} MiB)",
+                              baked ? " (rows bake, base pieces read from the checkpoint)" : "",
                               block_count, F1AudioWeights::k_first_block, block_count - 1, factor_pairs,
                               adapter.filename().string(), double(model.heap.used() - heap_before) / (1024.0 * 1024.0)));
 }
@@ -1128,9 +1137,15 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
     else log("f1_audio", "skipped: needs a pi-H3 adapter overlay (and an audio stream for --pih3-f1-audio)");
   }
   if (w4a4.dwd_rows_video) {
-    if (w4a4.baked_dwd || w4a4.adapter_overlay.empty())
-      throw std::runtime_error("dwd-adapter-rows video: needs a pi-H3 adapter overlay on an unquantized INT8/BF16 checkpoint");
-    load_dwd_rows(model, l, w4a4.adapter_overlay, linears);
+    if (w4a4.baked_dwd) {
+      if (!w4a4.baked_dwd_rows || !self_contained_nvfp4 || w4a4.dwd_adapter.empty())
+        throw std::runtime_error("dwd-adapter-rows video: this NVFP4 checkpoint is not a rows bake with --dwd-adapter given");
+      load_dwd_rows(model, l, w4a4.dwd_adapter, linears, true);
+    } else {
+      if (w4a4.adapter_overlay.empty())
+        throw std::runtime_error("dwd-adapter-rows video: needs a pi-H3 adapter overlay on an unquantized INT8/BF16 checkpoint");
+      load_dwd_rows(model, l, w4a4.adapter_overlay, linears, false);
+    }
   }
   if (!w4a4.split_b46_lora.empty()) {
     if (w4a4.baked_dwd)

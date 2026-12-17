@@ -43,6 +43,20 @@ tela render --checkpoint <name>_dwd_nvfp4.safetensors --quant dit=nvfp4 --quant 
   --dwd-adapter <pi_h3_adapter.safetensors> --pih3-f1-audio on ...
 ```
 
+### 1c. NVFP4 rows bake for the speech fix (`--dwd-adapter-rows video`)
+
+The folded bake in 1b cannot do `--dwd-adapter-rows video[:<a-b>]` (the speech fix) because the adapter LoRA is already inside every block. Add `--dwd-adapter-rows video` to the quantize command to get a rows bake instead: the overlay (adaln, blocks 46-49, `final_layer.*`) is applied, the LoRA is NOT folded (blocks 0-45 are base NVFP4), and the pieces the row split needs from the base are baked next to the F1 reference: base `final_layer.norm.weight`, base adaln weight and bias for all 50 blocks, and base blocks 46-49 `out_proj` as bf16, all under `tela_rows_base.*`, with `tela.baked_dwd_rows = 1` in the metadata (about 1.5 GB more than 1b). The block range is chosen at render time, not at bake time. The base checkpoint must have an audio stream.
+
+```bash
+tela quantize --format nvfp4 --in <base_int8.safetensors> --dwd-adapter <pi_h3_adapter.safetensors> \
+  --dwd-adapter-rows video --act-scales <h3-act-scales.safetensors> \
+  -o "$TELA_MODELS/diffusion_models/<name>_dwd_rows_nvfp4.safetensors"
+tela render --checkpoint <name>_dwd_rows_nvfp4.safetensors --quant dit=nvfp4 --quant attn=fp8 \
+  --dwd-adapter <pi_h3_adapter.safetensors> --dwd-adapter-rows video:12-24 --pih3-f1-audio on ...
+```
+
+The adapter is hash-checked as in 1b. A rows bake rendered without `--dwd-adapter-rows` (or without `--dwd-adapter`) is refused because its blocks are unfolded; an ordinary folded bake rendered with `--dwd-adapter-rows` is refused. `/status` advertises `capabilities.nvfp4_dwd_rows`.
+
 ### 2. Quantize a text encoder (explicit `--in` path required)
 
 `tela quantize` auto-detects text encoder checkpoints when given their full path and exports W4A8 (`--format int4`) or Blackwell NVFP4 (`--format nvfp4`).

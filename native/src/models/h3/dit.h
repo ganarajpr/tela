@@ -200,6 +200,7 @@ DwdRowsProbe dwd_rows_probe_for(int first_block, int last_block);
 
 struct DwdRowsWeights {
   bool enabled = false;
+  bool out_bf16 = false;
   std::array<const __nv_bfloat16*, block_count> adaln{};
   std::array<const float*, block_count> adaln_bias{};
   std::array<linear::Weight, F1AudioWeights::k_block_count> out{};
@@ -375,6 +376,9 @@ struct W4A4LoadOptions {
   bool enable_f1_audio = false;
   bool enable_video_mlp = false;
   bool dwd_rows_video = false;
+  std::filesystem::path dwd_adapter;
+  bool baked_dwd_rows = false;
+  bool bake_dwd_rows = false;
   std::size_t vram_budget = 0;
   bool nvfp4_hadamard = false;
   std::filesystem::path bake_dwd_adapter;

@@ -847,6 +847,14 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
         out_lin.chunk_rows = out.qkv_chunk;
         if (fuse_gate) out_lin.add_to(oc, attn_full, gate);
       });
+      if (w.dwd_rows.out_bf16 && F1AudioWeights::covers(i)) {
+        scoped(oc, [&] {
+          nn::Linear base_out = make_linear(w.dwd_rows.out[i - F1AudioWeights::k_first_block], linear::Format::bf16,
+                                            lin_path, blk.branch[1]);
+          base_out.chunk_rows = out.qkv_chunk;
+          if (fuse_gate) base_out.add_to(oc, attn_full, gate);
+        });
+      }
       const nn::Mlp video_mlp = make_mlp(sized_weight(blk.fc1, 2 * ffn, hidden), sized_weight(blk.fc2, hidden, ffn), format,
                                          lin_path, with_extra_factors(fc1_store, blk.branch[2], w.dwd_rows.video_branch[i][1]),
                                          with_extra_factors(fc2_store, blk.branch[3], w.dwd_rows.video_branch[i][2]),
@@ -1266,12 +1274,14 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
     perf::Range nvtx_lin("linear");
     nn::Ctx oc = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream, block_tap, true);
     if (rows_split) {
-      if (!fuse_gate) throw std::runtime_error("dwd-adapter-rows: needs quantized (int8) DiT weights");
+      if (!fuse_gate) throw std::runtime_error("dwd-adapter-rows: needs quantized (int8 or nvfp4) DiT weights");
       std::vector<lora::Factors> video_store;
       nn::Linear video_out = make_linear(block.out, precision.weights, precision.linear,
                                          with_extra_factors(video_store, block.branch[1], dr.video_branch[at.block][0]));
-      nn::Linear base_out = make_linear(in_f1_blocks ? dr.out[dk] : block.out, precision.weights, precision.linear,
-                                        block.branch[1]);
+      nn::Linear base_out = (in_f1_blocks && dr.out_bf16)
+                                ? make_linear(dr.out[dk], linear::Format::bf16, precision.linear, block.branch[1])
+                                : make_linear(in_f1_blocks ? dr.out[dk] : block.out, precision.weights,
+                                              precision.linear, block.branch[1]);
       video_out.chunk_rows = b.qkv_chunk;
       base_out.chunk_rows = b.qkv_chunk;
       for (const RowRun& run : runs) {
@@ -1322,7 +1332,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
       for (int c0 = 0; c0 < vmlp->rows; c0 += k_video_mlp_chunk)
         fn(F1Span{vmlp->begin + c0, std::min(k_video_mlp_chunk, vmlp->rows - c0), vmlp->mlp});
     };
-    if (rows_split && !fuse_gate) throw std::runtime_error("dwd-adapter-rows: needs quantized (int8) DiT weights");
+    if (rows_split && !fuse_gate) throw std::runtime_error("dwd-adapter-rows: needs quantized (int8 or nvfp4) DiT weights");
     if (fuse_gate) {
       const nn::Tensor<__nv_bfloat16> h_pre{b.f1_h_pre, f1 ? f1->rows : 0, hidden};
       if (f1)

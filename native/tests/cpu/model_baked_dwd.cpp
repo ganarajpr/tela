@@ -77,6 +77,31 @@ int main() {
     check::require(read_back && read_back->hash == da.hash && read_back->has_f1_ref, "read_baked_dwd reads the metadata back");
     check::require(!model::read_baked_dwd(plain).has_value(), "a checkpoint without the metadata reports no baked DWD");
 
+
+    const auto rows_parsed = model::parse_baked_dwd(encoded, "true", "1");
+    check::require(rows_parsed && rows_parsed->is_rows && !model::parse_baked_dwd(encoded, "true")->is_rows,
+                   "the rows flag is read from tela.baked_dwd_rows and defaults to false");
+    const std::filesystem::path rows_ckpt = check::scratch("baked_dwd_rows_ckpt.safetensors");
+    const std::vector<std::pair<std::string, std::string>> rows_meta{
+        {std::string(model::k_baked_dwd_key), encoded}, {std::string(model::k_baked_f1_key), "true"},
+        {std::string(model::k_baked_rows_key), "1"}};
+    write_safetensors(rows_ckpt, ckpt_t, rows_meta);
+    const auto rows_read = model::read_baked_dwd(rows_ckpt);
+    check::require(rows_read && rows_read->is_rows && !read_back->is_rows, "read_baked_dwd reads the rows-bake flag back");
+    const std::string no_rows = check::error_of([&] { model::check_baked_dwd_rows_mode(*rows_read, false, true, rows_ckpt); });
+    check::require(no_rows.find("rows bake") != std::string::npos && no_rows.find("--dwd-adapter-rows") != std::string::npos,
+                   "a rows bake rendered without --dwd-adapter-rows is refused, got: " + no_rows);
+    const std::string no_adapter = check::error_of([&] { model::check_baked_dwd_rows_mode(*rows_read, true, false, rows_ckpt); });
+    check::require(no_adapter.find("--dwd-adapter") != std::string::npos, "a rows bake rendered without --dwd-adapter is refused");
+    const std::string folded = check::error_of([&] { model::check_baked_dwd_rows_mode(*read_back, true, true, baked); });
+    check::require(folded.find("rows bake") != std::string::npos && folded.find("folded") != std::string::npos,
+                   "an ordinary folded NVFP4 bake rendered with --dwd-adapter-rows is refused, got: " + folded);
+    model::check_baked_dwd_rows_mode(*rows_read, true, true, rows_ckpt);
+    model::check_baked_dwd_rows_mode(*read_back, false, true, baked);
+    check::require(model::k_baked_rows_prefix == "tela_rows_base." && model::k_baked_rows_key == "tela.baked_dwd_rows",
+                   "rows bake tensor prefix and metadata key are stable");
+    std::filesystem::remove(rows_ckpt);
+
     model::check_baked_dwd_matches(*read_back, a, baked);
     model::check_baked_dwd_matches(*read_back, a_renamed, baked);
     const std::string mismatch = check::error_of([&] { model::check_baked_dwd_matches(*read_back, b, baked); });

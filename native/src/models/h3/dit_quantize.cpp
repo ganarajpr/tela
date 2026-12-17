@@ -767,6 +767,67 @@ struct F1RefBake {
   }
 };
 
+struct RowsBaseBake {
+  bool enabled = false;
+  std::optional<Safetensors> no_overlay;
+  lora::Stack no_stack;
+  Heap heap;
+  std::optional<detail::Load> load;
+  std::vector<detail::ResolvedTensor> verbatim;
+  std::vector<std::size_t> linear_idx;
+
+  void open(const std::filesystem::path& checkpoint, const Safetensors& file, const std::vector<lora::Linear>& linears,
+            cudaStream_t stream, std::vector<TensorSpec>& specs) {
+    enabled = true;
+    load.emplace(detail::make_load(checkpoint, file, no_stack, heap, stream, {}, no_overlay));
+    const std::string prefix = std::string(detail::root) + std::string(k_baked_rows_prefix);
+    std::vector<std::string> rels = {"final_layer.norm.weight"};
+    for (int blk = 0; blk < block_count; ++blk) {
+      const std::string at = "blocks." + std::to_string(blk) + ".adaln_proj.linear.";
+      rels.push_back(at + "weight");
+      rels.push_back(at + "bias");
+    }
+    for (const std::string& rel : rels) {
+      detail::ResolvedTensor res = detail::resolve_tensor(*load, rel);
+      if (!res.file->has(res.name))
+        throw std::runtime_error(checkpoint.string() + ": missing '" + res.name + "' needed to bake the rows-mode base pieces");
+      const TensorView& v = res.file->at(res.name);
+      specs.push_back({prefix + rel, dtype_name(v.dtype), v.shape, v.bytes});
+      verbatim.push_back(std::move(res));
+    }
+    for (int k = 0; k < F1AudioWeights::k_block_count; ++k) {
+      const std::size_t idx = std::size_t(F1AudioWeights::k_first_block + k) * 4 + 1;
+      const lora::Linear& lin = linears[idx];
+      specs.push_back({prefix + detail::strip_diffusion_prefix(lin.key) + ".weight", "BF16", {lin.rows, lin.cols},
+                       std::uint64_t(lin.rows) * lin.cols * sizeof(bf16)});
+      linear_idx.push_back(idx);
+    }
+  }
+
+  std::size_t max_bf16_bytes(const std::vector<lora::Linear>& linears) const {
+    std::size_t m = 0;
+    for (std::size_t idx : linear_idx) m = std::max(m, std::size_t(linears[idx].rows) * linears[idx].cols * sizeof(bf16));
+    return m;
+  }
+
+  void write(const detail::Load& main, const std::vector<lora::Linear>& linears, void* d_out,
+             SafetensorsStreamWriter& writer) {
+    load->values = main.values;
+    load->stage = main.stage;
+    for (const detail::ResolvedTensor& res : verbatim) {
+      const TensorView& v = res.file->at(res.name);
+      writer.write_host(v.data, v.bytes);
+    }
+    std::vector<bf16> conv;
+    for (std::size_t idx : linear_idx) {
+      const detail::Bf16Materialized m = detail::materialize_bf16_linear(*load, linears[idx], d_out, nullptr, conv);
+      if (m.kind == detail::Bf16Source::raw_host) writer.write_host(m.raw.ptr(), m.raw.bytes);
+      else if (m.kind == detail::Bf16Source::host_buf) writer.write_host(conv.data(), m.bytes);
+      else writer.write_dev(m.dev_codes, m.bytes, load->stream);
+    }
+  }
+};
+
 void export_self_contained(quant::Format format, const std::filesystem::path& checkpoint, const lora::Stack& stack,
                            const std::filesystem::path& out_path, cudaStream_t stream, const W4A4LoadOptions& opts) {
   const auto t0 = Clock::now();
@@ -800,6 +861,10 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
   if (bake_dwd && has_audio) f1.open(checkpoint, file, opts.f1_audio_donor, linears, stream, prefix.specs);
   else if (bake_dwd)
     log("nvfp4", "baked DWD: the checkpoint has no audio stream, so no pi-H3 F1 audio reference is baked");
+  RowsBaseBake rows;
+  if (opts.bake_dwd_rows && !(bake_dwd && f1.enabled))
+    throw std::runtime_error(checkpoint.string() + ": a rows bake needs the base checkpoint to have an audio stream (the F1 reference supplies the base blocks 46-49 MLP)");
+  if (opts.bake_dwd_rows) rows.open(checkpoint, file, linears, stream, prefix.specs);
   append_layer_specs(cfg, specs, prefix.specs);
   const std::string schema_tag = cfg.is_nvfp4() ? cfg.nvfp4_schema_tag(opts.hessians_dir.filename().string()) : std::string{};
   auto meta = build_metadata(cfg, true, act_scales_path, schema_tag);
@@ -807,6 +872,7 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
     meta.emplace_back(std::string(k_baked_dwd_key), encode_baked_dwd(describe_adapter(opts.bake_dwd_adapter)));
     meta.emplace_back("tela.baked_dwd_base", checkpoint.filename().string());
     if (f1.enabled) meta.emplace_back(std::string(k_baked_f1_key), "true");
+    if (rows.enabled) meta.emplace_back(std::string(k_baked_rows_key), "1");
   }
   if (const auto it = file.metadata().find("config"); it != file.metadata().end())
     meta.emplace_back("config", it->second);
@@ -815,6 +881,7 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
 
   CalibSession session(cfg, quant::layer_bounds(specs), opts.hessians_dir, act_scales_path, false);
   std::size_t max_out_bytes = std::max(prefix.max_ref_bf16_bytes, f1.enabled ? f1.max_bf16_bytes(linears) : std::size_t(0));
+  if (rows.enabled) max_out_bytes = std::max(max_out_bytes, rows.max_bf16_bytes(linears));
   if (!cfg.use_hess) {
     for (const quant::LinearSpec& sp : specs)
       max_out_bytes = std::max(max_out_bytes, layer_weight_bytes(cfg, sp, sp.rank, cfg.group_size, true));
@@ -826,6 +893,7 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
   for (const std::vector<std::byte>& payload : basis_export.payloads)
     writer.write_host(payload.data(), payload.size());
   if (f1.enabled) f1.write(l, linears, d_out, writer);
+  if (rows.enabled) rows.write(l, linears, d_out, writer);
 
   const std::string label = out_path.filename().string();
   const std::string_view verb = (!cfg.is_nvfp4() && cfg.use_hess) ? "exporting Full-Hessian" : "exporting";

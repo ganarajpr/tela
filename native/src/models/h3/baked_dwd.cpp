@@ -80,7 +80,7 @@ std::string encode_baked_dwd(const BakedDwd& info) {
   return std::format("name={};size={};hash={}", info.name, info.size, info.hash);
 }
 
-std::optional<BakedDwd> parse_baked_dwd(std::string_view value, std::string_view f1_flag) {
+std::optional<BakedDwd> parse_baked_dwd(std::string_view value, std::string_view f1_flag, std::string_view rows_flag) {
   if (value.empty()) return std::nullopt;
   BakedDwd out;
   out.name = field(value, "name");
@@ -94,6 +94,7 @@ std::optional<BakedDwd> parse_baked_dwd(std::string_view value, std::string_view
     throw std::runtime_error(std::string(k_baked_dwd_key) + ": malformed size in '" + std::string(value) + "'");
   }
   out.has_f1_ref = f1_flag == "true";
+  out.is_rows = rows_flag == "1";
   return out;
 }
 
@@ -102,7 +103,9 @@ std::optional<BakedDwd> read_baked_dwd(const Safetensors& checkpoint) {
   const auto it = meta.find(std::string(k_baked_dwd_key));
   if (it == meta.end()) return std::nullopt;
   const auto f1 = meta.find(std::string(k_baked_f1_key));
-  return parse_baked_dwd(it->second, f1 == meta.end() ? std::string_view{} : std::string_view(f1->second));
+  const auto rows = meta.find(std::string(k_baked_rows_key));
+  return parse_baked_dwd(it->second, f1 == meta.end() ? std::string_view{} : std::string_view(f1->second),
+                         rows == meta.end() ? std::string_view{} : std::string_view(rows->second));
 }
 
 std::optional<BakedDwd> read_baked_dwd(const std::filesystem::path& checkpoint) {
@@ -118,6 +121,22 @@ void check_baked_dwd_matches(const BakedDwd& baked, const std::filesystem::path&
       "is '{}' ({} bytes, hash {}); pass the same adapter, or re-run `tela quantize --dwd-adapter {}` for the adapter you want",
       checkpoint.filename().string(), baked.name, baked.size, baked.hash, given.name, given.size, given.hash,
       given.name));
+}
+
+void check_baked_dwd_rows_mode(const BakedDwd& baked, bool rows_requested, bool adapter_given,
+                               const std::filesystem::path& checkpoint) {
+  const std::string file = checkpoint.filename().string();
+  if (baked.is_rows && !adapter_given)
+    throw std::runtime_error(file + ": this is a rows bake (its DiT blocks are not folded), so it needs --dwd-adapter " +
+                             baked.name + " and --dwd-adapter-rows video[:<a-b>]");
+  if (baked.is_rows && !rows_requested)
+    throw std::runtime_error(file + ": this is a rows bake (the adapter LoRA is not folded into its blocks), so it must be "
+                                    "rendered with --dwd-adapter-rows video[:<a-b>]; for a plain render use a checkpoint "
+                                    "made by `tela quantize --dwd-adapter` without --dwd-adapter-rows");
+  if (!baked.is_rows && rows_requested)
+    throw std::runtime_error(file + ": --dwd-adapter-rows video needs a rows bake (`tela quantize --format nvfp4 --dwd-adapter " +
+                             baked.name + " --dwd-adapter-rows video`) or an unquantized INT8/BF16 checkpoint; this NVFP4 "
+                                          "checkpoint has the adapter LoRA folded into every block");
 }
 
 DwdLoadPlan plan_dwd_load(bool adapter_has_dit_tensors, bool adapter_has_overlay_tensors, bool checkpoint_baked) {

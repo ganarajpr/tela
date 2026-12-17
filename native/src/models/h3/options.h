@@ -59,6 +59,7 @@ struct Options : engine::Options {
   engine::WindowBlend window_blend{};
   std::filesystem::path dwd_adapter;
   bool is_dwd_baked = false;
+  bool is_dwd_baked_rows = false;
   bool is_pih3_f1_audio = false;
   std::filesystem::path pih3_f1_audio_donor;
   bool is_pih3_video_mlp = false;
