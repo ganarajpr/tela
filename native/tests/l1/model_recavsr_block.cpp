@@ -25,10 +25,9 @@ using bf16 = __nv_bfloat16;
 
 constexpr int layers[] = {0, 7, 29};
 constexpr int grid_h = 69, grid_w = 120;
-// 2x the reference's own bf16 floor (fused-QKV + native-norm rerun vs the capture), measured per layer on h3box 2026-12-19.
-constexpr double hidden_bar[] = {0.0020, 0.0064, 0.0040};
-constexpr double kv_bar = 0.0070;
-constexpr double conditioning_bar = 0.004;
+// tela must sit no further from an FP32 oracle (phase1_oracle.py) than the bf16 reference itself does.
+constexpr double oracle_slack = 1.10;
+constexpr double exact_bar = 0.001;
 
 struct Stats {
   double rel_l2 = 0, max_abs = 0, gt1 = 0, gt4 = 0;
@@ -64,8 +63,18 @@ Stats compare(const std::vector<A>& got, const std::vector<B>& want) {
 
 bool report(const std::string& name, const Stats& s, double bar) {
   const bool ok = s.rel_l2 <= bar;
-  std::printf("  %-28s rel_l2 %.5f (bar %.4f)  max_abs %.4g  >1ulp %.3f  >4ulp %.3f  %s\n", name.c_str(), s.rel_l2,
-              bar, s.max_abs, s.gt1, s.gt4, ok ? "ok" : "OVER");
+  std::printf("  %-22s vs ref rel_l2 %.5f max_abs %.3g >1ulp %.3f | bar %.5f  %s\n", name.c_str(), s.rel_l2, s.max_abs,
+              s.gt1, bar, ok ? "ok" : "OVER");
+  return ok;
+}
+
+bool judge(const std::string& name, const std::vector<bf16>& tela, const std::vector<bf16>& ref,
+           const std::vector<float>& oracle) {
+  const Stats direct = compare(tela, ref);
+  const double e_tela = compare(tela, oracle).rel_l2, e_ref = compare(ref, oracle).rel_l2;
+  const bool ok = e_tela <= oracle_slack * e_ref;
+  std::printf("  %-22s vs ref rel_l2 %.5f >1ulp %.3f | vs fp32 oracle: tela %.5f ref %.5f (x%.2f)  %s\n",
+              name.c_str(), direct.rel_l2, direct.gt1, e_tela, e_ref, e_tela / e_ref, ok ? "ok" : "OVER");
   return ok;
 }
 
@@ -81,31 +90,33 @@ std::vector<T> download(const T* device, std::size_t count) {
   return test_gpu::download_vec<T>(device, count);
 }
 
-bool check_conditioning(const recavsr::Conditioning& cond, const Safetensors& cap) {
+bool check_conditioning(const recavsr::Conditioning& cond, const Safetensors& cap, const Safetensors& oracle) {
   bool ok = true;
   std::printf("conditioning (%d prompt tokens)\n", cond.tokens);
-  ok &= report("temb", compare(download(cond.temb, recavsr::hidden), check::read<bf16>(cap, "temb")), conditioning_bar);
+  ok &= report("temb", compare(download(cond.temb, recavsr::hidden), check::read<bf16>(cap, "temb")), exact_bar);
   ok &= report("timestep_proj",
                compare(download(cond.timestep_proj, std::size_t(recavsr::modulations) * recavsr::hidden),
                        check::read<bf16>(cap, "timestep_proj")),
-               conditioning_bar);
+               exact_bar);
   const std::size_t ctx = std::size_t(cond.tokens) * recavsr::hidden;
-  ok &= report("context", compare(download(cond.context, ctx), check::read<bf16>(cap, "context")), conditioning_bar);
+  ok &= judge("context", download(cond.context, ctx), check::read<bf16>(cap, "context"), check::read<float>(oracle, "context"));
   for (std::size_t i = 0; i < std::size(layers); ++i) {
     const std::string l = "l" + std::to_string(layers[i]);
     const recavsr::LayerConditioning& lc = cond.layers[i];
     ok &= report(l + ".modulation",
                  compare(download(lc.modulation, std::size_t(recavsr::modulations) * recavsr::hidden),
                          check::read<float>(cap, l + ".modulation")),
-                 conditioning_bar);
-    ok &= report(l + ".cross_k", compare(download(lc.cross_key, ctx), check::read<bf16>(cap, l + ".cross_k")), conditioning_bar);
-    ok &= report(l + ".cross_v", compare(download(lc.cross_value, ctx), check::read<bf16>(cap, l + ".cross_v")), conditioning_bar);
+                 exact_bar);
+    ok &= judge(l + ".cross_k", download(lc.cross_key, ctx), check::read<bf16>(cap, l + ".cross_k"),
+                check::read<float>(oracle, l + ".cross_k"));
+    ok &= judge(l + ".cross_v", download(lc.cross_value, ctx), check::read<bf16>(cap, l + ".cross_v"),
+                check::read<float>(oracle, l + ".cross_v"));
   }
   return ok;
 }
 
 bool check_layer(const recavsr::Weights& w, const recavsr::Conditioning& cond, const recavsr::Rope& rope,
-                 const Safetensors& cap, std::size_t li, cudaStream_t stream) {
+                 const Safetensors& cap, const Safetensors& oracle, std::size_t li, cudaStream_t stream) {
   const std::string l = "l" + std::to_string(layers[li]);
   const std::vector<bf16> hidden_in = check::read<bf16>(cap, l + ".in.hidden");
   const std::vector<std::int32_t> slots = check::read<std::int32_t>(cap, l + ".in.slots");
@@ -142,9 +153,10 @@ bool check_layer(const recavsr::Weights& w, const recavsr::Conditioning& cond, c
               ms, double(measure.total_bytes()) / (1 << 20));
 
   bool ok = true;
-  ok &= report(l + ".hidden", compare(download(h.data, h.numel()), check::read<bf16>(cap, l + ".out.hidden")), hidden_bar[li]);
-  ok &= report(l + ".k", compare(download(k.data, k.numel()), check::read<bf16>(cap, l + ".out.k")), kv_bar);
-  ok &= report(l + ".v", compare(download(v.data, v.numel()), check::read<bf16>(cap, l + ".out.v")), kv_bar);
+  ok &= judge(l + ".hidden", download(h.data, h.numel()), check::read<bf16>(cap, l + ".out.hidden"),
+              check::read<float>(oracle, l + ".hidden"));
+  ok &= judge(l + ".k", download(k.data, k.numel()), check::read<bf16>(cap, l + ".out.k"), check::read<float>(oracle, l + ".k"));
+  ok &= judge(l + ".v", download(v.data, v.numel()), check::read<bf16>(cap, l + ".out.v"), check::read<float>(oracle, l + ".v"));
   return ok;
 }
 
@@ -161,13 +173,14 @@ int main() {
     const recavsr::Weights w = recavsr::Weights::load(file, layers, stream.get());
     const recavsr::Conditioning cond =
         recavsr::Conditioning::prepare(w, check::read<bf16>(prompt, "positive"), recavsr::inference_timestep, stream.get());
-    bool ok = check_conditioning(cond, cond_cap);
+    bool ok = check_conditioning(cond, cond_cap, Safetensors(capture / "oracle_conditioning.safetensors"));
     const recavsr::Rope rope = recavsr::Rope::build(grid_h, grid_w, stream.get());
     for (int block = 1; block <= 3; ++block) {
       std::printf("block %d\n", block);
       const Safetensors cap(capture / ("block" + std::to_string(block) + ".safetensors"));
-      for (std::size_t li = 0; li < std::size(layers); ++li) ok &= check_layer(w, cond, rope, cap, li, stream.get());
+      const Safetensors oracle(capture / ("oracle_block" + std::to_string(block) + ".safetensors"));
+      for (std::size_t li = 0; li < std::size(layers); ++li) ok &= check_layer(w, cond, rope, cap, oracle, li, stream.get());
     }
-    check::require(ok, "ReCaVSR block parity over the bf16 bar");
+    check::require(ok, "ReCaVSR block further from the FP32 oracle than the bf16 reference");
   });
 }
