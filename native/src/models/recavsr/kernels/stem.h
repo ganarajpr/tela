@@ -27,6 +27,11 @@ void prepare_lq(const unsigned char* rgb, int valid, int in_h, int in_w, int out
 // Standard normal fp32 values from counter-based Philox4x32-10 (Box-Muller): element i depends on (seed, i) only.
 void gaussian(float* out, std::size_t count, unsigned long long seed, unsigned long long offset, cudaStream_t stream);
 
+// Layout: decoded NHWC bf16 [count, height, width, 3] in [-1, 1] -> packed uint8 RGB [count, out_h, out_w, 3], the
+// top-left out_h x out_w crop, round((v + 1) * 127.5) half to even like the reference's torch.round.
+void to_rgb8(const __nv_bfloat16* frames, int count, int height, int width, int out_h, int out_w, unsigned char* out,
+             cudaStream_t stream);
+
 enum class Layout : unsigned char {
   stride2_phases,  // the next stride-2 conv's input: 4 phase grids, each [(rows/2 + 2) * (cols/2 + 1), C]
   tokens,          // plain [rows * cols, C]

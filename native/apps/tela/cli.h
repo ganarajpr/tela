@@ -36,6 +36,7 @@ inline std::string usage_text() {
       "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--key value ...]\n"
       "       tela doctor [--json] [--device <n>] [--models <dir>]\n"
       "       tela quantize --in <checkpoint> -o <out.safetensors> [--format int4|nvfp4] [--act-scales <file>] [--hessians <dir>] [--hadamard none|16] [--lora ...] [--models <dir>] [--device <n>]\n"
+      "       tela vsr --in <video> -o <out.mp4> [--scale 3] [--fps48 [on|off]] [--hdr [on|off]] [--seed <n>] [--quant int8|bf16] [--frames <n>] [--crf <n>] [--models <dir>]\n"
       "       tela --version\n"
       "quant: repeatable --quant <part>=<type>:\n"
       "       dit=bf16|int8|w4a4|w4a8|nvfp4|nvfp4a8  (default: int8; w4a8 for INT4 ckpts; nvfp4 for NVFP4 ckpts)\n"

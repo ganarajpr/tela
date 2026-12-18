@@ -409,13 +409,14 @@ add_executable(h3-cli
   apps/tela/render.cpp
   apps/tela/quantize.cpp
   apps/tela/refmod.cpp
+  apps/tela/vsr.cpp
   ${_h3_serve_sources}
   apps/tela/preview.cpp
 )
 set_target_properties(h3-cli PROPERTIES OUTPUT_NAME tela)
 target_include_directories(h3-cli PRIVATE apps/tela)
 target_include_directories(h3-cli SYSTEM PRIVATE third_party)
-target_link_libraries(h3-cli PRIVATE httplib::httplib)
+target_link_libraries(h3-cli PRIVATE httplib::httplib h3_recavsr)
 
 add_executable(h3-validate apps/validate/main.cpp)
 set(_h3_apps h3-cli h3-validate)

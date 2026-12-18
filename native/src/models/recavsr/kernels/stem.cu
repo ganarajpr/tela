@@ -211,6 +211,20 @@ gaussian_kernel(float* __restrict__ out, std::size_t count, unsigned long long s
   for (int j = 0; j < 4 && base + j < count; ++j) out[base + j] = z[j];
 }
 
+__global__ void __launch_bounds__(k_threads)
+to_rgb8_kernel(const bf16* __restrict__ frames, int height, int width, int out_h, int out_w,
+               unsigned char* __restrict__ out, std::int64_t n) {
+  const std::int64_t i = std::int64_t(blockIdx.x) * k_threads + threadIdx.x;
+  if (i >= n) return;
+  const int c = int(i % 3);
+  const std::int64_t px = i / 3;
+  const int x = int(px % out_w);
+  const std::int64_t r = px / out_w;
+  const int y = int(r % out_h), f = int(r / out_h);
+  const float v = fminf(fmaxf(__bfloat162float(frames[((std::size_t(f) * height + y) * width + x) * 3 + c]), -1.f), 1.f);
+  out[i] = static_cast<unsigned char>(rintf((v + 1.f) * 127.5f));
+}
+
 }
 
 void prepare_lq(const unsigned char* rgb, int valid, int in_h, int in_w, int out_h, int out_w, int block, int height,
@@ -220,6 +234,15 @@ void prepare_lq(const unsigned char* rgb, int valid, int in_h, int in_w, int out
   const std::int64_t n = std::int64_t(block) * height * width;
   prepare_lq_kernel<<<blocks_for(n, k_threads), k_threads, 0, stream>>>(
       rgb, valid, in_h, in_w, out_h, out_w, block, height, width, double(in_h) / out_h, double(in_w) / out_w, out, n);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void to_rgb8(const bf16* frames, int count, int height, int width, int out_h, int out_w, unsigned char* out,
+             cudaStream_t stream) {
+  if (out_h > height || out_w > width) throw std::invalid_argument("recavsr to_rgb8: crop larger than the frame");
+  const std::int64_t n = std::int64_t(count) * out_h * out_w * 3;
+  if (n == 0) return;
+  to_rgb8_kernel<<<blocks_for(n, k_threads), k_threads, 0, stream>>>(frames, height, width, out_h, out_w, out, n);
   CUDA_CHECK(cudaGetLastError());
 }
 
