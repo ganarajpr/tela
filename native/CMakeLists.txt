@@ -19,6 +19,7 @@ project(tela LANGUAGES CXX CUDA)
 
 option(TELA_TESTS "Build the tests" ON)
 option(TELA_ROOFLINE_BENCH "Build GPU roofline benchmark CLI" ON)
+option(TELA_RTX_FINISH "Build the NVIDIA RTX finish stage (frame generation, TrueHDR, NVENC); Windows only" ${WIN32})
 option(TELA_WARNINGS_AS_ERRORS "Treat compiler warnings as errors on tela targets" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -345,6 +346,20 @@ target_link_libraries(tela_relayvsr PUBLIC tela_engine_util)
 target_include_directories(tela_relayvsr SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_relayvsr PRIVATE TELA_STATIC)
 tela_apply_warnings(tela_relayvsr)
+
+if(TELA_RTX_FINISH AND WIN32)
+  add_library(tela_recavsr_finish STATIC
+    src/models/recavsr/finish/finish.cpp
+    src/models/recavsr/finish/finish_c.cpp
+    src/models/recavsr/finish/hdr10.cpp
+    src/models/recavsr/finish/nvenc.cpp
+    src/models/recavsr/finish/vfx.cpp
+    src/models/recavsr/finish/kernels.cu
+  )
+  target_link_libraries(tela_recavsr_finish PUBLIC tela_core)
+  target_include_directories(tela_recavsr_finish SYSTEM PRIVATE third_party)
+  tela_apply_warnings(tela_recavsr_finish)
+endif()
 
 add_library(tela_ideogram4 STATIC
   src/models/ideogram4/options.cpp
@@ -728,6 +743,9 @@ if(TELA_TESTS)
   tela_add_test(l1 audio_vae_encode tests/l1/audio_vae_encode.cpp tela_h3_audio_vae)
   tela_add_test(l1 core_ring tests/l1/core_ring.cu tela_core)
   tela_add_test(l1 engine_render tests/l1/engine_render.cpp tela_engine)
+  if(TARGET tela_recavsr_finish)
+    tela_add_test(l1 recavsr_finish tests/l1/recavsr_finish.cpp tela_recavsr_finish)
+  endif()
   tela_add_test(l1 kernels_attn_dense tests/l1/kernels_attn_dense.cpp tela_kernels)
   tela_add_test(l1 kernels_attn_reblock tests/l1/kernels_attn_reblock.cpp tela_kernels)
   tela_add_test(l1 kernels_attn_spark tests/l1/kernels_attn_spark.cpp tela_kernels)
