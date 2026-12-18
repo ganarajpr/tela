@@ -275,7 +275,9 @@ add_library(h3_recavsr STATIC
   src/models/recavsr/cache.cpp
   src/models/recavsr/conditioning.cpp
   src/models/recavsr/dit.cpp
+  src/models/recavsr/stream.cpp
   src/models/recavsr/kernels/attention.cu
+  src/models/recavsr/kernels/stem.cu
 )
 target_link_libraries(h3_recavsr PUBLIC h3_common)
 h3_apply_warnings(h3_recavsr)
@@ -621,6 +623,7 @@ if(H3_TESTS)
   h3_add_test(l1 model_block tests/l1/model_block.cpp h3_dit h3_engine)
   h3_add_test(l1 model_recavsr_block tests/l1/model_recavsr_block.cpp h3_recavsr)
   h3_add_test(l1 model_recavsr_stack tests/l1/model_recavsr_stack.cpp h3_recavsr)
+  h3_add_test(l1 model_recavsr_latents tests/l1/model_recavsr_latents.cpp h3_recavsr)
   h3_add_test(l1 model_load tests/l1/model_load.cpp h3_dit)
   h3_add_test(l1 model_lora_fold tests/l1/model_lora_fold.cu h3_dit)
   h3_add_test(l1 model_reuse tests/l1/model_reuse.cpp h3_dit h3_engine)

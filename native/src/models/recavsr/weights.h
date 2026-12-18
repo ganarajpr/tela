@@ -34,8 +34,27 @@ struct Block {
   int layer = 0;
 };
 
+// A causal 4x3x3 conv of the LQ projection, its weight repacked per tap: [36][out][in] (tap = t * 9 + y * 3 + x).
+struct Conv {
+  const __nv_bfloat16* taps = nullptr;
+  const __nv_bfloat16* bias = nullptr;
+  const __nv_bfloat16* norm = nullptr;  // ChannelRMSNorm3d weight
+  int out = 0, in = 0;
+};
+
+// The DiT's input side and head: latent patch embedding, the LQ projection, the recycled-latent projection, and the
+// output norm + projection.
+struct Stem {
+  nn::Linear patch{}, recycle{};
+  Conv conv1{}, conv2{};
+  nn::Linear lq_out{};
+  nn::Linear head{};
+  const __nv_bfloat16* head_table = nullptr;  // [2, hidden]: shift, scale
+};
+
 struct Weights {
   Embedder embedder{};
+  Stem stem{};
   std::vector<Block> blocks;
   Arena arena;
 

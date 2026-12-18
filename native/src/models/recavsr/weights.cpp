@@ -4,12 +4,14 @@
 #include "core/check.h"
 #include "core/pinned_uploader.h"
 #include "models/recavsr/config.h"
+#include "models/recavsr/kernels/stem.h"
 
 #include <cstddef>
 #include <optional>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -35,6 +37,7 @@ struct Entry {
   std::size_t offset_bytes = 0;
   linear::Format format = linear::Format::bf16;
   int layer = -1;
+  bool repack = false;  // a conv weight: staged, then repacked per tap into its slot
 };
 
 struct Plan {
@@ -55,6 +58,11 @@ struct Plan {
   }
   void add_linear(const std::string& prefix, int rows, int cols, linear::Format format = linear::Format::bf16,
                   int layer = -1) {
+    if (prefix == "patch_embedding") {  // a 1x2x2 Conv3d: [out, 48, 1, 2, 2], the same bytes as [out, 192]
+      add(prefix + ".weight", {rows, latent_channels, 1, 2, 2}, format, layer);
+      add(prefix + ".bias", {rows});
+      return;
+    }
     add(prefix + ".weight", {rows, cols}, format, layer);
     add(prefix + ".bias", {rows});
   }
@@ -93,6 +101,19 @@ Plan declare(std::span<const int> layers, linear::Format format) {
   plan.add_linear("condition_embedder.time_proj", modulations * hidden, hidden);
   plan.add_linear("condition_embedder.text_embedder.linear_1", hidden, text_dim);
   plan.add_linear("condition_embedder.text_embedder.linear_2", hidden, hidden);
+  plan.add_linear("patch_embedding", hidden, latent_channels * 4);
+  plan.add_linear("sr_proj", hidden, hidden);
+  plan.add_linear("lq_proj.out_proj", hidden, hidden);
+  plan.add_linear("proj_out", latent_channels * 4, hidden);
+  plan.add("scale_shift_table", {1, 2, hidden});
+  for (const auto& [name, out, in] : {std::tuple{"lq_proj.conv1", lq_hidden1, lq_unshuffled},
+                                      std::tuple{"lq_proj.conv2", lq_hidden2, lq_hidden1}}) {
+    plan.add(std::string(name) + ".weight", {out, in, lq_taps_t, 3, 3});
+    plan.entries.back().repack = true;
+    plan.add(std::string(name) + ".bias", {out});
+  }
+  plan.add("lq_proj.norm1.weight", {lq_hidden1, 1, 1, 1});
+  plan.add("lq_proj.norm2.weight", {lq_hidden2, 1, 1, 1});
   for (const int layer : layers) {
     if (layer < 0 || layer >= block_count) throw std::invalid_argument("recavsr weights: layer out of range");
     const std::string b = block_prefix(layer);
@@ -157,6 +178,26 @@ void quantize_layer(std::span<const Entry* const> entries, const Safetensors& fi
   gpu::sync_setup(stream);
 }
 
+// Conv weights arrive [out, in, 4, 3, 3]; the per-tap GEMMs want [36][out][in].
+void repack_convs(const Plan& plan, const Safetensors& file, const Arena& arena, cudaStream_t stream) {
+  Arena stage;
+  for (const Entry& e : plan.entries) {
+    if (!e.repack) continue;
+    const std::size_t bytes = file.at(e.name).bytes;
+    if (stage.capacity() < bytes) stage.resize(bytes);
+    {
+      PinnedUploader uploader("recavsr_conv");
+      PinnedUploader::DrainGuard drain(uploader);
+      uploader.upload(stage.at(0), file.slice(file.at(e.name)), stream);
+    }
+    gpu::sync_setup(stream);
+    kernels::repack_taps(reinterpret_cast<const bf16*>(stage.at(0)), int(e.shape[0]), int(e.shape[1]),
+                         int(e.shape[2] * e.shape[3] * e.shape[4]), reinterpret_cast<bf16*>(arena.at(e.offset_bytes)),
+                         stream);
+    gpu::sync_setup(stream);
+  }
+}
+
 }
 
 Weights Weights::load(const Safetensors& file, std::span<const int> layers, linear::Format format,
@@ -174,7 +215,7 @@ Weights Weights::load(const Safetensors& file, std::span<const int> layers, line
     PinnedUploader uploader("recavsr_weights");
     PinnedUploader::DrainGuard drain(uploader);
     for (std::size_t i = 0; i < plan.entries.size(); ++i)
-      if (plan.entries[i].format == linear::Format::bf16)
+      if (plan.entries[i].format == linear::Format::bf16 && !plan.entries[i].repack)
         uploader.upload(w.arena.at(plan.entries[i].offset_bytes), file.slice(*views[i]), stream);
   }
   gpu::sync_setup(stream);
@@ -189,6 +230,18 @@ Weights Weights::load(const Safetensors& file, std::span<const int> layers, line
     }
   }
 
+  repack_convs(plan, file, w.arena, stream);
+  const auto conv = [&](const std::string& name, const std::string& norm, int out, int in) {
+    return Conv{.taps = plan.at(w.arena, name + ".weight"), .bias = plan.at(w.arena, name + ".bias"),
+                .norm = plan.at(w.arena, norm), .out = out, .in = in};
+  };
+  w.stem = {.patch = plan.linear(w.arena, "patch_embedding", hidden, latent_channels * 4),
+            .recycle = plan.linear(w.arena, "sr_proj", hidden, hidden),
+            .conv1 = conv("lq_proj.conv1", "lq_proj.norm1.weight", lq_hidden1, lq_unshuffled),
+            .conv2 = conv("lq_proj.conv2", "lq_proj.norm2.weight", lq_hidden2, lq_hidden1),
+            .lq_out = plan.linear(w.arena, "lq_proj.out_proj", hidden, hidden),
+            .head = plan.linear(w.arena, "proj_out", latent_channels * 4, hidden),
+            .head_table = plan.at(w.arena, "scale_shift_table")};
   w.embedder = {.time_in = plan.linear(w.arena, "condition_embedder.time_embedder.linear_1", hidden, freq_dim),
                 .time_out = plan.linear(w.arena, "condition_embedder.time_embedder.linear_2", hidden, hidden),
                 .time_proj = plan.linear(w.arena, "condition_embedder.time_proj", modulations * hidden, hidden),

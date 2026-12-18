@@ -20,6 +20,15 @@ inline constexpr int rope_window_latents = 22;
 inline constexpr int window_rows = 22;
 inline constexpr int window_cols = 40;
 inline constexpr int token_stride = 32;
+inline constexpr int latent_channels = 48;
+inline constexpr int vae_stride = 16;
+inline constexpr int lq_unshuffled = 3 * 16 * 16;
+inline constexpr int lq_hidden1 = 2048;
+inline constexpr int lq_hidden2 = 3072;
+inline constexpr int lq_taps_t = 4;
+inline constexpr int lq_taps = lq_taps_t * 3 * 3;
+inline constexpr int prefix_rgb = 21;
+inline constexpr int body_rgb = 8;
 inline constexpr int prefix_latents = 6;
 inline constexpr int body_latents = 2;
 
