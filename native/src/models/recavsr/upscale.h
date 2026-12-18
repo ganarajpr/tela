@@ -24,7 +24,7 @@ struct UpscaleSpec {
 // One DiT block's output, live on `stream` until the callback returns: latents [48, latent_frames, h/16, w/16] fp32,
 // the block's model input [3, rgb_frames, height, width] bf16 in [-1, 1] (height x width padded to multiples of 32),
 // and how many of its RGB frames are real (the rest repeat the clip's last frame).
-struct Block {
+struct Chunk {
   const float* latents = nullptr;
   int latent_frames = 0;
   const __nv_bfloat16* lq = nullptr;
@@ -41,6 +41,6 @@ struct Geometry {
 
 // Streams the clip through the ReCaVSR DiT block by block; `ready` runs once with the geometry before the first block.
 void upscale(const UpscaleSpec& spec, const std::function<void(const Geometry&)>& ready,
-             const std::function<void(const Block&, cudaStream_t)>& on_block);
+             const std::function<void(const Chunk&, cudaStream_t)>& on_block);
 
 }

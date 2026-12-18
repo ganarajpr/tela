@@ -32,14 +32,14 @@ std::vector<__nv_bfloat16> read_prompt(const std::filesystem::path& file) {
   const Safetensors prompt(file);
   const TensorView& view = prompt.at("positive");
   if (view.dtype != Dtype::bf16) throw std::runtime_error("recavsr: prompt.safetensors 'positive' is not bf16");
-  const auto* data = static_cast<const bf16*>(view.data);
+  const auto* data = reinterpret_cast<const bf16*>(view.data);
   return {data, data + view.bytes / sizeof(bf16)};
 }
 
 }
 
 void upscale(const UpscaleSpec& spec, const std::function<void(const Geometry&)>& ready,
-             const std::function<void(const Block&, cudaStream_t)>& on_block) {
+             const std::function<void(const Chunk&, cudaStream_t)>& on_block) {
   if (spec.scale < 1 || spec.scale > 4) throw std::invalid_argument("recavsr: --scale must be 1..4");
   const engine::Clip clip = engine::read_clip(spec.input, spec.max_frames, spec.fps);
   if (clip.count < 1) throw std::runtime_error("recavsr: " + spec.input.string() + " has no frames");
