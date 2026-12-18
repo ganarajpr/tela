@@ -272,6 +272,7 @@ h3_apply_warnings(h3_audio_vae)
 
 add_library(h3_recavsr STATIC
   src/models/recavsr/weights.cpp
+  src/models/recavsr/cache.cpp
   src/models/recavsr/conditioning.cpp
   src/models/recavsr/dit.cpp
   src/models/recavsr/kernels/attention.cu
@@ -619,6 +620,7 @@ if(H3_TESTS)
   h3_add_test(l0 lora_lokr_fold tests/l1/lora_lokr_fold.cu h3_lora)
   h3_add_test(l1 model_block tests/l1/model_block.cpp h3_dit h3_engine)
   h3_add_test(l1 model_recavsr_block tests/l1/model_recavsr_block.cpp h3_recavsr)
+  h3_add_test(l1 model_recavsr_stack tests/l1/model_recavsr_stack.cpp h3_recavsr)
   h3_add_test(l1 model_load tests/l1/model_load.cpp h3_dit)
   h3_add_test(l1 model_lora_fold tests/l1/model_lora_fold.cu h3_dit)
   h3_add_test(l1 model_reuse tests/l1/model_reuse.cpp h3_dit h3_engine)

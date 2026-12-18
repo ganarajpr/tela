@@ -58,7 +58,7 @@ Plan plan_of(const Rope& rope, const Step& step, nn::Tensor<bf16> state, nn::Ten
   const History& h = step.history;
   if (h.slots.size() != h.positions.size() || (!h.slots.empty() && (!h.key || !h.value)))
     throw std::invalid_argument("recavsr forward: history slots, positions and buffers disagree");
-  if (int(h.slots.size()) + frames > kernels::k_max_planes)
+  if (std::max(int(h.slots.size()), h.capacity) + frames > kernels::k_max_planes)
     throw std::invalid_argument("recavsr forward: too many attention planes");
   return {state.rows, span, frames,
           {rope.height, rope.width, std::min(rope.height, window_rows), std::min(rope.width, window_cols)}};
@@ -83,7 +83,8 @@ void self_attention(nn::Ctx& c, const Block& block, const float* modulation, con
   const History& h = step.history;
   kernels::Planes planes{};
   std::array<nn::Tensor<bf16>, kernels::k_max_planes> past{};
-  for (std::size_t i = 0; i < h.slots.size(); ++i) past[i] = c.alloc<bf16>(plan.span, recavsr::hidden);
+  const std::size_t reserve = std::max(h.slots.size(), std::size_t(h.capacity));
+  for (std::size_t i = 0; i < reserve; ++i) past[i] = c.alloc<bf16>(plan.span, recavsr::hidden);
   auto current = c.alloc<bf16>(plan.rows, recavsr::hidden);
   auto out = c.alloc<bf16>(plan.rows, recavsr::hidden);
   if (live) {
@@ -178,6 +179,39 @@ Rope Rope::build(int height, int width, cudaStream_t stream) {
   gpu::sync_setup(stream);
   r.rotary = {d_scos, d_ssin, d_tcos, d_tsin, span, temporal_rope_dim, rope_window_latents};
   return r;
+}
+
+int rolling_origin(int start, int frames) {
+  if (start < 0 || frames <= 0 || frames > rope_window_latents)
+    throw std::invalid_argument("recavsr: bad latent block");
+  return std::max(0, start + frames - rope_window_latents);
+}
+
+void forward_layers(nn::Ctx& c, const Weights& weights, const Conditioning& cond, const Rope& rope, Caches& caches,
+                    int start, nn::Tensor<bf16> state, int begin, int end) {
+  const int span = rope.height * rope.width;
+  if (span <= 0 || state.rows % span) throw std::invalid_argument("recavsr forward_layers: state is not whole frames");
+  if (caches.layers.size() != weights.blocks.size() || cond.layers.size() != weights.blocks.size())
+    throw std::invalid_argument("recavsr forward_layers: weights, conditioning and caches disagree");
+  const int frames = state.rows / span;
+  const int origin = rolling_origin(start, frames);
+  std::vector<int> query(static_cast<std::size_t>(frames)), slots, positions;
+  for (int f = 0; f < frames; ++f) query[std::size_t(f)] = start + f - origin;
+  const std::size_t last = end < 0 ? weights.blocks.size() : std::size_t(end);
+  if (begin < 0 || std::size_t(begin) > last || last > weights.blocks.size())
+    throw std::invalid_argument("recavsr forward_layers: bad layer range");
+  for (std::size_t i = std::size_t(begin); i < last; ++i) {
+    KvCache& cache = caches.layers[i];
+    history(cache, origin, slots, positions);
+    const Step step{.query_positions = query,
+                    .history = {.key = cache.key, .value = cache.value, .slots = slots, .positions = positions,
+                                .capacity = cache.capacity}};
+    auto scope = c.scope();
+    auto key = c.alloc<bf16>(state.rows, recavsr::hidden);
+    auto value = c.alloc<bf16>(state.rows, recavsr::hidden);
+    forward(c, weights.blocks[i], cond.layers[i], rope, step, state, key, value);
+    if (!c.is_measuring()) commit(cache, key.data, value.data, start, frames, c.stream);
+  }
 }
 
 void forward(nn::Ctx& c, const Block& block, const LayerConditioning& cond, const Rope& rope, const Step& step,

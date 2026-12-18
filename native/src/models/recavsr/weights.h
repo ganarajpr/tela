@@ -39,7 +39,9 @@ struct Weights {
   std::vector<Block> blocks;
   Arena arena;
 
-  static Weights load(const Safetensors& file, std::span<const int> layers, cudaStream_t stream);
+  // Block linears load as `format` (bf16, or int8 quantized here from the bf16 checkpoint).
+  static Weights load(const Safetensors& file, std::span<const int> layers, linear::Format format,
+                      cudaStream_t stream);
 };
 
 }

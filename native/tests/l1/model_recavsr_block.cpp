@@ -170,7 +170,7 @@ int main() {
     const Safetensors cond_cap(capture / "conditioning.safetensors");
     gpu::Stream stream(true);
 
-    const recavsr::Weights w = recavsr::Weights::load(file, layers, stream.get());
+    const recavsr::Weights w = recavsr::Weights::load(file, layers, linear::Format::bf16, stream.get());
     const recavsr::Conditioning cond =
         recavsr::Conditioning::prepare(w, check::read<bf16>(prompt, "positive"), recavsr::inference_timestep, stream.get());
     bool ok = check_conditioning(cond, cond_cap, Safetensors(capture / "oracle_conditioning.safetensors"));

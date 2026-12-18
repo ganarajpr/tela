@@ -1,11 +1,13 @@
 #include "models/recavsr/kernels/attention.h"
 
 #include "core/check.h"
-#include "kernels/common/reduce.cuh"
+#include "kernels/attn/common/ptx.cuh"
+#include "kernels/common/launch.cuh"
 
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -15,18 +17,8 @@ namespace {
 using bf16 = __nv_bfloat16;
 
 constexpr int k_threads = 256;
-constexpr int k_warps = 4;
 constexpr int k_pairs = k_head_dim / 2;
-constexpr unsigned k_all_lanes = 0xffffffffu;
 constexpr float k_score_scale = float(0.08838834764831845 * 1.4426950408889634);
-
-__device__ __forceinline__ float warp_max(float v) {
-  return h3::kernels::block_reduce<32>(v, static_cast<float*>(nullptr), h3::kernels::ReduceMax{});
-}
-
-__device__ __forceinline__ float warp_sum(float v) {
-  return h3::kernels::block_reduce<32>(v, static_cast<float*>(nullptr), h3::kernels::ReduceSum{});
-}
 
 __global__ void __launch_bounds__(k_threads)
 rope_kernel(const bf16* __restrict__ x, bf16* __restrict__ out, int heads, Frames frames, Rotate rotate,
@@ -60,121 +52,268 @@ rope_kernel(const bf16* __restrict__ x, bf16* __restrict__ out, int heads, Frame
   out[at + 1] = __float2bfloat16_rn(no);
 }
 
-struct WindowKeys {
-  const Planes* planes;
-  int width, cols, per_plane, top, left, heads, head;
+// Tensor-core attention, flash-attention style: a CTA of 4 warps owns 64 queries of one head (an 8x8 token tile
+// of one frame for the window, 64 consecutive rows for the dense cross-attention) and streams 64-key chunks
+// through shared memory. S = QK^T and O += PV are bf16 mma.sync m16n8k16 with fp32 accumulators; P is rounded to
+// bf16 before PV, the row sum stays fp32 (as the reference). Window keys are the union of the tile's windows on
+// each plane; keys outside a query's own window are masked in registers.
+constexpr float k_neg_inf = -std::numeric_limits<float>::infinity();
+constexpr int k_tile_warps = 4;
+constexpr int k_tile_threads = k_tile_warps * 32;
+constexpr int k_tile_queries = 16 * k_tile_warps;
+constexpr int k_tile_side = 8;
+constexpr int k_chunk = 64;
+constexpr int k_row_bytes = k_head_dim * 2;
+constexpr int k_tile_bytes = k_chunk * k_row_bytes;
+constexpr int k_smem_bytes = 3 * k_tile_bytes + k_chunk * int(sizeof(int2));
+static_assert(k_tile_queries == k_tile_side * k_tile_side);
 
-  __device__ int count() const { return planes->count * per_plane; }
-  __device__ std::size_t offset(int idx) const {
-    const int r = idx % per_plane;
-    const int ky = top + r / cols, kx = left + r % cols;
-    return (std::size_t(ky) * width + kx) * heads * k_head_dim + std::size_t(head) * k_head_dim;
+using h3::attn::ptx::cp_async16_z;
+using h3::attn::ptx::cp_commit;
+using h3::attn::ptx::cp_wait;
+using h3::attn::ptx::ex2;
+using h3::attn::ptx::ldsm4;
+using h3::attn::ptx::ldsm4_t;
+using h3::attn::ptx::mma_bf16;
+using h3::attn::ptx::pack_bf16;
+using h3::attn::ptx::swizzle_xor8;
+using h3::attn::ptx::to_smem;
+
+struct TileGeometry {
+  // Window: the tile's token origin and the key region (all planes share it).
+  int frame = 0, y0 = 0, x0 = 0;
+  int r0 = 0, c0 = 0, region_rows = 0, region_cols = 0;
+};
+
+struct WindowSource {
+  Planes planes;
+  Window window;
+  int frames;
+
+  __device__ int tiles_x() const { return (window.width + k_tile_side - 1) / k_tile_side; }
+  __device__ int tiles_y() const { return (window.height + k_tile_side - 1) / k_tile_side; }
+  __device__ int top_of(int y) const { return min(max(y - window.rows / 2, 0), window.height - window.rows); }
+  __device__ int left_of(int x) const { return min(max(x - window.cols / 2, 0), window.width - window.cols); }
+
+  __device__ TileGeometry geometry(int tile) const {
+    TileGeometry g;
+    const int per_frame = tiles_x() * tiles_y();
+    g.frame = tile / per_frame;
+    const int cell = tile % per_frame;
+    g.y0 = cell / tiles_x() * k_tile_side;
+    g.x0 = cell % tiles_x() * k_tile_side;
+    const int y1 = min(g.y0 + k_tile_side, window.height) - 1, x1 = min(g.x0 + k_tile_side, window.width) - 1;
+    g.r0 = top_of(g.y0);
+    g.c0 = left_of(g.x0);
+    g.region_rows = top_of(y1) + window.rows - g.r0;
+    g.region_cols = left_of(x1) + window.cols - g.c0;
+    return g;
   }
-  __device__ const bf16* key(int idx) const { return planes->key[idx / per_plane] + offset(idx); }
-  __device__ const bf16* value(int idx) const { return planes->value[idx / per_plane] + offset(idx); }
+  __device__ int chunks_per_plane(const TileGeometry& g) const {
+    return (g.region_rows * g.region_cols + k_chunk - 1) / k_chunk;
+  }
+  __device__ int chunks(const TileGeometry& g) const { return planes.count * chunks_per_plane(g); }
+  // Query i of the tile -> its token row, or -1 outside the grid.
+  __device__ int query_row(const TileGeometry& g, int i) const {
+    const int y = g.y0 + i / k_tile_side, x = g.x0 + i % k_tile_side;
+    if (y >= window.height || x >= window.width) return -1;
+    return (g.frame * window.height + y) * window.width + x;
+  }
+  // Key k of chunk j -> plane pointers and token, plus its (y, x) for the mask; token -1 = padding.
+  __device__ int key_token(const TileGeometry& g, int j, int k, int& plane, int2& pos) const {
+    const int cpp = chunks_per_plane(g);
+    plane = j / cpp;
+    const int r = (j % cpp) * k_chunk + k;
+    if (r >= g.region_rows * g.region_cols) {
+      pos = make_int2(-1 << 20, -1 << 20);
+      return -1;
+    }
+    pos = make_int2(g.r0 + r / g.region_cols, g.c0 + r % g.region_cols);
+    return pos.x * window.width + pos.y;
+  }
+  __device__ const bf16* keys(int plane) const { return planes.key[plane]; }
+  __device__ const bf16* values(int plane) const { return planes.value[plane]; }
+  __device__ bool visible(const TileGeometry& g, int query, int2 key) const {
+    const int y = min(g.y0 + query / k_tile_side, window.height - 1), x = min(g.x0 + query % k_tile_side, window.width - 1);
+    const int top = top_of(y), left = left_of(x);
+    return key.x >= top && key.x < top + window.rows && key.y >= left && key.y < left + window.cols;
+  }
 };
 
-struct DenseKeys {
-  const bf16* keys;
-  const bf16* values;
-  int n, heads, head;
+struct DenseSource {
+  const bf16* key;
+  const bf16* value;
+  int rows, n;
 
-  __device__ int count() const { return n; }
-  __device__ std::size_t offset(int idx) const { return (std::size_t(idx) * heads + head) * k_head_dim; }
-  __device__ const bf16* key(int idx) const { return keys + offset(idx); }
-  __device__ const bf16* value(int idx) const { return values + offset(idx); }
+  __device__ TileGeometry geometry(int tile) const {
+    TileGeometry g;
+    g.frame = tile;
+    return g;
+  }
+  __device__ int chunks(const TileGeometry&) const { return (n + k_chunk - 1) / k_chunk; }
+  __device__ int query_row(const TileGeometry& g, int i) const {
+    const int row = g.frame * k_tile_queries + i;
+    return row < rows ? row : -1;
+  }
+  __device__ int key_token(const TileGeometry&, int j, int k, int& plane, int2& pos) const {
+    plane = 0;
+    const int t = j * k_chunk + k;
+    pos = make_int2(t < n ? 0 : -1, 0);
+    return t < n ? t : -1;
+  }
+  __device__ const bf16* keys(int) const { return key; }
+  __device__ const bf16* values(int) const { return value; }
+  __device__ bool visible(const TileGeometry&, int, int2 key) const { return key.x >= 0; }
 };
 
-template <class Keys>
-__device__ void attend_row(const bf16* __restrict__ q, const Keys& keys, bf16* __restrict__ out, float* qs) {
-  const int lane = int(threadIdx.x) & 31;
-  const uint2 qu = *reinterpret_cast<const uint2*>(q + lane * 4);
-  const float2 q0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qu.x));
-  const float2 q1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qu.y));
-  qs[lane * 4 + 0] = q0.x;
-  qs[lane * 4 + 1] = q0.y;
-  qs[lane * 4 + 2] = q1.x;
-  qs[lane * 4 + 3] = q1.y;
-  __syncwarp();
-
-  float m = -INFINITY, l = 0.f, acc[4] = {0.f, 0.f, 0.f, 0.f};
-  const int n = keys.count();
-  for (int base = 0; base < n; base += 32) {
-    const int idx = base + lane;
-    float score = -INFINITY;
-    if (idx < n) {
-      const uint4* row = reinterpret_cast<const uint4*>(keys.key(idx));
-      float dot = 0.f;
-#pragma unroll 4
-      for (int c = 0; c < k_head_dim / 8; ++c) {
-        const uint4 u = row[c];
-        const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&u);
+// Issue the cp.async loads of chunk j's K or V rows (zero-filled padding); the K pass also records key positions.
+template <class Source>
+__device__ void load_chunk(const Source& src, const TileGeometry& g, int j, int head, int heads, bool is_key,
+                           std::uint32_t dst, int2* positions) {
+  const int tid = int(threadIdx.x);
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const float2 f = __bfloat1622float2(h[j]);
-          dot = fmaf(f.x, qs[c * 8 + 2 * j], dot);
-          dot = fmaf(f.y, qs[c * 8 + 2 * j + 1], dot);
-        }
+  for (int i = 0; i < k_chunk * (k_row_bytes / 16) / k_tile_threads; ++i) {
+    const int linear = tid + i * k_tile_threads;
+    const int k = linear / (k_row_bytes / 16), c = linear % (k_row_bytes / 16);
+    int plane;
+    int2 pos;
+    const int token = src.key_token(g, j, k, plane, pos);
+    const bf16* base = is_key ? src.keys(plane) : src.values(plane);
+    const bf16* from = base + (std::size_t(token < 0 ? 0 : token) * heads + head) * k_head_dim + c * 8;
+    cp_async16_z(dst + swizzle_xor8(k, c, k_row_bytes), from, token < 0 ? 0 : 16);
+    if (is_key && c == 0) positions[k] = pos;
+  }
+}
+
+template <class Source>
+__global__ void __launch_bounds__(k_tile_threads)
+tile_kernel(const bf16* __restrict__ q, Source src, int heads, bf16* __restrict__ out) {
+  extern __shared__ __align__(128) unsigned char smem[];
+  const std::uint32_t sq = to_smem(smem), sk = sq + k_tile_bytes, sv = sk + k_tile_bytes;
+  int2* positions = reinterpret_cast<int2*>(smem + 3 * k_tile_bytes);
+  const int head = int(blockIdx.y), tid = int(threadIdx.x), warp = tid / 32, lane = tid % 32;
+  const int gid = lane / 4, t4 = lane % 4;
+  const TileGeometry g = src.geometry(int(blockIdx.x));
+  const int chunks = src.chunks(g);
+
+#pragma unroll
+  for (int i = 0; i < k_tile_queries * (k_row_bytes / 16) / k_tile_threads; ++i) {
+    const int linear = tid + i * k_tile_threads;
+    const int r = linear / (k_row_bytes / 16), c = linear % (k_row_bytes / 16);
+    const int row = src.query_row(g, r);
+    const bf16* from = q + (std::size_t(row < 0 ? 0 : row) * heads + head) * k_head_dim + c * 8;
+    cp_async16_z(sq + swizzle_xor8(r, c, k_row_bytes), from, row < 0 ? 0 : 16);
+  }
+  load_chunk(src, g, 0, head, heads, true, sk, positions);
+  load_chunk(src, g, 0, head, heads, false, sv, positions);
+  cp_commit();
+  cp_wait<0>();
+  __syncthreads();
+
+  std::uint32_t qa[8][4];
+#pragma unroll
+  for (int kk = 0; kk < 8; ++kk)
+    ldsm4(qa[kk], sq + swizzle_xor8(16 * warp + (lane & 15), 2 * kk + (lane >> 4), k_row_bytes));
+
+  float o[16][4] = {};
+  float m[2] = {k_neg_inf, k_neg_inf}, l[2] = {0.f, 0.f};
+  const int q_lo = 16 * warp + gid, q_hi = q_lo + 8;
+
+  for (int j = 0; j < chunks; ++j) {
+    float s[8][4] = {};
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk) {
+#pragma unroll
+      for (int nt = 0; nt < 8; nt += 2) {
+        std::uint32_t b[4];
+        ldsm4(b, sk + swizzle_xor8(nt * 8 + (lane & 7) + ((lane >> 4) << 3), 2 * kk + ((lane >> 3) & 1), k_row_bytes));
+        mma_bf16(s[nt], qa[kk], b[0], b[1]);
+        mma_bf16(s[nt + 1], qa[kk], b[2], b[3]);
       }
-      score = dot * k_score_scale;
     }
-    const float next = fmaxf(m, warp_max(score));
-    const float p = idx < n ? exp2f(score - next) : 0.f;
-    const float correction = exp2f(m - next);
-    l = l * correction + warp_sum(p);
-    const float p16 = __bfloat162float(__float2bfloat16_rn(p));
+    float top[2] = {m[0], m[1]};
 #pragma unroll
-    for (int k = 0; k < 4; ++k) acc[k] *= correction;
-    const int valid = min(32, n - base);
-    for (int j = 0; j < valid; ++j) {
-      const float pj = __shfl_sync(k_all_lanes, p16, j);
-      const uint2 vu = *reinterpret_cast<const uint2*>(keys.value(base + j) + lane * 4);
-      const float2 v0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vu.x));
-      const float2 v1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vu.y));
-      acc[0] = fmaf(pj, v0.x, acc[0]);
-      acc[1] = fmaf(pj, v0.y, acc[1]);
-      acc[2] = fmaf(pj, v1.x, acc[2]);
-      acc[3] = fmaf(pj, v1.y, acc[3]);
+    for (int nt = 0; nt < 8; ++nt) {
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const int2 key = positions[nt * 8 + 2 * t4 + (e & 1)];
+        const bool ok = src.visible(g, e < 2 ? q_lo : q_hi, key);
+        s[nt][e] = ok ? s[nt][e] * k_score_scale : k_neg_inf;
+        top[e >> 1] = fmaxf(top[e >> 1], s[nt][e]);
+      }
     }
-    m = next;
+    __syncthreads();
+    if (j + 1 < chunks) load_chunk(src, g, j + 1, head, heads, true, sk, positions);
+    cp_commit();
+
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      top[h] = fmaxf(top[h], __shfl_xor_sync(0xffffffffu, top[h], 1));
+      top[h] = fmaxf(top[h], __shfl_xor_sync(0xffffffffu, top[h], 2));
+    }
+    float base[2], correction[2], sum[2] = {0.f, 0.f};
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      base[h] = top[h] == k_neg_inf ? 0.f : top[h];
+      correction[h] = ex2(m[h] - base[h]);
+      m[h] = top[h];
+    }
+    std::uint32_t pa[4][4];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      const float p0 = ex2(s[nt][0] - base[0]), p1 = ex2(s[nt][1] - base[0]);
+      const float p2 = ex2(s[nt][2] - base[1]), p3 = ex2(s[nt][3] - base[1]);
+      sum[0] += p0 + p1;
+      sum[1] += p2 + p3;
+      pa[nt / 2][(nt & 1) * 2 + 0] = pack_bf16(p0, p1);
+      pa[nt / 2][(nt & 1) * 2 + 1] = pack_bf16(p2, p3);
+    }
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      sum[h] += __shfl_xor_sync(0xffffffffu, sum[h], 1);
+      sum[h] += __shfl_xor_sync(0xffffffffu, sum[h], 2);
+      l[h] = l[h] * correction[h] + sum[h];
+    }
+#pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+      o[dt][0] *= correction[0], o[dt][1] *= correction[0];
+      o[dt][2] *= correction[1], o[dt][3] *= correction[1];
+    }
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+#pragma unroll
+      for (int dp = 0; dp < 8; ++dp) {
+        std::uint32_t b[4];
+        ldsm4_t(b, sv + swizzle_xor8(16 * kk + (lane & 7) + (((lane >> 3) & 1) << 3), 2 * dp + (lane >> 4), k_row_bytes));
+        mma_bf16(o[2 * dp], pa[kk], b[0], b[1]);
+        mma_bf16(o[2 * dp + 1], pa[kk], b[2], b[3]);
+      }
+    }
+    __syncthreads();
+    if (j + 1 < chunks) load_chunk(src, g, j + 1, head, heads, false, sv, positions);
+    cp_commit();
+    cp_wait<0>();
+    __syncthreads();
   }
-  const float denominator = fmaxf(l, 1e-20f);
-  __nv_bfloat162 lo = __floats2bfloat162_rn(__fdiv_rn(acc[0], denominator), __fdiv_rn(acc[1], denominator));
-  __nv_bfloat162 hi = __floats2bfloat162_rn(__fdiv_rn(acc[2], denominator), __fdiv_rn(acc[3], denominator));
-  uint2 packed;
-  packed.x = *reinterpret_cast<const unsigned*>(&lo);
-  packed.y = *reinterpret_cast<const unsigned*>(&hi);
-  *reinterpret_cast<uint2*>(out + lane * 4) = packed;
+
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const int row = src.query_row(g, h == 0 ? q_lo : q_hi);
+    if (row < 0) continue;
+    const float inv = 1.f / fmaxf(l[h], 1e-20f);
+    bf16* dst = out + (std::size_t(row) * heads + head) * k_head_dim + 2 * t4;
+#pragma unroll
+    for (int dt = 0; dt < 16; ++dt)
+      *reinterpret_cast<__nv_bfloat162*>(dst + dt * 8) =
+          __floats2bfloat162_rn(o[dt][2 * h] * inv, o[dt][2 * h + 1] * inv);
+  }
 }
 
-__global__ void __launch_bounds__(k_warps * 32)
-window_kernel(const bf16* __restrict__ q, int frames, Planes planes, Window window, int heads, bf16* __restrict__ out) {
-  __shared__ float qs[k_warps][k_head_dim];
-  const int warp = int(threadIdx.x) / 32;
-  const std::int64_t span = std::int64_t(window.height) * window.width;
-  const std::int64_t id = std::int64_t(blockIdx.x) * k_warps + warp;
-  if (id >= frames * span * heads) return;
-  const int head = int(id % heads);
-  const std::int64_t row = id / heads;
-  const int cell = int(row % span);
-  const int y = cell / window.width, x = cell % window.width;
-  const int top = min(max(y - window.rows / 2, 0), window.height - window.rows);
-  const int left = min(max(x - window.cols / 2, 0), window.width - window.cols);
-  const WindowKeys keys{&planes, window.width, window.cols, window.rows * window.cols, top, left, heads, head};
-  const std::size_t at = std::size_t(id) * k_head_dim;
-  attend_row(q + at, keys, out + at, qs[warp]);
-}
-
-__global__ void __launch_bounds__(k_warps * 32)
-dense_kernel(const bf16* __restrict__ q, int rows, const bf16* __restrict__ key, const bf16* __restrict__ value,
-             int keys, int heads, bf16* __restrict__ out) {
-  __shared__ float qs[k_warps][k_head_dim];
-  const int warp = int(threadIdx.x) / 32;
-  const std::int64_t id = std::int64_t(blockIdx.x) * k_warps + warp;
-  if (id >= std::int64_t(rows) * heads) return;
-  const DenseKeys source{key, value, keys, heads, int(id % heads)};
-  const std::size_t at = std::size_t(id) * k_head_dim;
-  attend_row(q + at, source, out + at, qs[warp]);
+template <class Source>
+void launch_tiles(const bf16* q, const Source& src, int tiles, int heads, bf16* out, cudaStream_t stream) {
+  h3::kernels::configure_smem<tile_kernel<Source>>(k_smem_bytes);
+  tile_kernel<Source><<<dim3(unsigned(tiles), unsigned(heads)), k_tile_threads, k_smem_bytes, stream>>>(q, src, heads, out);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 __global__ void __launch_bounds__(k_threads)
@@ -222,9 +361,8 @@ void attend_window(const bf16* q, int frames, const Planes& planes, const Window
     require_rows(planes.key[p], "key plane");
     require_rows(planes.value[p], "value plane");
   }
-  const std::int64_t warps = std::int64_t(frames) * window.height * window.width * heads;
-  window_kernel<<<blocks_for(warps, k_warps), k_warps * 32, 0, stream>>>(q, frames, planes, window, heads, out);
-  CUDA_CHECK(cudaGetLastError());
+  const int tiles = frames * ((window.height + k_tile_side - 1) / k_tile_side) * ((window.width + k_tile_side - 1) / k_tile_side);
+  launch_tiles(q, WindowSource{planes, window, frames}, tiles, heads, out, stream);
 }
 
 void attend_dense(const bf16* q, int rows, const bf16* key, const bf16* value, int keys, int heads, bf16* out,
@@ -234,9 +372,7 @@ void attend_dense(const bf16* q, int rows, const bf16* key, const bf16* value, i
   require_rows(key, "key");
   require_rows(value, "value");
   require_rows(out, "out");
-  const std::int64_t warps = std::int64_t(rows) * heads;
-  dense_kernel<<<blocks_for(warps, k_warps), k_warps * 32, 0, stream>>>(q, rows, key, value, keys, heads, out);
-  CUDA_CHECK(cudaGetLastError());
+  launch_tiles(q, DenseSource{key, value, rows, keys}, (rows + k_tile_queries - 1) / k_tile_queries, heads, out, stream);
 }
 
 void widen_sum(const bf16* a, const bf16* b, int count, float* out, cudaStream_t stream) {

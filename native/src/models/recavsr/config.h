@@ -23,6 +23,22 @@ inline constexpr int token_stride = 32;
 inline constexpr int prefix_latents = 6;
 inline constexpr int body_latents = 2;
 
+// The released checkpoint's static KV router (model_config.json "static_kv_router"): which past latent frames
+// each layer keeps. "recent_n" keeps the last n frames; "anchor" keeps the last 2 of frames 5, 11, 17, ...
+enum class Retain : unsigned char { none, recent_1, recent_2, recent_4, anchor, recent_2_anchor, recent_4_anchor };
+inline constexpr Retain router[block_count] = {
+    Retain::none,      Retain::none,           Retain::recent_1,        Retain::none,
+    Retain::recent_2,  Retain::none,           Retain::recent_2,        Retain::recent_4,
+    Retain::none,      Retain::recent_2_anchor, Retain::recent_4,       Retain::recent_4_anchor,
+    Retain::recent_2,  Retain::recent_4_anchor, Retain::anchor,         Retain::recent_4_anchor,
+    Retain::recent_2,  Retain::recent_4_anchor, Retain::recent_2_anchor, Retain::recent_4,
+    Retain::recent_2,  Retain::none,           Retain::recent_2_anchor, Retain::recent_2,
+    Retain::none,      Retain::recent_2,       Retain::none,            Retain::recent_1,
+    Retain::none,      Retain::none};
+inline constexpr int anchor_initial = 5;
+inline constexpr int anchor_stride = 6;
+inline constexpr int anchor_capacity = 2;
+
 static_assert(heads * head_dim == hidden);
 static_assert(temporal_rope_dim == 44 && spatial_rope_dim == 42);
 
