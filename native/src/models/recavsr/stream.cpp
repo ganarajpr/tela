@@ -21,7 +21,7 @@ using bf16 = __nv_bfloat16;
 
 constexpr std::size_t k_workspace = std::size_t(64) << 20;
 
-// Geometry of the two convs on their zero-padded channel-last grids. conv1 (stride 1) reads the unshuffled frame on
+// Layout: geometry of the two convs on their zero-padded channel-last grids. conv1 (stride 1) reads the unshuffled frame on
 // a [rows + 3, cols + 2] grid; output row y * pitch + x, tap (dy, dx) is a row offset dy * pitch + dx. conv2 (stride
 // 2) reads four phase grids [rows/2 + 2, cols/2 + 1] padded top/left; kernel row ky maps to phase (ky != 1) and row
 // offset (ky != 0), and likewise for columns.
@@ -141,7 +141,7 @@ Session Session::create(const Weights& weights, std::span<const bf16> prompt, in
   for (auto& p : s.lq.mid) p = reinterpret_cast<bf16*>(s.lq.arena.at(std::exchange(at, at + mid_bytes)));
   s.lq.acc = reinterpret_cast<float*>(s.lq.arena.at(std::exchange(at, at + acc_bytes)));
   s.lq.workspace = s.lq.arena.at(at);
-  // Phase-grid borders are never written: zero them once.
+  // Layout: phase-grid borders are never written: zero them once.
   CUDA_CHECK(cudaMemsetAsync(s.lq.mid[0], 0, 4 * mid_bytes, stream));
 
   const std::size_t recycle_bytes = round_up(latent_channels * body_latents * latent_plane * sizeof(bf16), 256);

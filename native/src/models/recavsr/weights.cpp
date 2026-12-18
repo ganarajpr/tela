@@ -178,7 +178,7 @@ void quantize_layer(std::span<const Entry* const> entries, const Safetensors& fi
   gpu::sync_setup(stream);
 }
 
-// Conv weights arrive [out, in, 4, 3, 3]; the per-tap GEMMs want [36][out][in].
+// Layout: conv weights arrive [out, in, 4, 3, 3]; the per-tap GEMMs want [36][out][in].
 void repack_convs(const Plan& plan, const Safetensors& file, const Arena& arena, cudaStream_t stream) {
   Arena stage;
   for (const Entry& e : plan.entries) {

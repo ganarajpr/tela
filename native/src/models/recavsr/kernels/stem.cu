@@ -137,6 +137,97 @@ residual_kernel(const bf16* __restrict__ prediction, const float* __restrict__ n
   if (kf >= 0) recycle[((std::size_t(c) * keep + kf) * height + y) * width + x] = __float2bfloat16_rn(v);
 }
 
+// cv::resize INTER_LINEAR's source index and 11-bit weight for one output coordinate.
+struct Tap {
+  int at, next, weight;
+};
+
+__device__ __forceinline__ Tap linear_tap(int dst, double scale, int size) {
+  const float f = float((dst + 0.5) * scale - 0.5);
+  int at = int(floorf(f));
+  float frac = f - float(at);
+  if (at < 0) at = 0, frac = 0.f;
+  if (at >= size - 1) at = size - 1, frac = 0.f;
+  const int weight = __float2int_rn(frac * 2048.f);
+  return {at, min(at + 1, size - 1), weight};
+}
+
+__device__ __forceinline__ int reflect(int i, int size) { return i < size ? i : 2 * (size - 1) - i; }
+
+__global__ void __launch_bounds__(k_threads)
+prepare_lq_kernel(const unsigned char* __restrict__ rgb, int valid, int in_h, int in_w, int out_h, int out_w,
+                  int block, int height, int width, double scale_y, double scale_x, bf16* __restrict__ out,
+                  std::int64_t n) {
+  const std::int64_t i = std::int64_t(blockIdx.x) * k_threads + threadIdx.x;
+  if (i >= n) return;
+  const int x = int(i % width);
+  const std::int64_t r = i / width;
+  const int y = int(r % height);
+  const int f = int(r / height);
+  const int sy = reflect(y, out_h), sx = reflect(x, out_w);
+  const Tap ty = linear_tap(sy, scale_y, in_h), tx = linear_tap(sx, scale_x, in_w);
+  const unsigned char* frame = rgb + std::size_t(min(f, valid - 1)) * in_h * in_w * 3;
+  const std::size_t plane = std::size_t(block) * height * width;
+  for (int c = 0; c < 3; ++c) {
+    const auto px = [&](int yy, int xx) { return int(frame[(std::size_t(yy) * in_w + xx) * 3 + c]); };
+    const int top = px(ty.at, tx.at) * (2048 - tx.weight) + px(ty.at, tx.next) * tx.weight;
+    const int bottom = px(ty.next, tx.at) * (2048 - tx.weight) + px(ty.next, tx.next) * tx.weight;
+    const int v = int((std::int64_t(top) * (2048 - ty.weight) + std::int64_t(bottom) * ty.weight + (1 << 21)) >> 22);
+    out[std::size_t(c) * plane + (std::size_t(f) * height + y) * width + x] = __float2bfloat16_rn(float(v) / 127.5f - 1.f);
+  }
+}
+
+__device__ __forceinline__ uint4 philox(uint4 counter, uint2 key) {
+#pragma unroll
+  for (int round = 0; round < 10; ++round) {
+    const unsigned hi0 = __umulhi(0xD2511F53u, counter.x), lo0 = 0xD2511F53u * counter.x;
+    const unsigned hi1 = __umulhi(0xCD9E8D57u, counter.z), lo1 = 0xCD9E8D57u * counter.z;
+    counter = make_uint4(hi1 ^ counter.y ^ key.x, lo1, hi0 ^ counter.w ^ key.y, lo0);
+    key.x += 0x9E3779B9u;
+    key.y += 0xBB67AE85u;
+  }
+  return counter;
+}
+
+__device__ __forceinline__ float2 box_muller(unsigned a, unsigned b) {
+  const float u = (float(a >> 8) + 0.5f) * (1.f / 16777216.f);
+  const float v = float(b >> 8) * (1.f / 16777216.f);
+  const float radius = sqrtf(-2.f * logf(u));
+  float s, c;
+  sincospif(2.f * v, &s, &c);
+  return make_float2(radius * c, radius * s);
+}
+
+__global__ void __launch_bounds__(k_threads)
+gaussian_kernel(float* __restrict__ out, std::size_t count, unsigned long long seed, unsigned long long offset) {
+  const std::size_t quad = std::size_t(blockIdx.x) * k_threads + threadIdx.x;
+  const std::size_t base = quad * 4;
+  if (base >= count) return;
+  const unsigned long long ctr = offset / 4 + quad;
+  const uint4 w = philox(make_uint4(unsigned(ctr), unsigned(ctr >> 32), 0u, 0u),
+                         make_uint2(unsigned(seed), unsigned(seed >> 32)));
+  const float2 a = box_muller(w.x, w.y), b = box_muller(w.z, w.w);
+  const float z[4] = {a.x, a.y, b.x, b.y};
+  for (int j = 0; j < 4 && base + j < count; ++j) out[base + j] = z[j];
+}
+
+}
+
+void prepare_lq(const unsigned char* rgb, int valid, int in_h, int in_w, int out_h, int out_w, int block, int height,
+                int width, bf16* out, cudaStream_t stream) {
+  if (valid < 1 || valid > block || out_h > height || out_w > width || 2 * out_h <= height || 2 * out_w <= width)
+    throw std::invalid_argument("recavsr prepare_lq: bad geometry");
+  const std::int64_t n = std::int64_t(block) * height * width;
+  prepare_lq_kernel<<<blocks_for(n, k_threads), k_threads, 0, stream>>>(
+      rgb, valid, in_h, in_w, out_h, out_w, block, height, width, double(in_h) / out_h, double(in_w) / out_w, out, n);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void gaussian(float* out, std::size_t count, unsigned long long seed, unsigned long long offset, cudaStream_t stream) {
+  if (offset % 4) throw std::invalid_argument("recavsr gaussian: offset must be a multiple of 4");
+  gaussian_kernel<<<blocks_for(std::int64_t((count + 3) / 4), k_threads), k_threads, 0, stream>>>(out, count, seed,
+                                                                                                  offset);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void repack_taps(const bf16* raw, int out_channels, int in_channels, int taps, bf16* out, cudaStream_t stream) {

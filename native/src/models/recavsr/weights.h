@@ -34,7 +34,7 @@ struct Block {
   int layer = 0;
 };
 
-// A causal 4x3x3 conv of the LQ projection, its weight repacked per tap: [36][out][in] (tap = t * 9 + y * 3 + x).
+// Layout: a causal 4x3x3 conv of the LQ projection, its weight repacked per tap: [36][out][in] (tap = t * 9 + y * 3 + x).
 struct Conv {
   const __nv_bfloat16* taps = nullptr;
   const __nv_bfloat16* bias = nullptr;

@@ -36,7 +36,7 @@ struct Step {
   History history{};
 };
 
-// The rolling RoPE origin of latent frames [start, start + frames) and their positions in the 22-frame window.
+// Layout: the rolling RoPE origin of latent frames [start, start + frames) and their positions in the 22-frame window.
 int rolling_origin(int start, int frames);
 
 // Loaded layers [begin, end) (end -1 = all) on one latent block (6 prefix frames, then 2 per body block), in place

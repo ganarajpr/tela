@@ -276,10 +276,11 @@ add_library(h3_recavsr STATIC
   src/models/recavsr/conditioning.cpp
   src/models/recavsr/dit.cpp
   src/models/recavsr/stream.cpp
+  src/models/recavsr/upscale.cpp
   src/models/recavsr/kernels/attention.cu
   src/models/recavsr/kernels/stem.cu
 )
-target_link_libraries(h3_recavsr PUBLIC h3_common)
+target_link_libraries(h3_recavsr PUBLIC h3_common h3_engine_util)
 h3_apply_warnings(h3_recavsr)
 
 add_library(h3_qwen3vl STATIC

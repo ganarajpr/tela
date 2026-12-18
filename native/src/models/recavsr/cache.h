@@ -37,7 +37,7 @@ struct Caches {
 std::vector<int> retained(std::span<const int> candidates, Retain rule);
 int capacity_of(Retain rule);
 
-// The history visible to a block whose rolling RoPE origin is `origin`: slots and positions (frame - origin).
+// Layout: the history visible to a block whose rolling RoPE origin is `origin`: slots and positions (frame - origin).
 void history(const KvCache& cache, int origin, std::vector<int>& slots, std::vector<int>& positions);
 
 // After the layer ran on latent frames [start, start + frames): keep what the rule retains, copying new planes from
