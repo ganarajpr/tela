@@ -1024,8 +1024,6 @@ void load_dwd_rows(Model& model, const detail::Load& base, const std::filesystem
                               adapter.filename().string(), double(model.heap.used() - heap_before) / (1024.0 * 1024.0)));
 }
 
-ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, std::span<const lora::Linear> linears,
-
 std::size_t shadow_fold_branch_bytes(const lora::Stack& stack, const lora::Linear& lin) {
   std::size_t bytes = 0;
   if (lora::has_entries(stack, lora::Apply::branch, lin.key))

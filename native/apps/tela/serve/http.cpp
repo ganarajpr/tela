@@ -237,8 +237,12 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
     tela_get_output_spec(st.engine, &ospec);
     if (ospec.fps > 0.f) fps = double(ospec.fps);
     if (!job.last_frame_out.empty() && out.frames && out.frame_count >= 1)
-      engine::write_png_fast(out.frames + std::size_t(out.frame_count - 1) * out.width * out.height * 3, out.width,
-                             out.height, job.last_frame_out);
+    {
+      tela_outputs last_view = out;
+      last_view.frames = out.frames + std::size_t(out.frame_count - 1) * out.width * out.height * 3;
+      last_view.frame_count = 1;
+      engine::write_image(last_view, parse::path_from_utf8(job.last_frame_out));
+    }
     if (!job.audio_pcm_out.empty() && out.audio && out.audio_samples > 0)
       engine::write_pcm(job.audio_pcm_out, std::span<const float>(out.audio, std::size_t(out.audio_samples) * 2));
     if (!job.latent_out.empty()) {

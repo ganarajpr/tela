@@ -90,7 +90,7 @@ __device__ __forceinline__ Floats8 load_param8(const WeightT* p, int vec_idx, fl
 }
 
 __global__ void project_kernel(const float* __restrict__ curve, int n, const uint4* __restrict__ w,
-                               const float* __restrict__ bias, int outputs, float* __restrict__ out) {
+                               const float* __restrict__ bias, int outputs, int ld, float* __restrict__ out) {
   const int column = blockIdx.x * blockDim.x + threadIdx.x;
   if (column >= outputs) return;
   const Floats8 weights = unpack(w[column]);
@@ -99,7 +99,7 @@ __global__ void project_kernel(const float* __restrict__ curve, int n, const uin
     const Floats8 c = load_floats(curve + std::size_t(row) * vector_width);
     double sum = b;
     for (int k = 0; k < vector_width; ++k) sum = fma(double(c.v[k]), double(weights.v[k]), sum);
-    out[std::size_t(row) * outputs + column] = __double2float_rn(sum);
+    out[std::size_t(row) * ld + column] = __double2float_rn(sum);
   }
 }
 
@@ -716,11 +716,11 @@ void launch_modulate(const __nv_bfloat16* x, const __nv_bfloat16* weight, float 
 }
 
 void project_adaln(const float* curve, int n, const __nv_bfloat16* w, const float* bias, int outputs, float* out,
-                   cudaStream_t stream) {
+                   cudaStream_t stream, int ld) {
   require_vectors(curve, "curve", vector_width);
   require_vectors(w, "w", vector_width);
   project_kernel<<<blocks_for(outputs, block_threads), block_threads, 0, stream>>>(
-      curve, n, reinterpret_cast<const uint4*>(w), bias, outputs, out);
+      curve, n, reinterpret_cast<const uint4*>(w), bias, outputs, ld > 0 ? ld : outputs, out);
   CUDA_CHECK(cudaGetLastError());
 }
 

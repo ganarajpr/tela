@@ -590,6 +590,8 @@ void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::pa
   if (!ok || !closed) fail("cannot write " + path.string());
 }
 
+}
+
 namespace {
 
 Latent read_latent_tensor(const fs::path& file, const char* what, std::string_view tensor) {
@@ -683,6 +685,10 @@ void write_pcm(const fs::path& file, std::span<const float> interleaved_stereo) 
     fail("cannot write " + file.string());
   }
   os::atomic_replace(tmp, file);
+}
+
+namespace {
+
 constexpr std::array<std::string_view, 10> k_x264_presets = {
     "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow", "placebo"};
 constexpr std::array<std::string_view, 7> k_nvenc_presets = {"p1", "p2", "p3", "p4", "p5", "p6", "p7"};

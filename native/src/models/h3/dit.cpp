@@ -882,7 +882,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
       const nn::Mlp video_mlp = make_mlp(sized_weight(blk.fc1, 2 * ffn, hidden), sized_weight(blk.fc2, hidden, ffn), format,
                                          lin_path, with_extra_factors(fc1_store, blk.branch[2], w.dwd_rows.video_branch[i][1]),
                                          with_extra_factors(fc2_store, blk.branch[3], w.dwd_rows.video_branch[i][2]),
-                                         out.swiglu_chunk);
+                                         out.swiglu_chunk, out.swiglu_quant);
       scoped(mc, [&] {
         if (fuse_gate) video_mlp.add_to(mc, ada, gate, nn::MlpHooks{.tap_fc1_slot = 2});
       });
@@ -897,7 +897,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
         else out_lin.forward(oc, attn_full, h_full);
       });
       const nn::Mlp split_mlp = make_mlp(sb.fc1[k], sb.fc2[k], format, lin_path, sb.fc1_branch[k], sb.fc2_branch[k],
-                                         out.swiglu_chunk);
+                                         out.swiglu_chunk, out.swiglu_quant);
       scoped(mc, [&] {
         if (fuse_gate) split_mlp.add_to(mc, ada, gate, nn::MlpHooks{.tap_fc1_slot = 2});
         else split_mlp.forward(mc, ada, h_full, h_full, nn::MlpHooks{.tap_fc1_slot = 2});
@@ -906,7 +906,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
     if (w.f1_audio.ref_bf16 && F1AudioWeights::covers(i) && (w.f1_audio.enabled || w.f1_audio.video_mlp_enabled)) {
       const int k = i - F1AudioWeights::k_first_block;
       const nn::Tensor<__nv_bfloat16> h_f1{nullptr, std::min(rows, k_video_mlp_chunk), hidden};
-      const nn::Mlp f1_mlp = make_mlp(w.f1_audio.fc1[k], w.f1_audio.fc2[k], linear::Format::bf16, lin_path, {}, {}, 0);
+      const nn::Mlp f1_mlp = make_mlp(w.f1_audio.fc1[k], w.f1_audio.fc2[k], linear::Format::bf16, lin_path, {}, {}, 0, out.swiglu_quant);
       scoped(mc, [&] { f1_mlp.forward(mc, ada, h_f1, h_f1); });
     }
     if (model.ref_lora != nullptr && ref_rows > 0) {

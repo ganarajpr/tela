@@ -236,14 +236,13 @@ model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& o
                                       model::CalibrateProgress on_cal = {}) {
   return {.act_scales = o.act_scales, .hessians_dir = o.hessians, .adapter_overlay = overlay,
           .explicit_models_dir = o.has_explicit_models ? o.models : fs::path{}, .spill_dir = o.spill_dir,
-          .vram_budget = o.vram_budget_bytes, .force_host_refiner = o.force_host_refiner,
-          .nvfp4_hadamard = o.is_nvfp4_hadamard, .av_lambda = o.av_lambda.value_or(-1.f),
-          .keep_int8_blocks_mask = o.keep_int8_blocks_mask, .on_calibrate = std::move(on_cal),
-          .dial_condition_bias = o.dial_condition_bias,
           .f1_audio_donor = o.pih3_f1_audio_donor, .split_b46_lora = o.pih3_split_b46_lora,
           .enable_f1_audio = o.is_pih3_f1_audio, .enable_video_mlp = o.is_pih3_video_mlp,
           .dwd_rows_video = o.is_dwd_rows_video, .dwd_adapter = o.dwd_adapter, .baked_dwd_rows = o.is_dwd_baked_rows,
-          .baked_dwd = o.is_dwd_baked};
+          .vram_budget = o.vram_budget_bytes, .force_host_refiner = o.force_host_refiner,
+          .nvfp4_hadamard = o.is_nvfp4_hadamard, .av_lambda = o.av_lambda.value_or(-1.f),
+          .keep_int8_blocks_mask = o.keep_int8_blocks_mask, .baked_dwd = o.is_dwd_baked,
+          .on_calibrate = std::move(on_cal), .dial_condition_bias = o.dial_condition_bias};
 }
 
 void build_default_knots(model::Options& options, const char* head_source = nullptr) {
@@ -808,7 +807,6 @@ class H3Pipeline final : public engine::Pipeline {
         dit_result.step_ms = std::move(s1_steps);
       }
     }
-    model::Result dit_result = run_dit(s, in, stream, out);
     if (!options_.save_x0_tail.empty()) {
       if (dit_result.x0_prev_video.empty()) {
         log("context", "save-x0-tail: skipped, no step N-1 x0 was captured (needs >= 2 steps, single-pass, full resolution)");
@@ -1455,7 +1453,7 @@ void quantize_model(const engine::Options& common, const fs::path& out_path, cud
   if (opts.quantize_format != linear::Format::int4 && opts.quantize_format != linear::Format::nvfp4)
     throw std::runtime_error("tela quantize: H3 checkpoints support --format int4 or --format nvfp4");
   const lora::Stack stack = lora::open(eff_loras, model::linears_for(ckpt_probe).all, model::lora_policy());
-  const model::W4A4LoadOptions w4a4_opts = make_w4a4_opts(
+  model::W4A4LoadOptions w4a4_opts = make_w4a4_opts(
       opts, overlay,
       make_calibrate_cb(fn, ctx, prop.major * 10 + prop.minor, parse::clean_gpu_name(prop.name),
                         opts.quantize_format == linear::Format::nvfp4 ? "NVFP4" : "W4A4",

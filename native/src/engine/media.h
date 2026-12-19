@@ -106,7 +106,6 @@ Latent read_x0_tail(const std::filesystem::path& file);
 void write_x0_tail(const std::filesystem::path& file, std::span<const float> data, int c, int t, int h, int w);
 std::vector<float> latent_tail(std::span<const float> data, int c, int t, int h, int w, int take);
 void write_pcm(const std::filesystem::path& file, std::span<const float> interleaved_stereo);
-void write_png_fast(const std::uint8_t* rgb, int width, int height, const std::filesystem::path& path);
 void concat_clips(std::span<const std::filesystem::path> inputs, const std::filesystem::path& mp4,
                   const VideoEncodeOptions& encode = {}, std::string_view metadata_comment = {});
 std::optional<std::string> read_png_metadata(const std::filesystem::path& png);

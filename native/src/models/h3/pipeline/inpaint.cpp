@@ -90,6 +90,8 @@ CanvasState read_latent_canvas(const model::Options& opts, const tela_inputs& ef
   return next;
 }
 
+}
+
 void check_context_options(const model::Options& opts) {
   if (opts.context_video.empty() && opts.context_x0.empty()) {
     if (opts.context_video_frames > 0)
@@ -213,8 +215,6 @@ void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack
     load_init_latent(opts.init_latent, eff, canvas);
     return;
   }
-  if (opts.canvas.empty()) {
-    check_canvas_options(opts);
   check_canvas_options(opts);
   const std::filesystem::path& media_path = pack.is_lock_video ? opts.dub : opts.canvas;
   if (media_path.empty()) return;
