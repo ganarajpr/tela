@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/linear/blas.h"
+#include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
 #include "models/recavsr/config.h"
 #include "models/recavsr/kernels/stem.h"
@@ -39,6 +40,19 @@ Grid conv2_grid(const LqState& s) {
   return {rows, cols, cols + 1, (rows + 2) * (cols + 1)};
 }
 
+// conv1's 36 taps as a single int8 product over their im2col: the per-time-tap partial sums cancel too much to be
+// rounded to bf16 separately.
+void quantized_conv1(const Conv& conv, const Grid& g, LqState& s, int endpoint, cudaStream_t stream) {
+  const bf16* taps[lq_taps];
+  for (int dt = 0; dt < lq_taps_t; ++dt) {
+    const bf16* frame = s.rgb[std::size_t(std::max(endpoint - 3 + dt, 0) % 4)];
+    for (int dy = 0; dy < 3; ++dy)
+      for (int dx = 0; dx < 3; ++dx) taps[dt * 9 + dy * 3 + dx] = frame + std::size_t(dy * g.pitch + dx) * conv.in;
+  }
+  kernels::quantize_taps(taps, lq_taps, conv.in, g.rows * g.pitch, s.q_conv1.codes, s.q_conv1.scale, stream);
+  linear::int8::multiply(s.q_conv1.view(), conv.q, s.product, stream);
+}
+
 void tap_gemm(const Conv& conv, int tap, const bf16* x, int m, float* acc, bool first, void* workspace,
               cudaStream_t stream) {
   linear::dense_gemm({.w = conv.taps + std::size_t(tap) * conv.out * conv.in,
@@ -59,6 +73,13 @@ void tap_gemm(const Conv& conv, int tap, const bf16* x, int m, float* acc, bool 
 // conv1 output at RGB endpoint e (inputs e-3..e, the first frame repeated before the start) -> conv2's input ring.
 void run_conv1(const Stem& stem, LqState& s, int endpoint, cudaStream_t stream) {
   const Grid g = conv1_grid(s);
+  const int mid = endpoint / 2;
+  if (stem.conv1.quantized) {
+    quantized_conv1(stem.conv1, g, s, endpoint, stream);
+    kernels::conv_finish_bf16(s.product, g.rows, g.cols, g.pitch, stem.conv1.out, stem.conv1.bias, stem.conv1.norm, eps,
+                               kernels::Layout::stride2_phases, s.mid[std::size_t(mid % 4)], stream);
+    return;
+  }
   for (int dt = 0; dt < lq_taps_t; ++dt) {
     const bf16* frame = s.rgb[std::size_t(std::max(endpoint - 3 + dt, 0) % 4)];
     for (int dy = 0; dy < 3; ++dy)
@@ -68,7 +89,6 @@ void run_conv1(const Stem& stem, LqState& s, int endpoint, cudaStream_t stream) 
                  tap == 0, s.workspace, stream);
       }
   }
-  const int mid = endpoint / 2;
   kernels::conv_finish(s.acc, g.rows, g.cols, g.pitch, stem.conv1.out, stem.conv1.bias, stem.conv1.norm, eps,
                        kernels::Layout::stride2_phases, s.mid[std::size_t(mid % 4)], stream);
 }
@@ -135,10 +155,17 @@ Session Session::create(const Weights& weights, std::span<const bf16> prompt, in
   const std::size_t mid_bytes = round_up(4 * std::size_t(g2.cells) * lq_hidden1 * sizeof(bf16), 256);
   const std::size_t acc_bytes = round_up(std::max(std::size_t(g1.rows) * g1.pitch * lq_hidden1,
                                                   std::size_t(g2.rows) * g2.pitch * lq_hidden2) * sizeof(float), 256);
-  s.lq.arena.resize(4 * rgb_bytes + 4 * mid_bytes + acc_bytes + k_workspace);
+  const bool quantized = weights.stem.conv1.quantized;
+  const std::size_t q_bytes = quantized ? linear::int8::coded_bytes(linear::Input::plain, g1.rows * g1.pitch, lq_taps * lq_unshuffled) : 0;
+  const std::size_t product_bytes = quantized ? round_up(std::size_t(g1.rows) * g1.pitch * lq_hidden1 * sizeof(bf16), 256) : 0;
+  s.lq.arena.resize(4 * rgb_bytes + 4 * mid_bytes + acc_bytes + k_workspace + q_bytes + product_bytes);
   std::size_t at = 0;
   for (auto& p : s.lq.rgb) p = reinterpret_cast<bf16*>(s.lq.arena.at(std::exchange(at, at + rgb_bytes)));
   for (auto& p : s.lq.mid) p = reinterpret_cast<bf16*>(s.lq.arena.at(std::exchange(at, at + mid_bytes)));
+  if (quantized) {
+    s.lq.q_conv1 = linear::int8::coded_at(s.lq.arena.at(std::exchange(at, at + q_bytes)), g1.rows * g1.pitch, lq_taps * lq_unshuffled);
+    s.lq.product = reinterpret_cast<bf16*>(s.lq.arena.at(std::exchange(at, at + product_bytes)));
+  }
   s.lq.acc = reinterpret_cast<float*>(s.lq.arena.at(std::exchange(at, at + acc_bytes)));
   s.lq.workspace = s.lq.arena.at(at);
   // Layout: phase-grid borders are never written: zero them once.

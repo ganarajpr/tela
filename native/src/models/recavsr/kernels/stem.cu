@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "kernels/common/reduce.cuh"
+#include "kernels/linear/convrot.cuh"
 
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +17,7 @@ constexpr int k_threads = 256;
 constexpr int k_unshuffle = 16;
 constexpr int k_latent_channels = 48;
 constexpr int k_patch = 192;
+
 
 unsigned blocks_for(std::int64_t items, int per_block) {
   const std::int64_t blocks = (items + per_block - 1) / per_block;
@@ -59,20 +61,108 @@ unshuffle_kernel(const bf16* __restrict__ lq, int frames, int frame, int height,
   reinterpret_cast<uint4*>(dst)[1] = reinterpret_cast<const uint4*>(src)[1];
 }
 
+__global__ void __launch_bounds__(k_threads)
+taps_rows_kernel(const bf16* __restrict__ taps, int first, int count, int out_ch, int in_ch, float* __restrict__ dst, std::int64_t n) {
+  const std::int64_t i = std::int64_t(blockIdx.x) * k_threads + threadIdx.x;
+  if (i >= n) return;
+  const int c = int(i % in_ch);
+  const std::int64_t r = i / in_ch;
+  const int j = int(r % count), o = int(r / count);
+  dst[i] = __bfloat162float(taps[((std::size_t(first) + j) * out_ch + o) * in_ch + c]);
+}
+
+struct TapLoad {
+  const bf16* at[36];
+  int channels;
+  __device__ void operator()(int row, int col, float (&v)[16]) const {
+    const int tap = col / channels;
+    const bf16* p = at[tap] + std::size_t(row) * channels + (col - tap * channels);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const uint4 raw = reinterpret_cast<const uint4*>(p)[h];
+      const auto* pair = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float2 f = __bfloat1622float2(pair[i]);
+        v[8 * h + 2 * i] = f.x;
+        v[8 * h + 2 * i + 1] = f.y;
+      }
+    }
+  }
+};
+
+struct RowLoad {
+  const float* w;
+  int cols;
+  __device__ void operator()(int row, int col, float (&v)[16]) const {
+    const float4* p = reinterpret_cast<const float4*>(w + std::size_t(row) * cols + col);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float4 f = p[i];
+      v[4 * i] = f.x, v[4 * i + 1] = f.y, v[4 * i + 2] = f.z, v[4 * i + 3] = f.w;
+    }
+  }
+};
+
+constexpr int k_quant_warps = 7;
+constexpr int k_group = 256;
+
+// One block per row: the row's 256-groups through the 16x16 Hadamard rotation (tela's int8 ConvRot), one absmax scale for
+// the whole row, int8 codes. Two passes recompute the rotation instead of holding the row, so any length works.
+template <class Load>
+__global__ void __launch_bounds__(k_quant_warps * 32)
+quantize_rotated_kernel(Load load, int cols, std::int8_t* __restrict__ codes, float* __restrict__ scale) {
+  constexpr int half_warps = k_quant_warps * 2;
+  __shared__ float warp_peak[k_quant_warps];
+  __shared__ float scratch[half_warps * h3::linear::k_convrot_group16_smem_stride];
+  const int row = int(blockIdx.x), warp = int(threadIdx.x) / 32, lane = int(threadIdx.x) % 32;
+  const int sub = lane >> 4, t = lane & 15, hw = warp * 2 + sub, groups = cols / k_group;
+  const unsigned half_mask = sub == 0 ? 0x0000ffffu : 0xffff0000u;
+  float* sm = scratch + hw * h3::linear::k_convrot_group16_smem_stride;
+  float peak = 0.f;
+  for (int g = hw; g < groups; g += half_warps) {
+    float v[16];
+    load(row, g * k_group + 16 * t, v);
+    h3::linear::rotate_group16(v, sm, t, half_mask);
+#pragma unroll
+    for (int j = 0; j < 16; ++j) peak = fmaxf(peak, fabsf(v[j]));
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, offset));
+  if (lane == 0) warp_peak[warp] = peak;
+  __syncthreads();
+  for (int w = 0; w < k_quant_warps; ++w) peak = fmaxf(peak, warp_peak[w]);
+  const float top = fmaxf(peak, 1e-30f), inverse = 127.f / top;
+  if (threadIdx.x == 0) scale[row] = top / 127.f;
+  for (int g = hw; g < groups; g += half_warps) {
+    float v[16];
+    load(row, g * k_group + 16 * t, v);
+    h3::linear::rotate_group16(v, sm, t, half_mask);
+    std::int8_t q[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) q[j] = static_cast<std::int8_t>(__float2int_rn(v[j] * inverse));
+    *reinterpret_cast<uint4*>(codes + std::size_t(row) * cols + g * k_group + 16 * t) = *reinterpret_cast<const uint4*>(q);
+  }
+}
+
 // One block per output pixel.
 __global__ void __launch_bounds__(k_threads)
-conv_finish_kernel(const float* __restrict__ acc, int cols, int pitch, int channels, const bf16* __restrict__ bias,
+conv_finish_kernel(const float* __restrict__ acc, const bf16* __restrict__ product, int cols, int pitch, int channels, const bf16* __restrict__ bias,
                    const bf16* __restrict__ norm, float eps, Layout layout, int rows, bf16* __restrict__ out) {
   __shared__ float partial[k_threads / 32];
   const int pixel = int(blockIdx.x), y = pixel / cols, x = pixel % cols;
-  const float* a = acc + (std::size_t(y) * pitch + x) * channels;
+  const std::size_t cell = (std::size_t(y) * pitch + x) * channels;
   constexpr int k_max = 12;
   float v[k_max];
   float sum = 0.f;
 #pragma unroll
   for (int j = 0; j < k_max; ++j) {
     const int ch = int(threadIdx.x) + j * k_threads;
-    v[j] = ch < channels ? round_bf16(a[ch] + __bfloat162float(bias[ch])) : 0.f;
+    float sum_in = 0.f;
+    if (ch < channels) {
+      sum_in = acc ? acc[cell + ch] : __bfloat162float(product[cell + ch]);
+    }
+    v[j] = ch < channels ? round_bf16(sum_in + __bfloat162float(bias[ch])) : 0.f;
     sum += v[j] * v[j];
   }
   sum = h3::kernels::block_reduce<k_threads>(sum, partial, h3::kernels::ReduceSum{});
@@ -274,8 +364,43 @@ void conv_finish(const float* acc, int rows, int cols, int pitch, int channels, 
     throw std::invalid_argument("recavsr conv_finish: bad geometry");
   if (layout == Layout::stride2_phases && (rows % 2 || cols % 2))
     throw std::invalid_argument("recavsr conv_finish: stride-2 phases need an even grid");
-  conv_finish_kernel<<<unsigned(rows * cols), k_threads, 0, stream>>>(acc, cols, pitch, channels, bias, norm, eps, layout,
-                                                                      rows, out);
+  conv_finish_kernel<<<unsigned(rows * cols), k_threads, 0, stream>>>(acc, nullptr, cols, pitch, channels, bias, norm, eps,
+                                                                      layout, rows, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void conv_finish_bf16(const bf16* product, int rows, int cols, int pitch, int channels, const bf16* bias,
+                      const bf16* norm, float eps, Layout layout, bf16* out, cudaStream_t stream) {
+  if (channels > 12 * k_threads || rows <= 0 || cols <= 0 || pitch < cols)
+    throw std::invalid_argument("recavsr conv_finish: bad geometry");
+  if (layout == Layout::stride2_phases && (rows % 2 || cols % 2))
+    throw std::invalid_argument("recavsr conv_finish: stride-2 phases need an even grid");
+  conv_finish_kernel<<<unsigned(rows * cols), k_threads, 0, stream>>>(nullptr, product, cols, pitch, channels, bias, norm,
+                                                                      eps, layout, rows, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void quantize_taps(const bf16* const* taps, int count, int channels, int rows, std::int8_t* codes, float* scale,
+                   cudaStream_t stream) {
+  if (channels % 16 != 0 || count < 1 || count > 36 || rows <= 0)
+    throw std::invalid_argument("recavsr quantize_taps: bad geometry");
+  TapLoad load{};
+  for (int i = 0; i < count; ++i) load.at[i] = taps[i];
+  load.channels = channels;
+  quantize_rotated_kernel<<<unsigned(rows), k_quant_warps * 32, 0, stream>>>(load, count * channels, codes, scale);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void quantize_rows(const float* w, int rows, int cols, std::int8_t* codes, float* scale, cudaStream_t stream) {
+  if (cols % k_group != 0 || rows <= 0) throw std::invalid_argument("recavsr quantize_rows: bad geometry");
+  quantize_rotated_kernel<<<unsigned(rows), k_quant_warps * 32, 0, stream>>>(RowLoad{w, cols}, cols, codes, scale);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void taps_rows(const bf16* taps, int first, int count, int out_channels, int in_channels, float* dst,
+               cudaStream_t stream) {
+  const std::int64_t n = std::int64_t(out_channels) * count * in_channels;
+  taps_rows_kernel<<<blocks_for(n, k_threads), k_threads, 0, stream>>>(taps, first, count, out_channels, in_channels, dst, n);
   CUDA_CHECK(cudaGetLastError());
 }
 
