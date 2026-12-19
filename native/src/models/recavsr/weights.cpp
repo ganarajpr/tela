@@ -6,7 +6,9 @@
 #include "models/recavsr/config.h"
 #include "models/recavsr/kernels/stem.h"
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <optional>
 #include <cstdint>
 #include <stdexcept>
@@ -198,13 +200,18 @@ void repack_convs(const Plan& plan, const Safetensors& file, const Arena& arena,
   }
 }
 
+// conv2's oldest 3 time-frames (27 of 36 taps) run as one int8 product; the newest frame stays bf16, since with all 36
+// the 8-bit SiLU activations of the newest frame cost 0.6 dB on the last latent block.
+constexpr int conv2_int8_taps = 27;
+
 // int8 conv weights quantized from the repacked bf16 taps.
-void quantize_conv(Conv& conv, Arena& arena, std::size_t& offset, Arena& values, cudaStream_t stream) {
-  const int cols = lq_taps * conv.in;
+void quantize_conv(Conv& conv, int taps, Arena& arena, std::size_t& offset, Arena& values, cudaStream_t stream) {
+  const int cols = taps * conv.in;
+  conv.q_taps = taps;
   conv.q = weight_at(arena.at(offset), linear::Format::int8, conv.out, cols, nullptr);
   offset = round_up(offset + linear::weight_bytes(linear::Format::int8, conv.out, cols), 256);
   auto* rows = reinterpret_cast<float*>(values.at(0));
-  kernels::taps_rows(conv.taps, 0, lq_taps, conv.out, conv.in, rows, stream);
+  kernels::taps_rows(conv.taps, 0, taps, conv.out, conv.in, rows, stream);
   kernels::quantize_rows(rows, conv.out, cols, static_cast<std::int8_t*>(conv.q.codes), conv.q.scale, stream);
   gpu::sync_setup(stream);
   conv.quantized = true;
@@ -255,11 +262,16 @@ Weights Weights::load(const Safetensors& file, std::span<const int> layers, line
             .head = plan.linear(w.arena, "proj_out", latent_channels * 4, hidden),
             .head_table = plan.at(w.arena, "scale_shift_table")};
   if (format == linear::Format::int8) {
-    w.conv_arena.resize(round_up(linear::weight_bytes(linear::Format::int8, w.stem.conv1.out, lq_taps * w.stem.conv1.in), 256));
+    const char* env = std::getenv("TELA_RECAVSR_CONV2_INT8_TAPS");
+    const int c2 = env ? std::atoi(env) : conv2_int8_taps;
+    w.conv_arena.resize(round_up(linear::weight_bytes(linear::Format::int8, w.stem.conv1.out, lq_taps * w.stem.conv1.in), 256) +
+                        (c2 ? round_up(linear::weight_bytes(linear::Format::int8, w.stem.conv2.out, c2 * w.stem.conv2.in), 256) : 0));
     Arena values;
-    values.resize(std::size_t(w.stem.conv1.out) * lq_taps * w.stem.conv1.in * sizeof(float));
+    values.resize(std::max(std::size_t(w.stem.conv1.out) * lq_taps * w.stem.conv1.in,
+                           std::size_t(w.stem.conv2.out) * c2 * w.stem.conv2.in) * sizeof(float));
     std::size_t offset = 0;
-    quantize_conv(w.stem.conv1, w.conv_arena, offset, values, stream);
+    quantize_conv(w.stem.conv1, lq_taps, w.conv_arena, offset, values, stream);
+    if (c2) quantize_conv(w.stem.conv2, c2, w.conv_arena, offset, values, stream);
   }
   w.embedder = {.time_in = plan.linear(w.arena, "condition_embedder.time_embedder.linear_1", hidden, freq_dim),
                 .time_out = plan.linear(w.arena, "condition_embedder.time_embedder.linear_2", hidden, hidden),

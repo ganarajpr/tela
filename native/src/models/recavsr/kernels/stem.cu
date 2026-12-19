@@ -160,7 +160,7 @@ conv_finish_kernel(const float* __restrict__ acc, const bf16* __restrict__ produ
     const int ch = int(threadIdx.x) + j * k_threads;
     float sum_in = 0.f;
     if (ch < channels) {
-      sum_in = acc ? acc[cell + ch] : __bfloat162float(product[cell + ch]);
+      sum_in = (acc ? acc[cell + ch] : 0.f) + (product ? __bfloat162float(product[cell + ch]) : 0.f);
     }
     v[j] = ch < channels ? round_bf16(sum_in + __bfloat162float(bias[ch])) : 0.f;
     sum += v[j] * v[j];
@@ -377,6 +377,13 @@ void conv_finish_bf16(const bf16* product, int rows, int cols, int pitch, int ch
     throw std::invalid_argument("recavsr conv_finish: stride-2 phases need an even grid");
   conv_finish_kernel<<<unsigned(rows * cols), k_threads, 0, stream>>>(nullptr, product, cols, pitch, channels, bias, norm,
                                                                       eps, layout, rows, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void conv_finish_mixed(const float* acc, const bf16* product, int rows, int cols, int pitch, int channels, const bf16* bias,
+                       const bf16* norm, float eps, Layout layout, bf16* out, cudaStream_t stream) {
+  conv_finish_kernel<<<unsigned(rows * cols), k_threads, 0, stream>>>(acc, product, cols, pitch, channels, bias, norm, eps,
+                                                                      layout, rows, out);
   CUDA_CHECK(cudaGetLastError());
 }
 

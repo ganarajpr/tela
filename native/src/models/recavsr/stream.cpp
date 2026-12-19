@@ -97,6 +97,8 @@ void run_conv1(const Stem& stem, LqState& s, int endpoint, cudaStream_t stream) 
 void run_conv2(const Stem& stem, LqState& s, int endpoint, bf16* tokens, cudaStream_t stream) {
   const Grid g = conv2_grid(s);
   const std::size_t phase = std::size_t(g.cells) * stem.conv2.in;
+  const int q = stem.conv2.q_taps;
+  const bf16* taps[lq_taps];
   for (int dt = 0; dt < lq_taps_t; ++dt) {
     const bf16* frame = s.mid[std::size_t(std::max(endpoint - 3 + dt, 0) % 4)];
     for (int ky = 0; ky < 3; ++ky)
@@ -104,8 +106,19 @@ void run_conv2(const Stem& stem, LqState& s, int endpoint, bf16* tokens, cudaStr
         const int tap = dt * 9 + ky * 3 + kx;
         const int p = (ky != 1) * 2 + (kx != 1);
         const std::size_t offset = std::size_t((ky != 0) * g.pitch + (kx != 0)) * stem.conv2.in;
-        tap_gemm(stem.conv2, tap, frame + p * phase + offset, g.rows * g.pitch, s.acc, tap == 0, s.workspace, stream);
+        taps[tap] = frame + p * phase + offset;
       }
+  }
+  if (q) {
+    kernels::quantize_taps(taps, q, stem.conv2.in, g.rows * g.pitch, s.q_conv2.codes, s.q_conv2.scale, stream);
+    linear::int8::multiply(s.q_conv2.view(), stem.conv2.q, s.product, stream);
+  }
+  for (int tap = q; tap < lq_taps; ++tap)
+    tap_gemm(stem.conv2, tap, taps[tap], g.rows * g.pitch, s.acc, tap == q, s.workspace, stream);
+  if (q) {
+    kernels::conv_finish_mixed(q < lq_taps ? s.acc : nullptr, s.product, g.rows, g.cols, g.pitch, stem.conv2.out,
+                               stem.conv2.bias, stem.conv2.norm, eps, kernels::Layout::tokens, tokens, stream);
+    return;
   }
   kernels::conv_finish(s.acc, g.rows, g.cols, g.pitch, stem.conv2.out, stem.conv2.bias, stem.conv2.norm, eps,
                        kernels::Layout::tokens, tokens, stream);
@@ -157,13 +170,16 @@ Session Session::create(const Weights& weights, std::span<const bf16> prompt, in
                                                   std::size_t(g2.rows) * g2.pitch * lq_hidden2) * sizeof(float), 256);
   const bool quantized = weights.stem.conv1.quantized;
   const std::size_t q_bytes = quantized ? linear::int8::coded_bytes(linear::Input::plain, g1.rows * g1.pitch, lq_taps * lq_unshuffled) : 0;
+  const int c2 = weights.stem.conv2.q_taps;
+  const std::size_t q2_bytes = c2 ? linear::int8::coded_bytes(linear::Input::plain, g2.rows * g2.pitch, c2 * lq_hidden1) : 0;
   const std::size_t product_bytes = quantized ? round_up(std::size_t(g1.rows) * g1.pitch * lq_hidden1 * sizeof(bf16), 256) : 0;
-  s.lq.arena.resize(4 * rgb_bytes + 4 * mid_bytes + acc_bytes + k_workspace + q_bytes + product_bytes);
+  s.lq.arena.resize(4 * rgb_bytes + 4 * mid_bytes + acc_bytes + k_workspace + q_bytes + q2_bytes + product_bytes);
   std::size_t at = 0;
   for (auto& p : s.lq.rgb) p = reinterpret_cast<bf16*>(s.lq.arena.at(std::exchange(at, at + rgb_bytes)));
   for (auto& p : s.lq.mid) p = reinterpret_cast<bf16*>(s.lq.arena.at(std::exchange(at, at + mid_bytes)));
   if (quantized) {
     s.lq.q_conv1 = linear::int8::coded_at(s.lq.arena.at(std::exchange(at, at + q_bytes)), g1.rows * g1.pitch, lq_taps * lq_unshuffled);
+    if (c2) s.lq.q_conv2 = linear::int8::coded_at(s.lq.arena.at(std::exchange(at, at + q2_bytes)), g2.rows * g2.pitch, c2 * lq_hidden1);
     s.lq.product = reinterpret_cast<bf16*>(s.lq.arena.at(std::exchange(at, at + product_bytes)));
   }
   s.lq.acc = reinterpret_cast<float*>(s.lq.arena.at(std::exchange(at, at + acc_bytes)));
