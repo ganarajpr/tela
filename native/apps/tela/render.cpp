@@ -1,4 +1,5 @@
 #include "cli.h"
+#include "vsr.h"
 #include "core/fetch.h"
 #include "core/log.h"
 #include "core/safetensors.h"
@@ -33,6 +34,9 @@ struct RenderCli {
   RefBundle refs;
   std::vector<fs::path> batch_guides;
   fs::path output, save_latent, save_audio_pcm;
+  std::string vsr;
+  int vsr_scale = 3;
+  bool fps48 = false, hdr = false;
   std::string request, name, shots, from;
   bool has_prompt = false;
   bool has_name = false;
@@ -301,6 +305,20 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     } else if (norm == "metadata") {
       try { cli.metadata = parse_metadata_mode(cur.need(key, eq)); }
       catch (const std::exception& e) { usage(e.what()); }
+    } else if (norm == "vsr") {
+      const std::string v = ascii_lower(cur.need(key, eq));
+      if (v == "off" || v == "none") cli.vsr.clear();
+      else if (v.starts_with("recavsr")) {
+        cli.vsr = "recavsr";
+        if (v.size() > 7) {
+          if (v[7] != ':') usage("--vsr is off or recavsr[:<scale>]");
+          cli.vsr_scale = parse_flag_int<int>(key, v.substr(8));
+        }
+      } else usage("--vsr is off or recavsr[:<scale>]");
+    } else if (norm == "fps48") {
+      cli.fps48 = eq ? parse::toggle(key, *eq) : true;
+    } else if (norm == "hdr") {
+      cli.hdr = eq ? parse::toggle(key, *eq) : true;
     } else if (norm == "dry-run" || norm == "explain") {
       cli.dry_run = eq ? parse::toggle(key, *eq) : true;
     } else if (norm == "offline") {
@@ -1121,6 +1139,16 @@ void run_shots(const RenderCli& cli) {
 
 namespace render {
 
+void run_vsr(const RenderCli& cli) {
+  const std::string ext = parse::ascii_lower(cli.output.extension().string());
+  if (cli.output.empty() || ext != ".mp4") usage("--vsr needs an explicit -o <file>.mp4 to upscale");
+  const fs::path out = fs::path(cli.output).replace_filename(cli.output.stem().string() + "_4k.mp4");
+  std::vector<std::string> args = {"--in", cli.output.string(), "-o", out.string(), "--scale", std::to_string(cli.vsr_scale)};
+  if (cli.fps48) args.push_back("--fps48");
+  if (cli.hdr) args.push_back("--hdr");
+  vsr::run(args);
+}
+
 int run(const std::vector<std::string>& args) {
   if (!args.empty() && (args[0] == "--help" || args[0] == "-h")) {
     std::printf("sfumato tela %s (abi v%u)\n%s\n", TELA_VERSION, tela_abi_version(), usage_text().c_str());
@@ -1131,9 +1159,13 @@ int run(const std::vector<std::string>& args) {
     run_dry_run(cli);
     return 0;
   }
+  if (!cli.vsr.empty() && (cli.output.empty() || !cli.request.empty()))
+    usage("--vsr needs an explicit -o <file>.mp4 (and no --request)");
+  if ((cli.fps48 || cli.hdr) && cli.vsr.empty()) usage("--fps48 / --hdr apply to the --vsr pass: add --vsr recavsr");
   if (!cli.request.empty()) run_request(cli);
   else if (!cli.shots.empty()) run_shots(cli);
   else run_clips(cli);
+  if (!cli.vsr.empty()) run_vsr(cli);
   return 0;
 }
 
