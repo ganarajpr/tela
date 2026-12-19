@@ -134,6 +134,15 @@ int run(const std::vector<std::string>& args) {
   std::size_t host_bytes = 0;
   std::future<void> pending;
   int written = 0;
+  using clock = std::chrono::steady_clock;
+  const auto since = [](clock::time_point t) { return std::chrono::duration<double>(clock::now() - t).count(); };
+  clock::time_point loaded, first_done;
+  std::size_t peak_used = 0;  // device-wide, sampled after each block
+  const auto sample_vram = [&] {
+    std::size_t free = 0, total = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free, &total));
+    peak_used = std::max(peak_used, total - free);
+  };
 
   const auto ready = [&](const recavsr::Geometry& g, cudaStream_t stream) {
     geometry = g;
@@ -161,6 +170,8 @@ int run(const std::vector<std::string>& args) {
       for (auto& h : host) h = static_cast<std::byte*>(os::alloc_host(host_bytes));
       rgb_dev.resize(host_bytes);
     }
+    sample_vram();
+    loaded = clock::now();
     std::fprintf(stderr, "[tela] vsr %s %dx%d -> %dx%d, %d frames at %.3g fps\n", cli.input.string().c_str(),
                  g.out_w / cli.scale, g.out_h / cli.scale, g.out_w, g.out_h, g.frames, g.fps);
   };
@@ -197,12 +208,15 @@ int run(const std::vector<std::string>& args) {
       pending = std::async(std::launch::async, [&sink = *sdr, buf, bytes] { sink.write(buf, bytes); });
     }
     written += 1;
+    sample_vram();
+    if (written == 1) first_done = clock::now();
     std::fprintf(stderr, "[tela] vsr frames %d/%d\n", chunk.first_frame + take, geometry.frames);
   };
 
   recavsr::upscale({.input = cli.input, .models = models, .scale = cli.scale, .seed = cli.seed, .format = cli.format,
                     .max_frames = cli.frames},
                    ready, on_block);
+  const auto blocks_done = clock::now();
   if (pending.valid()) pending.get();
   if (sdr) sdr->close();
 #ifdef H3_RTX_FINISH
@@ -214,7 +228,14 @@ int run(const std::vector<std::string>& args) {
 #endif
   for (auto* h : host)
     if (h) os::free_host(h, host_bytes);
-  const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  const double seconds = since(started);
+  const auto span = [](clock::time_point a, clock::time_point b) { return std::chrono::duration<double>(b - a).count(); };
+  std::fprintf(stderr,
+               "[tela] vsr stages load_s=%.2f first_block_s=%.2f body_blocks_s=%.2f (%d blocks, %.0f ms each) "
+               "drain_s=%.2f peak_vram_gb=%.2f\n",
+               span(started, loaded), span(loaded, first_done), span(first_done, blocks_done), written - 1,
+               written > 1 ? 1000.0 * span(first_done, blocks_done) / (written - 1) : 0.0, since(blocks_done),
+               double(peak_used) / (1u << 30));
   std::fprintf(stderr, "[tela] saved %s (%d frames, %.1f s)\n", cli.output.string().c_str(), geometry.frames, seconds);
   return 0;
 }
