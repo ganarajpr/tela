@@ -17,6 +17,7 @@ endif()
 
 project(h3 LANGUAGES CXX CUDA)
 
+option(H3_RTX_FINISH "Build the NVIDIA RTX finish stage (frame generation, TrueHDR, NVENC); Windows only" ${WIN32})
 option(H3_TESTS "Build the tests" ON)
 option(H3_WARNINGS_AS_ERRORS "Treat compiler warnings as errors on h3 targets" OFF)
 
@@ -271,6 +272,36 @@ add_library(h3_audio_vae STATIC
 target_link_libraries(h3_audio_vae PUBLIC h3_common)
 h3_apply_warnings(h3_audio_vae)
 
+add_library(h3_recavsr STATIC
+  src/models/recavsr/weights.cpp
+  src/models/recavsr/cache.cpp
+  src/models/recavsr/conditioning.cpp
+  src/models/recavsr/dit.cpp
+  src/models/recavsr/stream.cpp
+  src/models/recavsr/upscale.cpp
+  src/models/recavsr/decoder.cpp
+  src/models/recavsr/kernels/attention.cu
+  src/models/recavsr/kernels/stem.cu
+  src/models/recavsr/kernels/decoder.cu
+  src/models/recavsr/kernels/decoder_attention.cu
+)
+target_link_libraries(h3_recavsr PUBLIC h3_common h3_engine_util)
+h3_apply_warnings(h3_recavsr)
+
+if(H3_RTX_FINISH AND WIN32)
+  add_library(h3_recavsr_finish STATIC
+    src/models/recavsr/finish/finish.cpp
+    src/models/recavsr/finish/finish_c.cpp
+    src/models/recavsr/finish/hdr10.cpp
+    src/models/recavsr/finish/nvenc.cpp
+    src/models/recavsr/finish/vfx.cpp
+    src/models/recavsr/finish/kernels.cu
+  )
+  target_link_libraries(h3_recavsr_finish PUBLIC h3_common)
+  target_include_directories(h3_recavsr_finish SYSTEM PRIVATE third_party)
+  h3_apply_warnings(h3_recavsr_finish)
+endif()
+
 add_library(h3_qwen3vl STATIC
   src/models/qwen3vl/qwen3vl.cpp
   src/models/qwen3vl/qwen3vl_weights.cpp
@@ -397,13 +428,18 @@ add_executable(h3-cli
   apps/tela/render.cpp
   apps/tela/quantize.cpp
   apps/tela/refmod.cpp
+  apps/tela/vsr.cpp
   ${_h3_serve_sources}
   apps/tela/preview.cpp
 )
 set_target_properties(h3-cli PROPERTIES OUTPUT_NAME tela)
 target_include_directories(h3-cli PRIVATE apps/tela)
 target_include_directories(h3-cli SYSTEM PRIVATE third_party)
-target_link_libraries(h3-cli PRIVATE httplib::httplib)
+target_link_libraries(h3-cli PRIVATE httplib::httplib h3_recavsr)
+if(TARGET h3_recavsr_finish)
+  target_link_libraries(h3-cli PRIVATE h3_recavsr_finish)
+  target_compile_definitions(h3-cli PRIVATE H3_RTX_FINISH=1)
+endif()
 
 add_executable(h3-validate apps/validate/main.cpp)
 set(_h3_apps h3-cli h3-validate)
@@ -613,6 +649,13 @@ if(H3_TESTS)
   h3_add_test(l1 kernels_norm_golden tests/l1/kernels_norm_golden.cpp h3_kernels)
   h3_add_test(l0 lora_lokr_fold tests/l1/lora_lokr_fold.cu h3_lora)
   h3_add_test(l1 model_block tests/l1/model_block.cpp h3_dit h3_engine)
+  h3_add_test(l1 model_recavsr_block tests/l1/model_recavsr_block.cpp h3_recavsr)
+  h3_add_test(l1 model_recavsr_decoder tests/l1/model_recavsr_decoder.cpp h3_recavsr)
+  h3_add_test(l1 model_recavsr_stack tests/l1/model_recavsr_stack.cpp h3_recavsr)
+  h3_add_test(l1 model_recavsr_latents tests/l1/model_recavsr_latents.cpp h3_recavsr)
+  if(TARGET h3_recavsr_finish)
+    h3_add_test(l1 recavsr_finish tests/l1/recavsr_finish.cpp h3_recavsr_finish)
+  endif()
   h3_add_test(l1 model_load tests/l1/model_load.cpp h3_dit)
   h3_add_test(l1 model_lora_fold tests/l1/model_lora_fold.cu h3_dit)
   h3_add_test(l1 model_reuse tests/l1/model_reuse.cpp h3_dit h3_engine)

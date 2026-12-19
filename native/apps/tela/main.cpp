@@ -2,6 +2,7 @@
 #include "doctor.h"
 #include "h3/engine.h"
 #include "preview.h"
+#include "vsr.h"
 
 #include <cstdio>
 #include <stdexcept>
@@ -16,7 +17,7 @@ namespace h3::cli {
 int main(int argc, char** argv) {
   h3::cli::install_cli_signal_handlers();
   try {
-    if (argc < 2) h3::cli::usage("the command is `render`, `refmod`, `serve`, `doctor`, or `quantize`");
+    if (argc < 2) h3::cli::usage("the command is `render`, `refmod`, `serve`, `doctor`, `quantize`, or `vsr`");
     const std::string cmd(argv[1]);
     if (cmd == "--version" || cmd == "-V" || cmd == "version") {
       std::printf("sfumato tela %s (abi v%u)\n", H3_VERSION, h3_abi_version());
@@ -32,7 +33,8 @@ int main(int argc, char** argv) {
     if (cmd == "serve") return h3::cli::http::run(rest);
     if (cmd == "doctor") return h3::cli::doctor::run(rest);
     if (cmd == "quantize") return h3::cli::quantize::run(rest);
-    h3::cli::usage("the command is `render`, `refmod`, `serve`, `doctor`, or `quantize`");
+    if (cmd == "vsr") return h3::cli::vsr::run(rest);
+    h3::cli::usage("the command is `render`, `refmod`, `serve`, `doctor`, `quantize`, or `vsr`");
   } catch (const std::exception& error) {
     std::fprintf(stderr, "tela: %s\n", error.what());
     return 1;
