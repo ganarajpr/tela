@@ -198,6 +198,18 @@ void repack_convs(const Plan& plan, const Safetensors& file, const Arena& arena,
   }
 }
 
+// int8 conv weights quantized from the repacked bf16 taps.
+void quantize_conv(Conv& conv, Arena& arena, std::size_t& offset, Arena& values, cudaStream_t stream) {
+  const int cols = lq_taps * conv.in;
+  conv.q = weight_at(arena.at(offset), linear::Format::int8, conv.out, cols, nullptr);
+  offset = round_up(offset + linear::weight_bytes(linear::Format::int8, conv.out, cols), 256);
+  auto* rows = reinterpret_cast<float*>(values.at(0));
+  kernels::taps_rows(conv.taps, 0, lq_taps, conv.out, conv.in, rows, stream);
+  kernels::quantize_rows(rows, conv.out, cols, static_cast<std::int8_t*>(conv.q.codes), conv.q.scale, stream);
+  gpu::sync_setup(stream);
+  conv.quantized = true;
+}
+
 }
 
 Weights Weights::load(const Safetensors& file, std::span<const int> layers, linear::Format format,
@@ -242,6 +254,13 @@ Weights Weights::load(const Safetensors& file, std::span<const int> layers, line
             .lq_out = plan.linear(w.arena, "lq_proj.out_proj", hidden, hidden),
             .head = plan.linear(w.arena, "proj_out", latent_channels * 4, hidden),
             .head_table = plan.at(w.arena, "scale_shift_table")};
+  if (format == linear::Format::int8) {
+    w.conv_arena.resize(round_up(linear::weight_bytes(linear::Format::int8, w.stem.conv1.out, lq_taps * w.stem.conv1.in), 256));
+    Arena values;
+    values.resize(std::size_t(w.stem.conv1.out) * lq_taps * w.stem.conv1.in * sizeof(float));
+    std::size_t offset = 0;
+    quantize_conv(w.stem.conv1, w.conv_arena, offset, values, stream);
+  }
   w.embedder = {.time_in = plan.linear(w.arena, "condition_embedder.time_embedder.linear_1", hidden, freq_dim),
                 .time_out = plan.linear(w.arena, "condition_embedder.time_embedder.linear_2", hidden, hidden),
                 .time_proj = plan.linear(w.arena, "condition_embedder.time_proj", modulations * hidden, hidden),

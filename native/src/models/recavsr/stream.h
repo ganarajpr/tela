@@ -23,6 +23,10 @@ struct LqState {
   std::array<__nv_bfloat16*, 4> rgb{}, mid{};
   float* acc = nullptr;
   void* workspace = nullptr;
+  // int8 mode (conv1 only): each output's whole 4x3x3 im2col quantized (one row per padded grid cell); the product lands in
+  // `product`.
+  linear::int8::CodedBuf q_conv1{};
+  __nv_bfloat16* product = nullptr;
   Arena arena;
 };
 

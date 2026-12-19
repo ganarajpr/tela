@@ -20,36 +20,45 @@ constexpr int k_threads = 256;
 constexpr int k_pairs = k_head_dim / 2;
 constexpr float k_score_scale = float(0.08838834764831845 * 1.4426950408889634);
 
+// One thread per 4 pairs: a 16-byte load and store of 8 bf16 of one head row.
+constexpr int k_pairs_per_thread = 4;
+constexpr int k_rope_vectors = k_pairs / k_pairs_per_thread;
+
 __global__ void __launch_bounds__(k_threads)
-rope_kernel(const bf16* __restrict__ x, bf16* __restrict__ out, int heads, Frames frames, Rotate rotate,
-            Rotary rotary, std::int64_t total) {
+rope_kernel(const bf16* __restrict__ x, bf16* __restrict__ out, int heads, const __grid_constant__ Frames frames,
+            Rotate rotate, Rotary rotary, std::int64_t total) {
   const std::int64_t i = std::int64_t(blockIdx.x) * k_threads + threadIdx.x;
   if (i >= total) return;
-  const int pair = int(i % k_pairs);
-  const std::int64_t head_row = i / k_pairs;
+  const int vec = int(i % k_rope_vectors);
+  const std::int64_t head_row = i / k_rope_vectors;
   const int row = int(head_row / heads);
-  const int d = 2 * pair;
-  const std::size_t at = std::size_t(head_row) * k_head_dim + d;
-  const float e = __bfloat162float(x[at]), o = __bfloat162float(x[at + 1]);
-  float c = 1.f, s = 0.f;
-  bool turn = false;
-  if (d < rotary.temporal_dim) {
-    if (rotate != Rotate::spatial) {
-      const int at_t = frames.position[row / rotary.span] * (rotary.temporal_dim / 2) + pair;
-      c = rotary.temporal_cos[at_t];
-      s = rotary.temporal_sin[at_t];
+  const std::size_t base = std::size_t(head_row) * k_head_dim + 2 * k_pairs_per_thread * vec;
+  uint4 raw = *reinterpret_cast<const uint4*>(x + base);
+  auto* pair = reinterpret_cast<__nv_bfloat162*>(&raw);
+  const int frame_at = frames.position[row / rotary.span] * (rotary.temporal_dim / 2);
+  const std::size_t spatial_at = std::size_t(row % rotary.span) * k_head_dim;
+#pragma unroll
+  for (int j = 0; j < k_pairs_per_thread; ++j) {
+    const int d = 2 * (k_pairs_per_thread * vec + j);
+    float c = 1.f, s = 0.f;
+    bool turn = false;
+    if (d < rotary.temporal_dim) {
+      if (rotate != Rotate::spatial) {
+        c = rotary.temporal_cos[frame_at + d / 2];
+        s = rotary.temporal_sin[frame_at + d / 2];
+        turn = true;
+      }
+    } else if (rotate != Rotate::temporal) {
+      c = rotary.spatial_cos[spatial_at + d];
+      s = rotary.spatial_sin[spatial_at + d];
       turn = true;
     }
-  } else if (rotate != Rotate::temporal) {
-    const std::size_t at_s = std::size_t(row % rotary.span) * k_head_dim + d;
-    c = rotary.spatial_cos[at_s];
-    s = rotary.spatial_sin[at_s];
-    turn = true;
+    if (!turn) continue;
+    const float2 v = __bfloat1622float2(pair[j]);
+    pair[j] = __floats2bfloat162_rn(__fsub_rn(__fmul_rn(v.x, c), __fmul_rn(v.y, s)),
+                                    __fadd_rn(__fmul_rn(v.x, s), __fmul_rn(v.y, c)));
   }
-  const float ne = turn ? __fsub_rn(__fmul_rn(e, c), __fmul_rn(o, s)) : e;
-  const float no = turn ? __fadd_rn(__fmul_rn(e, s), __fmul_rn(o, c)) : o;
-  out[at] = __float2bfloat16_rn(ne);
-  out[at + 1] = __float2bfloat16_rn(no);
+  *reinterpret_cast<uint4*>(out + base) = raw;
 }
 
 // Tensor-core attention, flash-attention style: a CTA of 4 warps owns 64 queries of one head (an 8x8 token tile
@@ -133,10 +142,11 @@ struct WindowSource {
   }
   __device__ const bf16* keys(int plane) const { return planes.key[plane]; }
   __device__ const bf16* values(int plane) const { return planes.value[plane]; }
-  __device__ bool visible(const TileGeometry& g, int query, int2 key) const {
+  // Query -> the key rows [x, y) and columns [z, w) its window covers.
+  __device__ int4 bounds(const TileGeometry& g, int query) const {
     const int y = min(g.y0 + query / k_tile_side, window.height - 1), x = min(g.x0 + query % k_tile_side, window.width - 1);
     const int top = top_of(y), left = left_of(x);
-    return key.x >= top && key.x < top + window.rows && key.y >= left && key.y < left + window.cols;
+    return make_int4(top, top + window.rows, left, left + window.cols);
   }
 };
 
@@ -163,7 +173,7 @@ struct DenseSource {
   }
   __device__ const bf16* keys(int) const { return key; }
   __device__ const bf16* values(int) const { return value; }
-  __device__ bool visible(const TileGeometry&, int, int2 key) const { return key.x >= 0; }
+  __device__ int4 bounds(const TileGeometry&, int) const { return make_int4(0, 0x7fffffff, 0, 0x7fffffff); }
 };
 
 // Issue the cp.async loads of chunk j's K or V rows (zero-filled padding); the K pass also records key positions.
@@ -218,6 +228,7 @@ tile_kernel(const bf16* __restrict__ q, Source src, int heads, bf16* __restrict_
   float o[16][4] = {};
   float m[2] = {k_neg_inf, k_neg_inf}, l[2] = {0.f, 0.f};
   const int q_lo = 16 * warp + gid, q_hi = q_lo + 8;
+  const int4 reach[2] = {src.bounds(g, q_lo), src.bounds(g, q_hi)};
 
   for (int j = 0; j < chunks; ++j) {
     float s[8][4] = {};
@@ -237,7 +248,8 @@ tile_kernel(const bf16* __restrict__ q, Source src, int heads, bf16* __restrict_
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
         const int2 key = positions[nt * 8 + 2 * t4 + (e & 1)];
-        const bool ok = src.visible(g, e < 2 ? q_lo : q_hi, key);
+        const int4 w = reach[e >> 1];
+        const bool ok = key.x >= w.x && key.x < w.y && key.y >= w.z && key.y < w.w;
         s[nt][e] = ok ? s[nt][e] * k_score_scale : k_neg_inf;
         top[e >> 1] = fmaxf(top[e >> 1], s[nt][e]);
       }
@@ -251,6 +263,8 @@ tile_kernel(const bf16* __restrict__ q, Source src, int heads, bf16* __restrict_
       top[h] = fmaxf(top[h], __shfl_xor_sync(0xffffffffu, top[h], 1));
       top[h] = fmaxf(top[h], __shfl_xor_sync(0xffffffffu, top[h], 2));
     }
+    cp_wait<1>();
+    __syncthreads();
     float base[2], correction[2], sum[2] = {0.f, 0.f};
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
@@ -292,7 +306,7 @@ tile_kernel(const bf16* __restrict__ q, Source src, int heads, bf16* __restrict_
     __syncthreads();
     if (j + 1 < chunks) load_chunk(src, g, j + 1, head, heads, false, sv, positions);
     cp_commit();
-    cp_wait<0>();
+    cp_wait<1>();
     __syncthreads();
   }
 
@@ -339,12 +353,14 @@ void rope(const bf16* x, bf16* out, int heads, const Frames& frames, Rotate rota
           cudaStream_t stream) {
   if (heads <= 0 || frames.count <= 0 || frames.count > k_max_planes || rotary.span <= 0)
     throw std::invalid_argument("recavsr rope: bad geometry");
+  require_rows(x, "rope input");
+  require_rows(out, "rope output");
   if (rotate != Rotate::spatial) {
     for (int f = 0; f < frames.count; ++f)
       if (frames.position[f] < 0 || frames.position[f] >= rotary.temporal_window)
         throw std::invalid_argument("recavsr rope: temporal position outside the rolling window");
   }
-  const std::int64_t total = std::int64_t(frames.count) * rotary.span * heads * k_pairs;
+  const std::int64_t total = std::int64_t(frames.count) * rotary.span * heads * k_rope_vectors;
   rope_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(x, out, heads, frames, rotate, rotary, total);
   CUDA_CHECK(cudaGetLastError());
 }
