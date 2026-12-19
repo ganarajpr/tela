@@ -8,7 +8,9 @@
 #include "core/safetensors.h"
 #include "models/recavsr/config.h"
 #include "models/recavsr/decoder.h"
+#ifdef H3_RTX_FINISH
 #include "models/recavsr/finish/finish.h"
+#endif
 #include "models/recavsr/kernels/stem.h"
 #include "models/recavsr/upscale.h"
 
@@ -118,7 +120,11 @@ int run(const std::vector<std::string>& args) {
   std::optional<recavsr::flash::Weights> decoder_weights;
   std::optional<recavsr::flash::Decoder> decoder;
   std::optional<SdrSink> sdr;
-  std::unique_ptr<tela::recavsr::finish::Finish> finish;
+#ifdef H3_RTX_FINISH
+  std::unique_ptr<::recavsr::finish::Finish> finish;
+#else
+  std::unique_ptr<int> finish;
+#endif
   recavsr::Geometry geometry;
   Arena rgb_dev;
   std::vector<std::byte*> host(2, nullptr);
@@ -136,12 +142,17 @@ int run(const std::vector<std::string>& args) {
     const std::size_t frame_bytes = std::size_t(g.out_h) * g.out_w * 3;
     host_bytes = frame_bytes * recavsr::prefix_rgb;
     if (cli.fps48 || cli.hdr) {
-      tela::recavsr::finish::FinishConfig config;
+#ifndef H3_RTX_FINISH
+      throw std::runtime_error("vsr: --fps48/--hdr need the RTX finish stage (a Windows build with H3_RTX_FINISH)");
+#else
+      ::recavsr::finish::FinishConfig config;
+      config.crop_align = ::recavsr::finish::CropAlign::top_left;
       config.out_width = g.out_w, config.out_height = g.out_h;
       config.source_fps = int(std::lround(g.fps));
       config.fps_multiplier = cli.fps48 ? 2 : 1;
       config.hdr = cli.hdr;
-      finish = std::make_unique<tela::recavsr::finish::Finish>(config);
+      finish = std::make_unique<::recavsr::finish::Finish>(config);
+#endif
     } else {
       sdr.emplace(cli, g);
       for (auto& h : host) h = static_cast<std::byte*>(os::alloc_host(host_bytes));
@@ -160,15 +171,18 @@ int run(const std::vector<std::string>& args) {
                                                                             ? 4 * chunk.latent_frames - 3
                                                                             : 4 * chunk.latent_frames});
     const int take = std::min(frames.count, chunk.valid);
+#ifdef H3_RTX_FINISH
     if (finish) {
       const std::size_t frame = std::size_t(frames.height) * frames.width * 3;
       for (int i = 0; i < take; ++i)
         finish->push({.device = frames.data + i * frame,
-                      .layout = tela::recavsr::finish::PixelLayout::rgb_bf16_nhwc,
+                      .layout = ::recavsr::finish::PixelLayout::rgb_bf16_nhwc_signed,
                       .width = frames.width,
                       .height = frames.height,
                       .stream = stream});
-    } else {
+    } else
+#endif
+    {
       auto* dev = reinterpret_cast<unsigned char*>(rgb_dev.at(0));
       recavsr::kernels::to_rgb8(frames.data, take, frames.height, frames.width, geometry.out_h, geometry.out_w, dev,
                                 stream);
@@ -188,7 +202,9 @@ int run(const std::vector<std::string>& args) {
                    ready, on_block);
   if (pending.valid()) pending.get();
   if (sdr) sdr->close();
+#ifdef H3_RTX_FINISH
   if (finish) finish->close(cli.output, cli.input);
+#endif
   for (auto* h : host)
     if (h) os::free_host(h, host_bytes);
   const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();

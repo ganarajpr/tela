@@ -166,3 +166,16 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+--------------------------------------------------------------------------------
+8. NVIDIA Video Codec SDK encode API header (MIT License)
+--------------------------------------------------------------------------------
+Location in source tree: native/third_party/nv-codec-headers/nvEncodeAPI.h
+Upstream: https://github.com/FFmpeg/nv-codec-headers (nvEncodeAPI.h, Video Codec SDK 13.1)
+
+Copyright (c) 2010-2026 NVIDIA Corporation. Licensed under the MIT License; the
+full notice is kept at the top of the header. Only the header is bundled; the
+runtime library (nvEncodeAPI64.dll) ships with the NVIDIA driver and is loaded
+at run time. The NVIDIA Video Effects SDK libraries used by the RTX finish stage
+are NOT bundled or redistributed; they are loaded at run time from the user's
+installation (TELA_VFX_DIR).
