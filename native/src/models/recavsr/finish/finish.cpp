@@ -23,27 +23,11 @@
 
 namespace recavsr::finish {
 
-namespace prof {
-using clk = std::chrono::steady_clock;
-const bool on = !os::env_var("TELA_RTX_PROFILE").empty();
-std::atomic<long long> ingest_ns{0}, fg_ns{0}, hdr_ns{0}, p010_ns{0}, acquire_ns{0}, nvenc_ns{0}, flush_ns{0};
-inline long long now() { return std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now().time_since_epoch()).count(); }
-struct Stage {
-  std::atomic<long long>& sink;
-  long long t0;
-  explicit Stage(std::atomic<long long>& s) : sink(s), t0(on ? now() : 0) {}
-  ~Stage() { if (on) sink += now() - t0; }
-};
-inline void settle() { if (on) cudaDeviceSynchronize(); }  // perf-lint-ok: profiling mode only
-}  // namespace prof
-
-
 namespace {
 
 namespace fs = std::filesystem;
 
 constexpr int k_slot_margin = 4;
-constexpr int k_staged_frames = 6;
 constexpr int k_frame_multiplier = 2;
 constexpr unsigned k_fg_mode_medium = 1;
 
@@ -111,22 +95,11 @@ struct Finish::State {
   std::size_t rgba_pitch;
   std::size_t frame_pitch;
   gpu::Stream stream;
-  gpu::Stream fin_stream;
   gpu::Event ingest_done;
   DeviceMem rgba_a, rgba_b, mid, hdr_in, hdr_out;
   vfx::Image img_a, img_b, img_mid, img_hdr_in, img_hdr_out;
   std::optional<vfx::Effect> framegen, truehdr;
   std::vector<std::unique_ptr<Lane>> lanes;
-  struct Staged {
-    DeviceMem mem;
-    gpu::Event ready, done;
-  };
-  std::vector<Staged> staged;
-  std::vector<int> free_staged;
-  std::deque<int> staged_queue;
-  std::mutex staged_mutex;
-  std::condition_variable staged_cv;
-  std::thread fin_thread;
   std::mutex error_mutex;
   std::exception_ptr error;
   std::atomic<bool> failed{false};
@@ -143,10 +116,6 @@ struct Finish::State {
   int acquire(Lane& lane);
   void release(Lane& lane, const std::vector<std::uint64_t>& tags);
   void emit(const void* rgba_ptr);
-  void run_finisher();
-  void finish_one(const void* rgba_ptr);
-  void dispatch(const void* rgba_ptr);
-  void stop_finisher();
   void generate_between(vfx::Image& prev, vfx::Image& cur);
   void push_job(Lane& lane, Job job);
   void join_lanes();
@@ -158,7 +127,6 @@ Finish::State::State(const FinishConfig& c)
       rgba_pitch(std::size_t(c.out_width) * 4),
       frame_pitch(std::size_t(c.out_width) * (c.hdr ? 2 : 1)),
       stream(make_stream(c.device)),
-      fin_stream(make_stream(c.device)),
       ingest_done(cudaEventDisableTiming),
       rgba_a(rgba_pitch * c.out_height),
       rgba_b(rgba_pitch * c.out_height),
@@ -193,7 +161,7 @@ Finish::State::State(const FinishConfig& c)
   }
   if (c.hdr) {
     truehdr.emplace(vfx::runtime(c.vfx_dir), "TrueHDR");
-    truehdr->set_stream(fin_stream);
+    truehdr->set_stream(stream);
     truehdr->set_u32("Contrast", 100);
     truehdr->set_u32("Saturation", 100);
     truehdr->set_u32("MiddleGray", 50);
@@ -205,7 +173,7 @@ Finish::State::State(const FinishConfig& c)
   }
 
   const nvenc::Params probe{.lookahead = c.lookahead_frames};
-  const int slots = nvenc::in_flight_frames(probe) + k_slot_margin + c.segment_frames;
+  const int slots = nvenc::in_flight_frames(probe) + k_slot_margin;
   const std::size_t slot_bytes = frame_pitch * std::size_t(c.out_height) * 3 / 2;
   for (int i = 0; i < c.encode_lanes; ++i) {
     auto lane = std::make_unique<Lane>();
@@ -215,17 +183,10 @@ Finish::State::State(const FinishConfig& c)
     }
     lanes.push_back(std::move(lane));
   }
-  for (int i = 0; i < k_staged_frames; ++i) {
-    staged.push_back(Staged{DeviceMem(rgba_pitch * c.out_height), gpu::Event(cudaEventDisableTiming), gpu::Event(cudaEventDisableTiming)});
-    free_staged.push_back(i);
-  }
   for (auto& lane : lanes) lane->thread = std::thread([this, l = lane.get()] { run_lane(*l); });
-  fin_thread = std::thread([this] { run_finisher(); });
 }
 
 Finish::State::~State() {
-  failed = true;
-  stop_finisher();
   for (auto& lane : lanes) {
     std::lock_guard lock(lane->mutex);
     lane->stopping = true;
@@ -247,8 +208,6 @@ void Finish::State::fail(std::exception_ptr e) {
     std::lock_guard lock(lane->mutex);
     lane->cv.notify_all();
   }
-  std::lock_guard lock(staged_mutex);
-  staged_cv.notify_all();
 }
 
 int Finish::State::acquire(Lane& lane) {
@@ -293,7 +252,6 @@ void Finish::State::run_lane(Lane& lane) {
     int current = -1;
     const auto close_segment = [&] {
       if (!encoder) return;
-      prof::Stage st(prof::flush_ns);
       encoder->flush();
       release(lane, encoder->take_released());
       encoder.reset();
@@ -323,11 +281,8 @@ void Finish::State::run_lane(Lane& lane) {
       }
       Slot& slot = lane.slots[std::size_t(job.slot)];
       slot.ready.sync();  // perf-lint-ok: encode thread waits for its own frame, not the producer
-      {
-        prof::Stage st(prof::nvenc_ns);
-        encoder->submit(slot.mem.get(), frame_pitch, std::uint64_t(job.slot));
-        release(lane, encoder->take_released());
-      }
+      encoder->submit(slot.mem.get(), frame_pitch, std::uint64_t(job.slot));
+      release(lane, encoder->take_released());
     }
     close_segment();
   } catch (...) {
@@ -337,100 +292,24 @@ void Finish::State::run_lane(Lane& lane) {
 }
 
 void Finish::State::emit(const void* rgba_ptr) {
-  int b;
-  {
-    std::unique_lock lock(staged_mutex);
-    staged_cv.wait(lock, [&] { return !free_staged.empty() || failed.load(); });
-    if (failed) {
-      std::lock_guard guard(error_mutex);
-      std::rethrow_exception(error ? error : std::make_exception_ptr(std::runtime_error("rtx finish: aborted")));
-    }
-    b = free_staged.back();
-    free_staged.pop_back();
+  if (truehdr) {
+    CUDA_CHECK(cudaMemcpyAsync(hdr_in.get(), rgba_ptr, rgba_pitch * std::size_t(cfg.out_height), cudaMemcpyDeviceToDevice, stream));
+    // The first run after new input returns the previous frame's result (and black for the very first); the second returns this one.
+    truehdr->run();
+    truehdr->run();
   }
-  Staged& st = staged[std::size_t(b)];
-  st.done.wait_on(stream);
-  CUDA_CHECK(cudaMemcpyAsync(st.mem.get(), rgba_ptr, rgba_pitch * std::size_t(cfg.out_height), cudaMemcpyDeviceToDevice, stream));
-  st.ready.record(stream);
-  std::lock_guard lock(staged_mutex);
-  staged_queue.push_back(b);
-  staged_cv.notify_all();
-}
-
-void Finish::State::stop_finisher() {
-  {
-    std::lock_guard lock(staged_mutex);
-    staged_queue.push_back(-1);
-    staged_cv.notify_all();
-  }
-  if (fin_thread.joinable()) fin_thread.join();
-}
-
-void Finish::State::run_finisher() {
-  try {
-    CUDA_CHECK(cudaSetDevice(cfg.device));
-    CUDA_CHECK(cudaFree(nullptr));  // perf-lint-ok: forces context creation once on the finisher thread
-    bool primed = false;
-    for (;;) {
-      int b;
-      {
-        std::unique_lock lock(staged_mutex);
-        staged_cv.wait(lock, [&] { return !staged_queue.empty() || failed.load(); });
-        if (failed) return;
-        b = staged_queue.front();
-        staged_queue.pop_front();
-      }
-      if (b < 0) {
-        if (truehdr && cfg.hdr_single_run && primed) {
-          truehdr->run();
-          dispatch(nullptr);
-        }
-        return;
-      }
-      Staged& st = staged[std::size_t(b)];
-      st.ready.wait_on(fin_stream);
-      if (truehdr) {
-        CUDA_CHECK(cudaMemcpyAsync(hdr_in.get(), st.mem.get(), rgba_pitch * std::size_t(cfg.out_height), cudaMemcpyDeviceToDevice, fin_stream));
-        truehdr->sync_stream();
-        {
-          prof::Stage st_h(prof::hdr_ns);
-          truehdr->run();
-          if (!cfg.hdr_single_run) truehdr->run();
-        }
-        if (!cfg.hdr_single_run || primed) dispatch(nullptr);
-        primed = true;
-      } else {
-        dispatch(st.mem.get());
-      }
-      st.done.record(fin_stream);
-      std::lock_guard lock(staged_mutex);
-      free_staged.push_back(b);
-      staged_cv.notify_all();
-    }
-  } catch (...) {
-    fail(std::current_exception());
-  }
-}
-
-void Finish::State::dispatch(const void* rgba_ptr) {
   const int segment = frames_out / cfg.segment_frames;
   Lane& lane = *lanes[std::size_t(segment) % lanes.size()];
-  int slot;
-  {
-    prof::Stage st(prof::acquire_ns);
-    slot = acquire(lane);
-  }
-  prof::Stage st_p010(prof::p010_ns);
+  const int slot = acquire(lane);
   void* frame = lane.slots[std::size_t(slot)].mem.get();
   if (truehdr) {
     launch_pq_to_p010(static_cast<const std::uint32_t*>(hdr_out.get()), rgba_pitch, static_cast<std::uint16_t*>(frame), frame_pitch, cfg.out_width,
-                      cfg.out_height, fin_stream);
+                      cfg.out_height, stream);
   } else {
     launch_rgba8_to_nv12(static_cast<const std::uint8_t*>(rgba_ptr), rgba_pitch, static_cast<std::uint8_t*>(frame), frame_pitch, cfg.out_width,
-                         cfg.out_height, fin_stream);
+                         cfg.out_height, stream);
   }
-  lane.slots[std::size_t(slot)].ready.record(fin_stream);
-  prof::settle();
+  lane.slots[std::size_t(slot)].ready.record(stream);
   push_job(lane, Job{.slot = slot, .segment = segment});
   ++frames_out;
   if (frames_out % cfg.segment_frames == 0) push_job(lane, Job{.segment = segment, .end = true});
@@ -440,11 +319,7 @@ void Finish::State::generate_between(vfx::Image& prev, vfx::Image& cur) {
   framegen->bind("SrcImage0", prev);
   framegen->bind("SrcImage1", cur);
   framegen->set_u32("ShotChange", 0);
-  {
-    prof::Stage st(prof::fg_ns);
-    framegen->run();
-    prof::settle();
-  }
+  framegen->run();
   emit(mid.get());
 }
 
@@ -462,7 +337,6 @@ void Finish::push(const FrameView& f) {
     after_caller.record(f.stream);
     after_caller.wait_on(s.stream);
   }
-  const long long t_ing = prof::on ? prof::now() : 0;
   const bool into_a = s.frames_in % 2 == 0;
   const bool centred = s.cfg.crop_align == CropAlign::center;
   const CropOrigin crop{centred ? (f.width - s.cfg.out_width) / 2 : 0, centred ? (f.height - s.cfg.out_height) / 2 : 0};
@@ -471,7 +345,6 @@ void Finish::push(const FrameView& f) {
                   s.cfg.out_height, s.rgba_pitch, s.stream);
   s.ingest_done.record(s.stream);
   s.ingest_done.sync();  // perf-lint-ok: caller may reuse its buffer once push returns
-  if (prof::on) prof::ingest_ns += prof::now() - t_ing;
 
   vfx::Image& cur = into_a ? s.img_a : s.img_b;
   vfx::Image& prev = into_a ? s.img_b : s.img_a;
@@ -534,16 +407,9 @@ FinishStats Finish::close(const fs::path& mp4, const fs::path& audio_from) {
   TELA_CHECK(s.frames_in > 0, "rtx finish: no frames were pushed");
   if (s.cfg.hold_last_frame && s.framegen) s.emit(s.frames_in % 2 == 1 ? s.rgba_a.get() : s.rgba_b.get());
   s.closed = true;
-  s.stop_finisher();
-  if (s.failed) std::rethrow_exception(s.error);
   s.join_lanes();
   CUDA_CHECK(cudaStreamSynchronize(s.stream));  // perf-lint-ok: end of stream
-  const auto t_mux = prof::now();
   s.mux(mp4, audio_from);
-  if (prof::on)
-    std::fprintf(stderr, "PROFILE ingest %.2f fg %.2f truehdr %.2f p010 %.2f acquire_wait %.2f nvenc_submit %.2f nvenc_flush %.2f mux %.2f (s, summed over %d in / %d out)\n",
-                 prof::ingest_ns / 1e9, prof::fg_ns / 1e9, prof::hdr_ns / 1e9, prof::p010_ns / 1e9, prof::acquire_ns / 1e9, prof::nvenc_ns / 1e9, prof::flush_ns / 1e9,
-                 (prof::now() - t_mux) / 1e9, s.frames_in, s.frames_out);
   return FinishStats{.frames_in = s.frames_in, .frames_out = s.frames_out};
 }
 

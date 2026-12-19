@@ -59,7 +59,6 @@ class Effect {
 
   void set_u32(const char* name, std::uint32_t value);
   void set_stream(cudaStream_t stream);
-  void sync_stream();
   void bind(const char* name, Image& image);
   void load();
   void run();
@@ -68,7 +67,6 @@ class Effect {
   const Runtime* rt_;
   void* handle_ = nullptr;
   std::string selector_;
-  cudaStream_t stream_ = nullptr;
 };
 
 }  // namespace recavsr::finish::vfx

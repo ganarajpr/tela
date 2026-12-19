@@ -14,7 +14,6 @@ typedef struct tela_rtx_finish_config {
   int out_height;
   int source_fps;
   int fps_multiplier;  // 1 or 2
-  int hdr_single_run;  // 1: one TrueHDR run per frame (faster, may repeat a neighbouring frame)
   int hdr;             // 1: TrueHDR + HDR10, 0: SDR BT.709
   int crop_top_left;   // 0: centred crop, 1: crop from the top-left
   int nits;

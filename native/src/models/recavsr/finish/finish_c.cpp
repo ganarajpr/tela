@@ -36,7 +36,7 @@ extern "C" {
 
 tela_rtx_finish_config tela_rtx_finish_default_config(void) {
   const fin::FinishConfig d;
-  return {d.out_width, d.out_height, d.source_fps, d.fps_multiplier, d.hdr_single_run ? 1 : 0, d.hdr ? 1 : 0, d.crop_align == fin::CropAlign::top_left ? 1 : 0, d.nits, d.bitrate_bps, d.max_bitrate_bps, d.gop_frames, d.segment_frames, d.encode_lanes,
+  return {d.out_width, d.out_height, d.source_fps, d.fps_multiplier, d.hdr ? 1 : 0, d.crop_align == fin::CropAlign::top_left ? 1 : 0, d.nits, d.bitrate_bps, d.max_bitrate_bps, d.gop_frames, d.segment_frames, d.encode_lanes,
           d.lookahead_frames, d.hold_last_frame ? 1 : 0, d.light.max_cll_nits, d.light.max_fall_nits, d.device, nullptr, nullptr, nullptr};
 }
 
@@ -48,7 +48,6 @@ int tela_rtx_finish_open(const tela_rtx_finish_config* c, tela_rtx_finish** out,
     cfg.source_fps = c->source_fps;
     cfg.fps_multiplier = c->fps_multiplier;
     cfg.hdr = c->hdr != 0;
-    cfg.hdr_single_run = c->hdr_single_run != 0;
     cfg.crop_align = c->crop_top_left ? fin::CropAlign::top_left : fin::CropAlign::center;
     cfg.nits = c->nits;
     cfg.bitrate_bps = c->bitrate_bps;

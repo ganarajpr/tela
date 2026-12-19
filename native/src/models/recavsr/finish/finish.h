@@ -18,10 +18,7 @@ struct FinishConfig {
   int out_height = 2160;
   int source_fps = 24;
   int fps_multiplier = 2;  // 2: VideoFrameGeneration x2; 1: keep the source rate
-  bool hdr = true;  // true: TrueHDR + HDR10 SEI (10-bit BT.2020 PQ); false: 8-bit BT.709 SDR
-  // One TrueHDR run per frame instead of two. About 8 s faster on a 15 s clip, but a few percent of frames come out
-  // as a neighbouring frame (min PSNR vs the exact path about 29 dB); the exact path is bit-stable.
-  bool hdr_single_run = false;
+  bool hdr = true;         // true: TrueHDR + HDR10 SEI (10-bit BT.2020 PQ); false: 8-bit BT.709 SDR
   CropAlign crop_align = CropAlign::center;
   int nits = 1000;
   std::uint32_t bitrate_bps = 27'000'000;
