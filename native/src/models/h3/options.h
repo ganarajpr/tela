@@ -113,6 +113,17 @@ struct Options : engine::Options {
   std::filesystem::path tone_anchor;
   std::filesystem::path dump_video_h;
   std::filesystem::path dump_teacher;
+  ChainBridgeMode chain_bridge = ChainBridgeMode::off;
+  ChainCondMode chain_cond = ChainCondMode::x0_prev;
+  float chain_cond_blend = 0.30f;
+  ChainAnchorMode chain_anchor_mode = ChainAnchorMode::join;
+  float chain_anchor_mean = 0.0f;
+  float chain_anchor_std = 0.85f;
+  bool chain_id_ref_enabled = false;
+  float chain_id_ref_until_sigma = 0.91f;
+  bool is_chain_calib = true;
+  std::filesystem::path save_chain_tail;
+  std::filesystem::path chain_tail;
   DwdRgbFold dwd_rgb_fold;
   std::filesystem::path first_frame;
   std::filesystem::path last_frame;

@@ -417,7 +417,8 @@ ShotRunStats execute_shots(const RenderSpec& base, const RefBundle& base_refs, s
 
     const int next_ctx = i + 1 < shots.size() ? context_frames[i + 1] : 0;
     const ShotRenderContext ctx{i, shots.size(), std::move(shot_spec), eff_refs, shot_mp4, last_png,
-                                std::move(shot_progress), has_context ? ctx_n : 0, next_ctx, tmp_dir / label};
+                                std::move(shot_progress), has_context ? ctx_n : 0, next_ctx, uses_context,
+                                tmp_dir / label};
     const ShotRenderOutput out = render_shot(ctx);
     emit_agg(static_cast<int>(std::lround(hi_pct)));
 

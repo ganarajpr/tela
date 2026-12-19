@@ -110,6 +110,9 @@ struct RenderState {
   bool stage2_has_guide = false;
   bool stage2_is_pcrg = false;
   std::vector<float> control_latent;
+  const model::ChainTail* prev_chain_tail = nullptr;
+  const model::ChainAnchor* shot0_chain_anchor = nullptr;
+  const engine::RefModBlock* shot0_id_ref = nullptr;
   std::string name = "render";
   double prompt_ms = 0, sheet_ms = 0, guide_ms = 0, sound_ms = 0, keyframe_ms = 0, upscale_ms = 0;
   std::size_t dit_peak_bytes = 0;

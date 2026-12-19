@@ -47,6 +47,7 @@ struct ShotRenderContext {
   std::function<void(int)> on_progress;
   int trim_frames = 0;
   int next_context_frames = 0;
+  bool chain_context = false;
   std::filesystem::path context_stem;
 };
 

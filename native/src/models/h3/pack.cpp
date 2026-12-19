@@ -942,14 +942,32 @@ model::Request pack(const Encoded& e, const tela_inputs& inputs, const PackSetti
   r.layout = std::move(packed.layout);
   r.cond_video = std::move(packed.cond_video);
   r.cond_audio = std::move(packed.cond_audio);
-  if (!packed_kfs.empty() && settings.keyframe_until > 0.f) {
+  std::size_t keep_rm_count = e.refmods.size();
+  int cond_v_rm_tail_rows = 0;
+  float rm_until_sigma = 0.f;
+  while (keep_rm_count > 0) {
+    const RefModBlock& tail_rm = e.refmods[keep_rm_count - 1];
+    if (!(tail_rm.until_sigma > 0.f) || tail_rm.kind == refmod::Kind::audio) break;
+    rm_until_sigma = tail_rm.until_sigma;
+    cond_v_rm_tail_rows += int(p.rm_rows[keep_rm_count - 1].size() / k_row_floats);
+    --keep_rm_count;
+  }
+  const bool drop_kfs = !packed_kfs.empty() && settings.keyframe_until > 0.f;
+  const bool drop_rms = keep_rm_count < e.refmods.size() && rm_until_sigma > 0.f;
+  if (drop_kfs || drop_rms) {
     SequenceSlice no_kf_slice = base_slice;
-    no_kf_slice.keyframes = {};
-    no_kf_slice.audio_keyframes = {};
+    if (drop_kfs) {
+      no_kf_slice.keyframes = {};
+      no_kf_slice.audio_keyframes = {};
+    }
+    if (drop_rms) {
+      no_kf_slice.refmods = std::span<const PackedRefMod>(packed_rms.data(), keep_rm_count);
+    }
     r.layout_no_kf = build_sequence(no_kf_slice, false).layout;
-    r.keyframe_until = settings.keyframe_until;
-    r.cond_video_no_kf_rows = cond_v_kf_rows;
-    r.cond_audio_no_kf_rows = cond_a_kf_rows + audio_keyframe_rows(packed_akfs);
+    r.keyframe_until = drop_kfs ? settings.keyframe_until : rm_until_sigma;
+    r.cond_video_no_kf_rows = drop_kfs ? cond_v_kf_rows : 0;
+    r.cond_video_no_kf_tail_rows = drop_rms ? cond_v_rm_tail_rows : 0;
+    r.cond_audio_no_kf_rows = drop_kfs ? (cond_a_kf_rows + audio_keyframe_rows(packed_akfs)) : 0;
   }
   init_request_noise(r, e, p.g, p.eff_audio, inputs, settings, true);
   return r;

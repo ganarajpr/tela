@@ -962,6 +962,107 @@ TrimmedShot trim_context_overlap(const tela_outputs& out, int overlap) {
   return t;
 }
 
+bool options_use_vh_bridge(const std::vector<std::string>& options) {
+  bool active = false;
+  for (const std::string& kv : options) {
+    const std::size_t eq = kv.find('=');
+    if (eq == std::string::npos) continue;
+    const std::string k = parse::ascii_lower(kv.substr(0, eq));
+    if (k != "chain-bridge" && k != "chain_bridge") continue;
+    const std::string v = parse::ascii_lower(parse::trim(kv.substr(eq + 1)));
+    active = (v == "vh");
+  }
+  return active;
+}
+
+bool options_use_ram_stitch(const std::vector<std::string>& options) {
+  bool active = false;
+  for (const std::string& kv : options) {
+    const std::size_t eq = kv.find('=');
+    if (eq == std::string::npos) continue;
+    const std::string k = parse::ascii_lower(kv.substr(0, eq));
+    if (k != "chain-bridge" && k != "chain_bridge") continue;
+    const std::string v = parse::ascii_lower(parse::trim(kv.substr(eq + 1)));
+    active = (v == "full" || v == "on" || v == "1" || v == "true");
+  }
+  return active;
+}
+
+void blend_frame_hf_cosine(std::uint8_t* dst_prev, const std::uint8_t* src_cur, int w, int h, float weight) {
+  const float w0 = 1.f - weight;
+  const std::size_t stride = std::size_t(w) * 3;
+  const std::size_t total = std::size_t(h) * stride;
+  std::vector<float> low_a(total), low_b(total);
+  for (int y = 0; y < h; ++y) {
+    const int ym2 = std::max(0, y - 2), yp2 = std::min(h - 1, y + 2);
+    for (int x = 0; x < w; ++x) {
+      const int xm2 = std::max(0, x - 2), xp2 = std::min(w - 1, x + 2);
+      const std::size_t idx = std::size_t(y) * stride + std::size_t(x) * 3;
+      const std::size_t i_up = std::size_t(ym2) * stride + std::size_t(x) * 3;
+      const std::size_t i_dn = std::size_t(yp2) * stride + std::size_t(x) * 3;
+      const std::size_t i_lt = std::size_t(y) * stride + std::size_t(xm2) * 3;
+      const std::size_t i_rt = std::size_t(y) * stride + std::size_t(xp2) * 3;
+      for (int c = 0; c < 3; ++c) {
+        low_a[idx + c] = 0.2f * (float(dst_prev[idx + c]) + float(dst_prev[i_up + c]) + float(dst_prev[i_dn + c]) +
+                                 float(dst_prev[i_lt + c]) + float(dst_prev[i_rt + c]));
+        low_b[idx + c] = 0.2f * (float(src_cur[idx + c]) + float(src_cur[i_up + c]) + float(src_cur[i_dn + c]) +
+                                 float(src_cur[i_lt + c]) + float(src_cur[i_rt + c]));
+      }
+    }
+  }
+  double sum_ha2 = 0.0, sum_hb2 = 0.0, sum_hm2 = 0.0;
+  for (std::size_t i = 0; i < total; ++i) {
+    const float ha = float(dst_prev[i]) - low_a[i];
+    const float hb = float(src_cur[i]) - low_b[i];
+    const float hm = w0 * ha + weight * hb;
+    sum_ha2 += double(ha) * ha;
+    sum_hb2 += double(hb) * hb;
+    sum_hm2 += double(hm) * hm;
+  }
+  const double inv_n = 1.0 / double(std::max<std::size_t>(1, total));
+  const double rms_a = std::sqrt(sum_ha2 * inv_n + 1e-6);
+  const double rms_b = std::sqrt(sum_hb2 * inv_n + 1e-6);
+  const double rms_m = std::sqrt(sum_hm2 * inv_n + 1e-6);
+  const float gain = float(std::clamp(((1.0 - weight) * rms_a + double(weight) * rms_b) / rms_m, 1.0, 1.35));
+  for (std::size_t i = 0; i < total; ++i) {
+    const float ha = float(dst_prev[i]) - low_a[i];
+    const float hb = float(src_cur[i]) - low_b[i];
+    const float val = w0 * low_a[i] + weight * low_b[i] + gain * (w0 * ha + weight * hb);
+    dst_prev[i] = static_cast<std::uint8_t>(std::clamp(int(std::lround(val)), 0, 255));
+  }
+}
+
+TrimmedShot bridge_trim_shot(const tela_outputs& out, int head_ctx, int tail_ctx, double fps,
+                             std::vector<float>& prev_tail_audio) {
+  TrimmedShot t{out, {}};
+  const int drop_tail = (tail_ctx > 0 && out.frame_count > tail_ctx) ? tail_ctx : 0;
+  t.view.frame_count = out.frame_count - drop_tail;
+  if (!out.audio || out.audio_samples <= 0 || out.audio_rate <= 0) {
+    prev_tail_audio.clear();
+    return t;
+  }
+  t.audio.assign(out.audio, out.audio + std::size_t(out.audio_samples) * 2);
+  if (head_ctx > 0 && !prev_tail_audio.empty()) {
+    const int ovl = std::min(int(prev_tail_audio.size() / 2), int(t.audio.size() / 2));
+    for (int s = 0; s < ovl; ++s) {
+      const float w = float(0.5 * (1.0 - std::cos(3.14159265358979323846 * double(s) / double(std::max(1, ovl)))));
+      t.audio[std::size_t(s) * 2 + 0] = (1.f - w) * prev_tail_audio[std::size_t(s) * 2 + 0] + w * t.audio[std::size_t(s) * 2 + 0];
+      t.audio[std::size_t(s) * 2 + 1] = (1.f - w) * prev_tail_audio[std::size_t(s) * 2 + 1] + w * t.audio[std::size_t(s) * 2 + 1];
+    }
+  }
+  prev_tail_audio.clear();
+  if (drop_tail > 0) {
+    const int cut_tail = std::min(int(t.audio.size() / 2), int(std::lround(double(drop_tail) / fps * out.audio_rate)));
+    if (cut_tail > 0) {
+      prev_tail_audio.assign(t.audio.end() - std::ptrdiff_t(cut_tail) * 2, t.audio.end());
+      t.audio.resize(t.audio.size() - std::size_t(cut_tail) * 2);
+    }
+  }
+  t.view.audio = t.audio.empty() ? nullptr : t.audio.data();
+  t.view.audio_samples = int(t.audio.size() / 2);
+  return t;
+}
+
 void run_shots(const RenderCli& cli) {
   if (!cli.batch_guides.empty()) throw std::runtime_error("--shots cannot be combined with --guides");
   if (cli.has_prompt) throw std::runtime_error("--shots cannot be combined with --prompt");
@@ -1017,7 +1118,7 @@ void run_shots(const RenderCli& cli) {
         const std::optional<engine::ModelSpec> shot_up_spec = engine::active_upscaler_spec(engine.handle);
         const bool can_stream_shot_sink =
             (shot_up_spec ? shot_up_spec->supports_streaming_sink : shot_spec.supports_streaming_sink) &&
-            ctx.trim_frames == 0 && ctx.next_context_frames == 0;
+            !ctx.chain_context;
         std::unique_ptr<engine::VideoWriter> shot_writer;
         if (can_stream_shot_sink) {
           engine::VideoWriterOptions wopts;
@@ -1040,9 +1141,49 @@ void run_shots(const RenderCli& cli) {
           std::error_code lf_ec;
           wrote_last = !ctx.last_frame_png.empty() && fs::exists(ctx.last_frame_png, lf_ec) && !lf_ec;
         } else {
-          const TrimmedShot kept = trim_context_overlap(out, ctx.trim_frames);
-          kept_frames = kept.view.frame_count;
-          engine::write_clip(kept.view, ctx.shot_mp4, cli.spec.video_encode, out_fps);
+          stitched_fps = out_fps;
+          if (ctx.chain_context && use_ram_stitch_opt && out.frames && out.frame_count > 0) {
+            const std::size_t frame_bytes = std::size_t(out.width) * out.height * 3;
+            const int ctx_n = ctx.trim_frames;
+            const int ovl = (ctx_n > 0 && stitched_frames >= ctx_n && out.frame_count > ctx_n) ? ctx_n : 0;
+            for (int k = 0; k < ovl; ++k) {
+              const double u = double(k + 1) / double(ovl + 1);
+              const float w = float(0.5 * (1.0 - std::cos(3.14159265358979323846 * u)));
+              std::uint8_t* dst_f = stitched_rgb.data() + std::size_t(stitched_frames - ovl + k) * frame_bytes;
+              const std::uint8_t* src_f = out.frames + std::size_t(k) * frame_bytes;
+              blend_frame_hf_cosine(dst_f, src_f, out.width, out.height, w);
+            }
+            kept_frames = out.frame_count - ovl;
+            stitched_rgb.insert(stitched_rgb.end(), out.frames + std::size_t(ovl) * frame_bytes,
+                                out.frames + std::size_t(out.frame_count) * frame_bytes);
+            stitched_frames += kept_frames;
+            if (out.audio && out.audio_samples > 0 && out.audio_rate > 0) {
+              stitched_audio_rate = out.audio_rate;
+              const int cur_audio_pairs = int(stitched_audio.size() / 2);
+              const int ovl_a = (ovl > 0)
+                                    ? std::min({cur_audio_pairs, out.audio_samples,
+                                                int(std::lround(double(ovl) / out_fps * out.audio_rate))})
+                                    : 0;
+              for (int s_idx = 0; s_idx < ovl_a; ++s_idx) {
+                const float wa =
+                    float(0.5 * (1.0 - std::cos(3.14159265358979323846 * double(s_idx) / double(std::max(1, ovl_a)))));
+                const std::size_t d_idx = std::size_t(cur_audio_pairs - ovl_a + s_idx) * 2;
+                stitched_audio[d_idx + 0] =
+                    (1.f - wa) * stitched_audio[d_idx + 0] + wa * out.audio[std::size_t(s_idx) * 2 + 0];
+                stitched_audio[d_idx + 1] =
+                    (1.f - wa) * stitched_audio[d_idx + 1] + wa * out.audio[std::size_t(s_idx) * 2 + 1];
+              }
+              stitched_audio.insert(stitched_audio.end(), out.audio + std::size_t(ovl_a) * 2,
+                                    out.audio + std::size_t(out.audio_samples) * 2);
+            }
+          } else {
+            const TrimmedShot kept = (ctx.chain_context && use_vh_bridge_opt)
+                                         ? bridge_trim_shot(out, ctx.trim_frames, ctx.next_context_frames, out_fps,
+                                                            prev_bridge_audio)
+                                         : trim_context_overlap(out, ctx.trim_frames);
+            kept_frames = kept.view.frame_count;
+            engine::write_clip(kept.view, ctx.shot_mp4, cli.spec.video_encode, out_fps);
+          }
           if (ctx.next_context_frames > 0)
             next_ctx_files = write_shot_context(out, ctx.next_context_frames, out_fps, ctx.context_stem,
                                                 cli.spec.video_encode);
@@ -1071,7 +1212,21 @@ void run_shots(const RenderCli& cli) {
         RenderSpec resolved = make_resolved_spec(cli.spec, meta, engine.handle, stats.width, stats.height, stats.frames);
         if (resolved.prompt.empty() && !shots.empty()) resolved.prompt = shots[0].spec.prompt;
         const std::string embed_json = cli.metadata == MetadataMode::embed ? spec_to_json(resolved).dump() : std::string{};
-        engine::concat_clips(shot_mp4s, reserved.path(), cli.spec.video_encode, embed_json);
+        if (!stitched_rgb.empty()) {
+          tela_outputs final_view{};
+          final_view.frames = stitched_rgb.data();
+          final_view.frame_count = stitched_frames;
+          final_view.width = stats.width;
+          final_view.height = stats.height;
+          if (!stitched_audio.empty() && stitched_audio_rate > 0) {
+            final_view.audio = stitched_audio.data();
+            final_view.audio_samples = int(stitched_audio.size() / 2);
+            final_view.audio_rate = stitched_audio_rate;
+          }
+          engine::write_clip(final_view, reserved.path(), cli.spec.video_encode, stitched_fps, embed_json);
+        } else {
+          engine::concat_clips(shot_mp4s, reserved.path(), cli.spec.video_encode, embed_json);
+        }
         reserved.commit();
         if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(reserved.path(), resolved);
         saved_path = reserved.path();

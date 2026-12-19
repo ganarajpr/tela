@@ -128,6 +128,7 @@ struct RefModBlock {
   refmod::Kind kind = refmod::Kind::image;
   int t = 1, h = 0, w = 0;
   std::vector<float> latent;
+  float until_sigma = 0.f;
 };
 struct Encoded {
   Prompt prompt;

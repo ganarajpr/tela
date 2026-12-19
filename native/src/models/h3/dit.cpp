@@ -960,10 +960,13 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
         else split_mlp.forward(mc, ada, h_full, h_full, nn::MlpHooks{.tap_fc1_slot = 2});
       });
     }
-    if (w.f1_audio.ref_bf16 && F1AudioWeights::covers(i) && (w.f1_audio.enabled || w.f1_audio.video_mlp_enabled)) {
+    if (F1AudioWeights::covers(i) && (w.f1_audio.enabled || w.f1_audio.video_mlp_enabled)) {
       const int k = i - F1AudioWeights::k_first_block;
-      const nn::Tensor<__nv_bfloat16> h_f1{nullptr, std::min(rows, k_video_mlp_chunk), hidden};
-      const nn::Mlp f1_mlp = make_mlp(w.f1_audio.fc1[k], w.f1_audio.fc2[k], linear::Format::bf16, lin_path, {}, {}, 0, out.swiglu_quant);
+      const int f1_rows = std::min(rows, k_video_mlp_chunk);
+      const nn::Tensor<__nv_bfloat16> h_f1{nullptr, f1_rows, hidden};
+      const linear::Format f1_fmt = w.f1_audio.ref_bf16 ? linear::Format::bf16 : format;
+      const int f1_chunk = w.f1_audio.ref_bf16 ? 0 : out.swiglu_chunk;
+      const nn::Mlp f1_mlp = make_mlp(w.f1_audio.fc1[k], w.f1_audio.fc2[k], f1_fmt, lin_path, {}, {}, f1_chunk, false);
       scoped(mc, [&] { f1_mlp.forward(mc, ada, h_f1, h_f1); });
     }
     if (model.ref_lora != nullptr && ref_rows > 0) {
@@ -1471,6 +1474,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
       const auto adapted_rows = [&](int r0, int r1) {
         if (r1 <= r0) return;
         const auto run_span = [&](int a, int e, const nn::Mlp& m) {
+          auto sub = mc.scope();
           const nn::Gate gate = nn::Gate::ranged(nn::Tensor<__nv_bfloat16>{h, e, hidden}, table + 5 * hidden, stride,
                                                  ranges, count, a, row_mod);
           m.add_to(mc, norm2, gate, mlp_hooks);

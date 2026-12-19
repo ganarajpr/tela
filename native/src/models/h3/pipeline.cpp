@@ -210,6 +210,7 @@ void check_files(const model::Options& opts, bool check_render_inputs = false, b
   if (!opts.context_video.empty()) engine::check_file(opts.context_video, "context_video");
   if (!opts.context_audio.empty()) engine::check_file(opts.context_audio, "context_audio");
   if (!opts.context_x0.empty()) engine::check_file(opts.context_x0, "context_x0");
+  if (!opts.chain_tail.empty()) engine::check_file(opts.chain_tail, "chain_tail");
   for (const refmod::Spec& rm : opts.refmods) engine::check_file(rm.path, "RefMod");
   models::h3::check_canvas_options(opts);
 }
@@ -587,6 +588,89 @@ void emit_summary(const model::Model& model, const tela_inputs& in, RenderState&
   });
 }
 
+void write_chain_tail_file(const fs::path& file, const model::ChainTail& ct) {
+  if (ct.empty()) return;
+  if (file.has_parent_path()) fs::create_directories(file.parent_path());
+  std::vector<std::pair<std::string, TensorView>> tensors;
+  if (!ct.x_steps.empty() && ct.steps > 0 && ct.tail_t > 0) {
+    tensors.push_back({"x_steps",
+                       {.dtype = Dtype::f32,
+                        .shape = {ct.steps, model::latent_channels, ct.tail_t, ct.h, ct.w},
+                        .data = reinterpret_cast<const std::byte*>(ct.x_steps.data()),
+                        .bytes = ct.x_steps.size() * sizeof(float)}});
+  }
+  if (!ct.x0_prev.empty() && ct.tail_t > 0) {
+    tensors.push_back({"x0_prev",
+                       {.dtype = Dtype::f32,
+                        .shape = {model::latent_channels, ct.tail_t, ct.h, ct.w},
+                        .data = reinterpret_cast<const std::byte*>(ct.x0_prev.data()),
+                        .bytes = ct.x0_prev.size() * sizeof(float)}});
+  }
+  if (!ct.x0_final.empty() && ct.tail_t > 0) {
+    tensors.push_back({"x0_final",
+                       {.dtype = Dtype::f32,
+                        .shape = {model::latent_channels, ct.tail_t, ct.h, ct.w},
+                        .data = reinterpret_cast<const std::byte*>(ct.x0_final.data()),
+                        .bytes = ct.x0_final.size() * sizeof(float)}});
+  }
+  if (!ct.video_h_bf16.empty() && ct.vh_t > 0 && ct.vh_dim > 0) {
+    const std::int64_t ph = ct.h / 2, pw = ct.w / 2;
+    tensors.push_back({"video_h",
+                       {.dtype = Dtype::bf16,
+                        .shape = {ct.vh_t, ph, pw, ct.vh_dim},
+                        .data = reinterpret_cast<const std::byte*>(ct.video_h_bf16.data()),
+                        .bytes = ct.video_h_bf16.size() * sizeof(std::uint16_t)}});
+  }
+  write_safetensors(file, tensors, {});
+}
+
+model::ChainTail read_chain_tail_file(const fs::path& file) {
+  const Safetensors st(file);
+  model::ChainTail ct;
+  if (st.has("x_steps")) {
+    const TensorView& tv = st.at("x_steps");
+    if (tv.dtype != Dtype::f32 || tv.shape.size() != 5 || tv.shape[1] != model::latent_channels)
+      throw engine::ValidationError("chain-tail: invalid x_steps tensor in " + file.string(), "chain-tail");
+    ct.steps = int(tv.shape[0]);
+    ct.tail_t = int(tv.shape[2]);
+    ct.h = int(tv.shape[3]);
+    ct.w = int(tv.shape[4]);
+    ct.x_steps.resize(tv.bytes / sizeof(float));
+    std::memcpy(ct.x_steps.data(), tv.data, tv.bytes);
+  }
+  if (st.has("x0_prev")) {
+    const TensorView& tv = st.at("x0_prev");
+    if (tv.dtype == Dtype::f32 && tv.shape.size() == 4 && tv.shape[0] == model::latent_channels) {
+      if (ct.tail_t == 0) {
+        ct.tail_t = int(tv.shape[1]);
+        ct.h = int(tv.shape[2]);
+        ct.w = int(tv.shape[3]);
+      }
+      ct.x0_prev.resize(tv.bytes / sizeof(float));
+      std::memcpy(ct.x0_prev.data(), tv.data, tv.bytes);
+    }
+  }
+  if (st.has("x0_final")) {
+    const TensorView& tv = st.at("x0_final");
+    if (tv.dtype == Dtype::f32 && tv.shape.size() == 4 && tv.shape[0] == model::latent_channels) {
+      ct.x0_final.resize(tv.bytes / sizeof(float));
+      std::memcpy(ct.x0_final.data(), tv.data, tv.bytes);
+    }
+  }
+  if (st.has("video_h")) {
+    const TensorView& tv = st.at("video_h");
+    if (tv.dtype == Dtype::bf16 && tv.shape.size() == 4) {
+      ct.vh_t = int(tv.shape[0]);
+      if (ct.h == 0) ct.h = int(tv.shape[1]) * 2;
+      if (ct.w == 0) ct.w = int(tv.shape[2]) * 2;
+      ct.vh_dim = int(tv.shape[3]);
+      ct.video_h_bf16.resize(tv.bytes / sizeof(std::uint16_t));
+      std::memcpy(ct.video_h_bf16.data(), tv.data, tv.bytes);
+    }
+  }
+  return ct;
+}
+
 class H3Pipeline final : public engine::Pipeline {
  public:
   H3Pipeline() = default;
@@ -705,6 +789,11 @@ class H3Pipeline final : public engine::Pipeline {
     stage_codecs(plan, stage, stream);
 
     commit_configure(plan, stage);
+    if (plan.reloads_weights() || options_.chain_bridge == model::ChainBridgeMode::off) {
+      last_chain_tail_.reset();
+      shot0_chain_anchor_.reset();
+      shot0_id_ref_.reset();
+    }
     if (plan.defer_dit_load) {
       dit_load_pending_ = true;
       deferred_overlay_ = next_overlay;
@@ -733,6 +822,26 @@ class H3Pipeline final : public engine::Pipeline {
 
     RenderState s;
     s.eff = in, s.relay.cancel = cancel_flag_, s.eff_pack = options_.pack, s.eff_attn = effective_attention(options_);
+    std::optional<model::ChainTail> loaded_chain_tail;
+    const bool incoming_is_chain_head = options_.context_video.empty() && options_.context_x0.empty() &&
+                                        options_.chain_tail.empty() && options_.guide_clips.empty();
+    if (incoming_is_chain_head) {
+      last_chain_tail_.reset();
+      shot0_chain_anchor_.reset();
+      shot0_id_ref_.reset();
+    }
+    if (!options_.chain_tail.empty()) {
+      loaded_chain_tail = read_chain_tail_file(options_.chain_tail);
+      s.prev_chain_tail = &*loaded_chain_tail;
+    } else if (options_.chain_bridge != model::ChainBridgeMode::off && last_chain_tail_.has_value()) {
+      s.prev_chain_tail = &*last_chain_tail_;
+    }
+    if (options_.chain_bridge != model::ChainBridgeMode::off && shot0_chain_anchor_.has_value()) {
+      s.shot0_chain_anchor = &*shot0_chain_anchor_;
+    }
+    if (options_.chain_bridge != model::ChainBridgeMode::off && shot0_id_ref_.has_value()) {
+      s.shot0_id_ref = &*shot0_id_ref_;
+    }
     if (s.eff.frames == 0 && !model_.weights.has_audio) s.eff.frames = 1;
     if (!model_.weights.has_audio && s.eff.frames > 1)
       throw std::runtime_error("inputs: image-only checkpoint only supports single-frame rendering (--frames 1)");
@@ -839,6 +948,32 @@ class H3Pipeline final : public engine::Pipeline {
                                    dit_result.x0_prev_w * 16, dit_result.x0_prev_h * 16,
                                    options_.save_x0_tail.string()));
       }
+    }
+    if (!dit_result.chain_tail.empty()) {
+      if (!options_.save_chain_tail.empty()) {
+        write_chain_tail_file(options_.save_chain_tail, dit_result.chain_tail);
+        log("chain_bridge", std::format("saved chain tail steps={} tail_t={} vh_t={} -> {}",
+                                        dit_result.chain_tail.steps, dit_result.chain_tail.tail_t,
+                                        dit_result.chain_tail.vh_t, options_.save_chain_tail.string()));
+      }
+      if (options_.chain_bridge != model::ChainBridgeMode::off) {
+        last_chain_tail_ = std::move(dit_result.chain_tail);
+      }
+    }
+    if (!dit_result.captured_chain_anchor.empty() && options_.chain_bridge != model::ChainBridgeMode::off) {
+      shot0_chain_anchor_ = std::move(dit_result.captured_chain_anchor);
+      const char* mode_lbl =
+          options_.chain_anchor_mode == model::ChainAnchorMode::join
+              ? "join"
+              : (options_.chain_anchor_mode == model::ChainAnchorMode::hf ? "hf" : "global");
+      log("chain_anchor", std::format("captured shot-0 anchor steps={} mode={}",
+                                      shot0_chain_anchor_->steps, mode_lbl));
+    }
+    if (!dit_result.shot0_id_ref.empty() && options_.chain_bridge != model::ChainBridgeMode::off) {
+      shot0_id_ref_ = engine::RefModBlock{refmod::Kind::image, 1, dit_result.shot0_id_ref_h,
+                                          dit_result.shot0_id_ref_w, std::move(dit_result.shot0_id_ref)};
+      log("chain_id_ref", std::format("captured shot-0 final-step hero refmod {}x{}",
+                                      shot0_id_ref_->w * 16, shot0_id_ref_->h * 16));
     }
     if (!options_.dump_video_h.empty()) {
       if (dit_result.video_h_bf16.empty()) {
@@ -990,6 +1125,9 @@ class H3Pipeline final : public engine::Pipeline {
     preview_tae_.reset();
     preview_tae_failed_ = false;
     clear_model_state(model_, true);
+    last_chain_tail_.reset();
+    shot0_chain_anchor_.reset();
+    shot0_id_ref_.reset();
     dit_load_pending_ = false;
     banner_pending_ = false;
     deferred_overlay_.clear();
@@ -1486,6 +1624,9 @@ class H3Pipeline final : public engine::Pipeline {
   bool is_ready_ = false;
   bool dit_load_pending_ = false;
   bool banner_pending_ = false;
+  std::optional<model::ChainTail> last_chain_tail_;
+  std::optional<model::ChainAnchor> shot0_chain_anchor_;
+  std::optional<engine::RefModBlock> shot0_id_ref_;
   const std::atomic<bool>* cancel_flag_ = nullptr;
   engine::ProgressBandTracker* progress_tracker_ = nullptr;
 };

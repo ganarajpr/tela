@@ -70,7 +70,8 @@ void validate(const Request& r) {
     if (!(r.keyframe_until >= 0.f && r.keyframe_until <= 1.f)) fail("keyframe_until must be in [0, 1]");
     const int total_cond = int(r.cond_video.size() / model::video_in);
     const int no_kf_cond = rows_of(r.layout_no_kf, Kind::cond, Kind::ref_img);
-    if (r.cond_video_no_kf_rows > total_cond || r.cond_video_no_kf_rows + no_kf_cond != total_cond)
+    if (r.cond_video_no_kf_rows > total_cond || r.cond_video_no_kf_tail_rows < 0 ||
+        r.cond_video_no_kf_rows + no_kf_cond + r.cond_video_no_kf_tail_rows != total_cond)
       fail("cond_video_no_kf_rows " + std::to_string(r.cond_video_no_kf_rows) + " out of bounds for cond_video (" +
            std::to_string(total_cond) + " rows, layout_no_kf needs " + std::to_string(no_kf_cond) + ")");
     const int total_audio_cond = int(r.cond_audio.size() / model::audio_in);
