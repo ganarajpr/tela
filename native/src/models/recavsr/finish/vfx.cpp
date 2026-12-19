@@ -110,6 +110,7 @@ void Effect::set_u32(const char* name, std::uint32_t value) {
 }
 
 void Effect::set_stream(cudaStream_t stream) {
+  stream_ = stream;
   check_status(rt_->set_stream(handle_, "CudaStream", stream), selector_ + " set CudaStream");
 }
 
@@ -118,6 +119,8 @@ void Effect::bind(const char* name, Image& image) {
 }
 
 void Effect::load() { check_status(rt_->load(handle_), selector_ + " load"); }
+
+void Effect::sync_stream() { CUDA_CHECK(cudaStreamSynchronize(stream_)); }  // perf-lint-ok: orders our input copy before the effect reads it
 
 void Effect::run() {
   check_status(rt_->run(handle_, 0), selector_ + " run");

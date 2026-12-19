@@ -56,6 +56,7 @@ int main() {
     if (cfg.workdir.empty()) cfg.workdir = output.parent_path() / "finish_work";
     cfg.ffmpeg = ffmpeg;
     if (const std::string v = os::env_var("TELA_RTX_FINISH_FPS_MULT"); !v.empty()) cfg.fps_multiplier = std::stoi(v);
+    if (const std::string v = os::env_var("TELA_RTX_FINISH_HDR_SINGLE"); !v.empty()) cfg.hdr_single_run = v != "0";
     if (const std::string v = os::env_var("TELA_RTX_FINISH_HDR"); !v.empty()) cfg.hdr = v != "0";
     if (const std::string lanes = os::env_var("TELA_RTX_FINISH_LANES"); !lanes.empty()) cfg.encode_lanes = std::stoi(lanes);
 
@@ -70,6 +71,7 @@ int main() {
       std::vector<std::uint8_t> frame(frame_bytes);
       if (std::fread(frame.data(), 1, frame_bytes, pipe) != frame_bytes) break;
       decoded.push_back(std::move(frame));
+      if (!os::env_var("TELA_RTX_FINISH_MAXFRAMES").empty() && int(decoded.size()) >= std::stoi(os::env_var("TELA_RTX_FINISH_MAXFRAMES"))) break;
     }
     os::pclose_cmd(pipe);
     const int frames = int(decoded.size());
