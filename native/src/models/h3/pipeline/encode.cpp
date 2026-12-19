@@ -659,6 +659,7 @@ engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Mode
                 deferred_dit_bytes);
         return {fe.fits, fe.peak_bytes};
       });
+}
 
 constexpr int k_latent_pixels = 16;
 
