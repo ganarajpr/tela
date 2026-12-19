@@ -453,14 +453,10 @@ void write_latent_tensor(const fs::path& file, std::string_view tensor, std::spa
     write_safetensors(file, tensors);
     return;
   }
-  const fs::path tmp = fs::path(file).concat(".tmp");
+  fs::path tmp = file;
+  tmp += ".tmp";
   write_safetensors(tmp, tensors);
-  std::error_code ec;
-  fs::rename(tmp, file, ec);
-  if (ec) {
-    fs::remove(tmp, ec);
-    fail("cannot move " + tmp.string() + " to " + file.string());
-  }
+  os::atomic_replace(tmp, file);
 }
 
 }
@@ -492,7 +488,8 @@ std::vector<float> latent_tail(std::span<const float> data, int c, int t, int h,
 
 void write_pcm(const fs::path& file, std::span<const float> interleaved_stereo) {
   if (file.has_parent_path()) fs::create_directories(file.parent_path());
-  const fs::path tmp = fs::path(file).concat(".tmp");
+  fs::path tmp = file;
+  tmp += ".tmp";
   const std::size_t bytes = interleaved_stereo.size() * sizeof(float);
   std::FILE* fp = os::open_file_write(tmp);
   bool ok = fp != nullptr && std::fwrite(interleaved_stereo.data(), 1, bytes, fp) == bytes;

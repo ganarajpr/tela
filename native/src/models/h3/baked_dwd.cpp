@@ -76,11 +76,11 @@ BakedDwd describe_adapter(const std::filesystem::path& adapter) {
   return {.name = adapter.filename().string(), .size = size, .hash = content_hash(adapter, size)};
 }
 
-std::string encode_baked_dwd(const BakedDwd& info) {
+std::string encode_bake(const BakedDwd& info) {
   return std::format("name={};size={};hash={}", info.name, info.size, info.hash);
 }
 
-std::optional<BakedDwd> parse_baked_dwd(std::string_view value, std::string_view f1_flag, std::string_view rows_flag) {
+std::optional<BakedDwd> parse_bake(std::string_view value, std::string_view f1_flag, std::string_view rows_flag) {
   if (value.empty()) return std::nullopt;
   BakedDwd out;
   out.name = field(value, "name");
@@ -98,18 +98,18 @@ std::optional<BakedDwd> parse_baked_dwd(std::string_view value, std::string_view
   return out;
 }
 
-std::optional<BakedDwd> read_baked_dwd(const Safetensors& checkpoint) {
+std::optional<BakedDwd> read_bake(const Safetensors& checkpoint) {
   const auto& meta = checkpoint.metadata();
   const auto it = meta.find(std::string(k_baked_dwd_key));
   if (it == meta.end()) return std::nullopt;
   const auto f1 = meta.find(std::string(k_baked_f1_key));
   const auto rows = meta.find(std::string(k_baked_rows_key));
-  return parse_baked_dwd(it->second, f1 == meta.end() ? std::string_view{} : std::string_view(f1->second),
+  return parse_bake(it->second, f1 == meta.end() ? std::string_view{} : std::string_view(f1->second),
                          rows == meta.end() ? std::string_view{} : std::string_view(rows->second));
 }
 
-std::optional<BakedDwd> read_baked_dwd(const std::filesystem::path& checkpoint) {
-  return read_baked_dwd(Safetensors(checkpoint));
+std::optional<BakedDwd> read_bake(const std::filesystem::path& checkpoint) {
+  return read_bake(Safetensors(checkpoint));
 }
 
 void check_baked_dwd_matches(const BakedDwd& baked, const std::filesystem::path& adapter,

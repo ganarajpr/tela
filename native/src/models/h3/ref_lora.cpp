@@ -81,29 +81,8 @@ std::unique_ptr<RefLora> RefLora::open(const std::filesystem::path& file, const 
   if (dims.ref_block_prefix.empty())
     throw std::invalid_argument("RefLora::open: ref_block_prefix must not be empty");
 
-  // Probe-only overrides for the audio-row LoRA (RowKind::audio); the env wins over last_block:
-  //   TELA_AUDIO_LORA_BLOCKS="first-last" keeps only those transformer blocks (inclusive);
-  //   TELA_AUDIO_LORA_SLOTS="attn" (q/k/v/out) or "mlp" (fc1/fc2) keeps only that half of each block.
-  int keep_first = 0, keep_last = (kind == RowKind::audio && last_block >= 0) ? std::min(last_block, dims.blocks - 1)
-                                                                                  : dims.blocks - 1;
-  bool keep_attn = true, keep_mlp = true;
-  if (kind == RowKind::audio) {
-    if (const char* e = std::getenv("TELA_AUDIO_LORA_BLOCKS"); e && *e) {
-      if (std::sscanf(e, "%d-%d", &keep_first, &keep_last) != 2)
-        throw std::runtime_error("TELA_AUDIO_LORA_BLOCKS: expected first-last, got " + std::string(e));
-    }
-    if (const char* e = std::getenv("TELA_AUDIO_LORA_SLOTS"); e && *e) {
-      const std::string v(e);
-      if (v == "attn") keep_mlp = false;
-      else if (v == "mlp") keep_attn = false;
-      else if (v != "all") throw std::runtime_error("TELA_AUDIO_LORA_SLOTS: expected attn|mlp|all, got " + v);
-    }
-    std::fprintf(stderr, "[audio_lora] dissect: blocks %d-%d attn=%d mlp=%d\n", keep_first, keep_last, int(keep_attn),
-                 int(keep_mlp));
-  }
-  const auto kept = [&](int b, int s) {
-    return kind != RowKind::audio || !(b < keep_first || b > keep_last || (s < 4 && !keep_attn) || (s >= 4 && !keep_mlp));
-  };
+  const int keep_last = (kind == RowKind::audio && last_block >= 0) ? std::min(last_block, dims.blocks - 1) : dims.blocks - 1;
+  const auto kept = [&](int b, int) { return b <= keep_last; };
 
   const auto targets = target_specs(dims);
   std::vector<lora::Linear> linears;

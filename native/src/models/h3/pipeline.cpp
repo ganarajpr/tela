@@ -223,7 +223,7 @@ void resolve_baked_dwd(model::Options& options) {
   } catch (const std::exception&) {
     return;
   }
-  const std::optional<model::BakedDwd> baked = model::read_baked_dwd(*ckpt);
+  const std::optional<model::BakedDwd> baked = model::read_bake(*ckpt);
   if (!baked) return;
   model::check_baked_dwd_rows_mode(*baked, options.is_dwd_rows_video, !options.dwd_adapter.empty(), options.checkpoint);
   if (options.dwd_adapter.empty() || !fs::is_regular_file(options.dwd_adapter, ec)) return;
@@ -368,8 +368,6 @@ std::unique_ptr<model::RefLora> open_ref_lora(const model::Options& options) {
                                   {model::block_count, model::hidden, model::ffn, model::heads, model::head_dim},
                                   options.codec_opsd.lora_strength,
                                   audio ? model::RowKind::audio : model::RowKind::ref_video,
-                                  // F1 restores the base model's blocks 46-49 for audio; the audio LoRA stops before them
-                                  // (founder A/B 2026-12-16: F1 + LoRA blocks 0-45 beat LoRA 0-49 under F1).
                                   audio && options.is_pih3_f1_audio ? model::F1AudioWeights::k_first_block - 1 : -1);
   log(audio ? "audio_lora" : "codec_opsd",
       std::format("{}={} blocks={} slots={} pinned_mib={:.1f}{}", audio ? "audio_rows_lora" : "ref_lora",
@@ -690,11 +688,7 @@ class H3Pipeline final : public engine::Pipeline {
     if (plan.reload_ref_lora) {
       model::drop_audio_only_basis(model_.weights.head);
       model_.audio_basis_mem.reset();
-      const char* basis_env = std::getenv("TELA_AUDIO_LORA_BASIS");     // probe-only: "0" keeps the pi-H3 audio head
-      const bool want_basis = !(basis_env && std::string(basis_env) == "0");
-      if (stage.next_options.codec_opsd.lora_audio_rows && !want_basis)
-        log("audio_lora", "audio basis head OFF (TELA_AUDIO_LORA_BASIS=0): pi-H3 audio head kept");
-      if (stage.next_options.codec_opsd.lora_audio_rows && want_basis)
+      if (stage.next_options.codec_opsd.lora_audio_rows)
         model::load_audio_only_basis(stage.next_options.codec_opsd.lora, stage.next_options.codec_opsd.lora_strength,
                                      model_.weights.head, model_.audio_basis_mem, model_.weights.has_audio, stream);
     }

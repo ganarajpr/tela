@@ -1294,8 +1294,15 @@ TEST_NOINLINE void test_spectral_trace() {
                           "spectral=on:1.0@0,0.5@2", "spectral=on:31x52@0,46x80@2", "spectral=on:1.5@0", "spectral=off:0.01",
                           "spectral=speed:", "spectral=speed: ", "spectral=speed:0", "spectral=speed:0.01:1.5", "spectral=speed:0.65@0,",
                           "spectral=speed:0.65@1,1.0@2", "spectral=speed:31x52@0,46x80@2", "spectral=speed:garbage", "spectral=off:speed",
-                          "spectral=fixed", "spectral=fixed:", "spectral=fixed:0.65@0,1.0@2", "spectral=onx", "spectral=0.65@0,1.0@2"})
+                          "spectral=fixed", "spectral=fixed:", "spectral=onx", "spectral=0.65@0,1.0@2"})
     expect_rejected(bad, "spectral");
+  {
+    const model::Options fixed = parse({"spectral=fixed:0.65@0,1.0@2"});
+    const model::Options on = parse({"spectral=on:0.65@0,1.0@2"});
+    require(fixed.spectral.mode == on.spectral.mode && fixed.spectral.schedule_spec == on.spectral.schedule_spec &&
+                !fixed.spectral.shrink_refs,
+            "spectral=fixed:<schedule> is an alias of the fixed-schedule mode");
+  }
   for (const char* bad : {"spectral=on:0", "spectral=on:0.2501", "spectral=on:0.5", "spectral=on:0.8", "spectral=on:1",
                           "spectral=on:-0.1", "spectral=on:nan", "spectral=on:inf", "spectral=on:-inf", "spectral=on:abc",
                           "spectral=speed:0", "spectral=speed:0.2501", "spectral=speed:0.5", "spectral=speed:0.8",

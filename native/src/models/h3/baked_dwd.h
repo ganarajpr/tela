@@ -25,11 +25,11 @@ struct BakedDwd {
 };
 
 BakedDwd describe_adapter(const std::filesystem::path& adapter);
-std::string encode_baked_dwd(const BakedDwd& info);
-std::optional<BakedDwd> parse_baked_dwd(std::string_view value, std::string_view f1_flag = {},
+std::string encode_bake(const BakedDwd& info);
+std::optional<BakedDwd> parse_bake(std::string_view value, std::string_view f1_flag = {},
                                         std::string_view rows_flag = {});
-std::optional<BakedDwd> read_baked_dwd(const Safetensors& checkpoint);
-std::optional<BakedDwd> read_baked_dwd(const std::filesystem::path& checkpoint);
+std::optional<BakedDwd> read_bake(const Safetensors& checkpoint);
+std::optional<BakedDwd> read_bake(const std::filesystem::path& checkpoint);
 void check_baked_dwd_matches(const BakedDwd& baked, const std::filesystem::path& adapter,
                              const std::filesystem::path& checkpoint);
 

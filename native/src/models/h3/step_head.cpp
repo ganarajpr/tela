@@ -40,8 +40,6 @@ void check_head_conflicts(const std::filesystem::path& ckpt_path, int pdd_steps,
   if (pdd_steps > 1 && ckpt_basis)
     throw std::runtime_error(std::format("{}: checkpoint contains both PDD multi-head and AnyFlow 2.0 basis_proj",
                                          ckpt_path.string()));
-  // A head-only DWD file (dwd_* tensors, no DiT overlay/LoRA) only swaps the last-step pixel decoder, so it can sit
-  // on top of an AnyFlow 2.0 trunk (Phase 0 probe: AnyFlow trunk -> pi-H3 / UltraFrame SolH3DWDHead).
   const bool dwd_folds_dit = !dwd_adapter.empty() && has_dit_adapter_tensors(dwd_adapter);
   const bool has_overlay = dwd_folds_dit || !overlay.empty();
   const std::string ov = has_overlay ? (dwd_adapter.empty() ? overlay : dwd_adapter).filename().string() : "";
@@ -324,11 +322,10 @@ void load_audio_only_basis(const std::filesystem::path& file, float strength, St
   const std::array<basis::StreamSpec, 1> streams{{{k_audio_basis_stem, audio_in, hidden, true}}};
   const basis::Meta meta = validate_basis(st, file, streams, strength);
   const std::size_t bytes = basis::factor_bytes(st, streams);
-  void* raw = nullptr;
-  CUDA_CHECK(cudaMalloc(&raw, bytes));
-  device_mem = std::shared_ptr<void>(raw, [](void* p) { cudaFree(p); });
+  device_mem = gpu::setup_device_alloc(bytes);
+  void* raw = device_mem.get();
   const auto factors = basis::load_factors(st, file, streams, strength, raw, stream, nullptr);
-  CUDA_CHECK(cudaStreamSynchronize(stream));
+  gpu::sync_setup(stream);
   head.kind = HeadKind::horizon_basis;
   head.audio_only_basis = true;
   head.basis_in_main_heap = true;
