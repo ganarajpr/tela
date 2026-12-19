@@ -17,6 +17,7 @@
 #include <future>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -31,13 +32,15 @@ struct RenderCli {
   RenderSpec spec;
   RefBundle refs;
   std::vector<fs::path> batch_guides;
-  fs::path output;
+  fs::path output, save_latent, save_audio_pcm;
   std::string request, name, shots, from;
   bool has_prompt = false;
   bool has_name = false;
   bool dry_run = false;
   MetadataMode metadata = MetadataMode::embed;
   float preview_scale = 1.0f;
+  int shots_context = 0;
+  bool has_shots_context = false;
 };
 
 struct ShotEntry {
@@ -47,7 +50,25 @@ struct ShotEntry {
   std::optional<bool> chain;
   bool has_seed = false;
   bool has_cfg = false;
+  int context_frames = -1;
+  bool context_prev = false;
 };
+
+int parse_context_frames(std::string_view key, std::string_view text) {
+  const std::string low = ascii_lower(parse::trim(text));
+  if (low.empty() || low == "0" || low == "off" || low == "none") return 0;
+  const int frames = parse::number<int>(key, text, low);
+  if (frames < 5 || (frames - 5) % 17 != 0)
+    parse::fail(key, text, "context frames must be 0, 5, 22, 39, ... (17k + 5)");
+  return frames;
+}
+
+bool is_chain_word(std::string_view text) {
+  const std::string low = ascii_lower(text);
+  return low == "prev" || low == "chain";
+}
+
+constexpr int k_default_shot_context_frames = 22;
 
 int resolve_frames_for_fps(const RenderSpec& spec, double fps) {
   if (spec.frames > 0) return spec.frames;
@@ -225,6 +246,13 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       cli.refs.add(val);
     } else if (norm == "shots") {
       cli.shots = cur.need(key, eq);
+    } else if (norm == "shots-context") {
+      try {
+        cli.shots_context = parse_context_frames(norm, cur.need(key, eq));
+      } catch (const std::exception& e) {
+        usage(e.what());
+      }
+      cli.has_shots_context = true;
     } else if (norm == "prompt") {
       apply_spec_field(cli.spec, "prompt", cur.need(key, eq), SpecPolicy::local_fs);
       cli.has_prompt = true;
@@ -258,6 +286,10 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       }
     } else if (norm == "output") {
       cli.output = cur.need(key, eq);
+    } else if (norm == "save-latent") {
+      cli.save_latent = cur.need(key, eq);
+    } else if (norm == "save-audio-pcm") {
+      cli.save_audio_pcm = cur.need(key, eq);
     } else if (norm == "name") {
       cli.name = cur.need(key, eq);
       cli.has_name = true;
@@ -316,6 +348,9 @@ RenderCli parse_args(const std::vector<std::string>& args) {
   if (!cli.request.empty() && cli.output.empty()) usage("--request requires -o <latent.safetensors>");
   if (!cli.shots.empty() && !cli.batch_guides.empty()) usage("--shots cannot be combined with --guides");
   if (!cli.shots.empty() && !cli.request.empty()) usage("--shots cannot be combined with --request");
+  if ((!cli.save_latent.empty() || !cli.save_audio_pcm.empty()) &&
+      (!cli.shots.empty() || !cli.batch_guides.empty() || !cli.request.empty()))
+    usage("--save-latent and --save-audio-pcm need a single render (no --shots, --guides or --request)");
   if (!cli.from.empty() && !cli.request.empty()) usage("--from cannot be combined with --request");
   if (!cli.from.empty() && !cli.shots.empty()) usage("--from cannot be combined with --shots");
   if (cli.spec.frames > 0 && cli.spec.seconds) usage("--frames and --seconds cannot both be set");
@@ -323,7 +358,7 @@ RenderCli parse_args(const std::vector<std::string>& args) {
   return cli;
 }
 
-std::vector<ShotEntry> load_shots_json(const std::string& raw) {
+std::vector<ShotEntry> load_shots_json(const std::string& raw, int* doc_context_frames = nullptr) {
   std::string text;
   if (!raw.empty() && raw.front() == '@') {
     text = resolve_prompt_text(raw);
@@ -341,6 +376,10 @@ std::vector<ShotEntry> load_shots_json(const std::string& raw) {
                                                     ? &doc["shots"]
                                                     : nullptr);
   if (!arr || arr->empty()) throw std::runtime_error("--shots: expected a non-empty JSON array of shots");
+  if (doc_context_frames && doc.is_object() && doc.contains("context_frames") && !doc["context_frames"].is_null()) {
+    const nlohmann::json& cf = doc["context_frames"];
+    *doc_context_frames = parse_context_frames("context_frames", cf.is_string() ? cf.get<std::string>() : cf.dump());
+  }
   std::vector<ShotEntry> shots;
   shots.reserve(arr->size());
   for (std::size_t i = 0; i < arr->size(); ++i) {
@@ -356,6 +395,18 @@ std::vector<ShotEntry> load_shots_json(const std::string& raw) {
     if (spec_obj.contains("continue") && spec_obj["continue"].is_boolean()) {
       entry.chain = spec_obj["continue"].get<bool>();
       spec_obj.erase("continue");
+    }
+    if (spec_obj.contains("context_frames")) {
+      const nlohmann::json& cf = spec_obj["context_frames"];
+      if (!cf.is_null())
+        entry.context_frames = parse_context_frames("context_frames", cf.is_string() ? cf.get<std::string>() : cf.dump());
+      spec_obj.erase("context_frames");
+    }
+    for (const char* chained : {"context_video", "context_audio"}) {
+      if (!spec_obj.contains(chained) || !spec_obj[chained].is_string() || !is_chain_word(spec_obj[chained].get<std::string>()))
+        continue;
+      entry.context_prev = entry.context_prev || std::string_view(chained) == "context_video";
+      spec_obj.erase(chained);
     }
     entry.has_refs = spec_obj.contains("ref") || spec_obj.contains("refs");
     entry.has_seed = spec_obj.contains("seed") && !spec_obj["seed"].is_null();
@@ -609,6 +660,23 @@ tela_outputs render_with_hud(const Engine& engine, const tela_inputs& inputs, co
   return engine.render(inputs);
 }
 
+void save_sidecars(const RenderCli& cli, const tela_outputs& out, const Engine& engine) {
+  if (!cli.save_latent.empty()) {
+    tela_output_spec spec{};
+    tela_get_output_spec(engine.handle, &spec);
+    if (!out.latent || spec.latent_c <= 0 || spec.latent_t <= 0 || spec.latent_h <= 0 || spec.latent_w <= 0)
+      throw std::runtime_error("the render returned no latent to --save-latent");
+    engine::write_latent(cli.save_latent, std::span<const float>(out.latent, out.latent_floats), spec.latent_c,
+                         spec.latent_t, spec.latent_h, spec.latent_w);
+    log("saved", cli.save_latent.string());
+  }
+  if (!cli.save_audio_pcm.empty()) {
+    if (!out.audio || out.audio_samples <= 0) throw std::runtime_error("the render returned no audio to --save-audio-pcm");
+    engine::write_pcm(cli.save_audio_pcm, std::span<const float>(out.audio, std::size_t(out.audio_samples) * 2));
+    log("saved", cli.save_audio_pcm.string());
+  }
+}
+
 std::string asset_stem(std::string_view spec) {
   const std::size_t sep = spec.find_last_of("/\\");
   const std::size_t base_start = (sep == std::string_view::npos) ? 0 : sep + 1;
@@ -768,6 +836,11 @@ void run_clips(const RenderCli& cli) {
       tela_get_output_spec(engine.handle, &out_meta);
       const double fps = out_meta.fps > 0.f ? double(out_meta.fps) : 24.0;
       flush_write();
+      save_sidecars(cli, out, engine);
+      if (!out.frames && !is_latent_out) {
+        if (!cli.output.empty()) log("skipped", "no decoded frames (--skip-decode on): not writing " + cli.output.string());
+        continue;
+      }
       const output_name::Fields post_fields =
           is_latent_out ? pre_fields : make_fields(i, meta, out.width, out.height, out.frame_count);
       auto reserved = std::make_shared<output_name::ReservedPath>(output_name::reserve(out_spec, post_fields));
@@ -821,6 +894,59 @@ void run_clips(const RenderCli& cli) {
   }
 }
 
+int shot_context_frames(const ShotEntry& sh, const ShotFrames& sf, std::size_t idx, int base_frames) {
+  if (idx == 0 || !sf.chains_prev) return 0;
+  if (sh.context_frames >= 0) return sh.context_frames;
+  if (sh.context_prev && base_frames == 0) return k_default_shot_context_frames;
+  return base_frames;
+}
+
+struct ShotContextFiles {
+  fs::path video, audio;
+};
+
+ShotContextFiles write_shot_context(const tela_outputs& out, int frames, double fps, const fs::path& stem,
+                                    const engine::VideoEncodeOptions& encode) {
+  ShotContextFiles files;
+  if (!out.frames || out.frame_count < frames) return files;
+  tela_outputs tail = out;
+  tail.frames = out.frames + std::size_t(out.frame_count - frames) * out.width * out.height * 3;
+  tail.frame_count = frames;
+  tail.audio = nullptr, tail.audio_samples = 0;
+  engine::VideoEncodeOptions near_lossless = encode;
+  near_lossless.crf = 12;
+  files.video = fs::path(stem).concat("_ctx.mp4");
+  engine::write_clip(tail, files.video, near_lossless, fps);
+  const int audio_n = int(std::lround(double(frames) / fps * out.audio_rate));
+  if (out.audio && out.audio_samples >= audio_n && audio_n > 0) {
+    files.audio = fs::path(stem).concat("_ctx.f32");
+    engine::write_pcm(files.audio, std::span<const float>(out.audio + std::size_t(out.audio_samples - audio_n) * 2,
+                                                          std::size_t(audio_n) * 2));
+  }
+  return files;
+}
+
+struct TrimmedShot {
+  tela_outputs view;
+  std::vector<float> audio;
+};
+
+TrimmedShot trim_context_overlap(const tela_outputs& out, int overlap) {
+  TrimmedShot t{out, {}};
+  if (overlap <= 0 || out.frame_count <= overlap) return t;
+  t.view.frames = out.frames + std::size_t(overlap) * out.width * out.height * 3;
+  t.view.frame_count = out.frame_count - overlap;
+  if (!out.audio || out.audio_samples <= 0) return t;
+  const int cut = std::min(out.audio_samples, int(std::lround(double(overlap) / 24.0 * out.audio_rate)));
+  t.audio.assign(out.audio + std::size_t(cut) * 2, out.audio + std::size_t(out.audio_samples) * 2);
+  const int fade = std::min(int(t.audio.size() / 2), out.audio_rate / 100);
+  for (int s = 0; s < fade; ++s)
+    for (int c = 0; c < 2; ++c) t.audio[std::size_t(s) * 2 + c] *= float(s) / float(fade);
+  t.view.audio = t.audio.empty() ? nullptr : t.audio.data();
+  t.view.audio_samples = int(t.audio.size() / 2);
+  return t;
+}
+
 void run_shots(const RenderCli& cli) {
   if (!cli.batch_guides.empty()) throw std::runtime_error("--shots cannot be combined with --guides");
   if (cli.has_prompt) throw std::runtime_error("--shots cannot be combined with --prompt");
@@ -841,7 +967,9 @@ void run_shots(const RenderCli& cli) {
   const std::string cli_ff = role_value(cli.spec.options, engine::OptionRole::first_frame);
   const std::string cli_lf = role_value(cli.spec.options, engine::OptionRole::last_frame);
 
-  const std::vector<ShotEntry> shots = load_shots_json(cli.shots);
+  int doc_context_frames = 0;
+  const std::vector<ShotEntry> shots = load_shots_json(cli.shots, &doc_context_frames);
+  const int base_context = cli.has_shots_context ? cli.shots_context : doc_context_frames;
   for (std::size_t i = 0; i < shots.size(); ++i) {
     const ShotEntry& sh = shots[i];
     const std::string tag = "--shots: shot " + std::to_string(i + 1) + ": ";
@@ -894,20 +1022,41 @@ void run_shots(const RenderCli& cli) {
     ~DirCleanup() { std::error_code ec; fs::remove_all(dir, ec); }
   } cleanup{tmp_dir};
 
+  std::vector<int> context_frames(shots.size(), 0);
+  for (std::size_t i = 0; i < shots.size(); ++i)
+    context_frames[i] = shot_context_frames(shots[i], resolve_shot_frames(shots[i], cli_ff, cli_lf, ff_key, lf_key, i, shots.size()),
+                                            i, base_context);
+  const bool uses_context = std::any_of(context_frames.begin(), context_frames.end(), [](int n) { return n > 0; });
+  const std::string ctx_video_key = role_key(engine::OptionRole::context_video);
+  const std::string ctx_audio_key = role_key(engine::OptionRole::context_audio);
+
   std::vector<fs::path> shot_mp4s;
   shot_mp4s.reserve(shots.size());
   fs::path prev_last_frame;
   const int req_w = cli.spec.width, req_h = cli.spec.height;
+  ShotContextFiles prev_context;
   int final_w = cli.spec.width, final_h = cli.spec.height, total_frames = 0;
 
   for (std::size_t i = 0; i < shots.size(); ++i) {
     const ShotEntry& sh = shots[i];
     const ShotFrames sf = resolve_shot_frames(sh, cli_ff, cli_lf, ff_key, lf_key, i, shots.size());
-    const std::string ff =
-        sf.chains_prev ? (prev_last_frame.empty() ? "off" : parse::utf8_from_path(prev_last_frame)) : sf.first;
+    const int ctx_n = context_frames[i];
+    const bool has_context = ctx_n > 0 && !prev_context.video.empty();
+    const std::string ff = has_context ? "off"
+                           : sf.chains_prev ? (prev_last_frame.empty() ? "off" : parse::utf8_from_path(prev_last_frame))
+                                            : sf.first;
     const RefBundle& eff_refs = sh.has_refs ? sh.refs : cli.refs;
-    engine.set(build_shot_options(cli.spec.options, sh.spec.options, ff_key, ff, lf_key, sf.last,
-                                  prompt_refs_value(eff_refs)));
+    std::vector<std::string> delta = build_shot_options(cli.spec.options, sh.spec.options, ff_key, ff, lf_key, sf.last,
+                                                        prompt_refs_value(eff_refs));
+    if (uses_context && !ctx_video_key.empty() && !ctx_audio_key.empty()) {
+      delta.push_back(ctx_video_key + "=" +
+                      (has_context ? parse::utf8_from_path(prev_context.video) + ":" + std::to_string(ctx_n) : std::string("off")));
+      delta.push_back(ctx_audio_key + "=" +
+                      (!has_context ? std::string("auto")
+                       : prev_context.audio.empty() ? std::string("off")
+                                                    : parse::utf8_from_path(prev_context.audio)));
+    }
+    engine.set(delta);
 
     const int eff_frames =
         (sh.spec.frames > 0 || sh.spec.seconds) ? resolve_frames_for_fps(sh.spec, shot_fps) : cli_default_frames;
@@ -922,13 +1071,19 @@ void run_shots(const RenderCli& cli) {
     const tela_outputs out = render_with_hud(engine, inputs, label, cli.preview_scale, detach, had_preview);
     final_w = out.width;
     final_h = out.height;
-    total_frames += out.frame_count;
 
     const fs::path shot_mp4 = tmp_dir / (label + ".mp4");
     tela_output_spec out_spec_v{};
     tela_get_output_spec(engine.handle, &out_spec_v);
-    engine::write_clip(out, shot_mp4, cli.spec.video_encode, out_spec_v.fps > 0.f ? double(out_spec_v.fps) : shot_fps);
+    const double out_fps = out_spec_v.fps > 0.f ? double(out_spec_v.fps) : shot_fps;
+    const TrimmedShot kept = trim_context_overlap(out, has_context ? ctx_n : 0);
+    total_frames += kept.view.frame_count;
+    engine::write_clip(kept.view, shot_mp4, cli.spec.video_encode, out_fps);
     shot_mp4s.push_back(shot_mp4);
+
+    prev_context = {};
+    const int next_ctx = i + 1 < shots.size() ? context_frames[i + 1] : 0;
+    if (next_ctx > 0) prev_context = write_shot_context(out, next_ctx, out_fps, tmp_dir / label, cli.spec.video_encode);
 
     if (out.frames && out.frame_count > 0) {
       prev_last_frame = tmp_dir / (label + "_last.png");

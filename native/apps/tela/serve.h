@@ -60,9 +60,16 @@ struct RenderResult {
   int height = 0;
   int audio_samples = 0;
   int audio_rate = 0;
+  int latent_c = 0, latent_t = 0, latent_h = 0, latent_w = 0;
 };
 
 using ProgressFn = std::function<void(int)>;
+
+struct RenderStatus {
+  bool busy = false;
+  std::string stage = "idle";
+  int step = 0, steps = 0, block = 0, blocks = 0, pct = 0;
+};
 
 struct RenderBackend {
   std::function<RenderResult(const RenderSpec&, const ProgressFn&)> render;
@@ -70,6 +77,7 @@ struct RenderBackend {
   std::function<std::pair<std::uint64_t, std::uint64_t>()> vram_mb;
   std::function<engine::ResidencyStatus()> residency_status;
   std::function<void()> cancel;
+  std::function<RenderStatus()> status;
   std::function<nlohmann::json()> list_models;
   std::function<std::optional<engine::ModelSpec>(std::string_view)> resolve_spec;
   std::function<const engine::Family*(std::string_view)> resolve_family;

@@ -23,6 +23,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <cstring>
 #include <format>
 #include <functional>
@@ -634,7 +638,7 @@ void run_dwd_head(Model& model, const Request& request, const DwdCapture& captur
   }
   const std::unique_ptr<SolH3DWDHead> head = SolH3DWDHead::load(request.dwd_adapter, stream);
   DwdOutput dwd = head->decode(capture.video_h, capture.t_emb, request.video_t, request.video_h, request.video_w,
-                               model.arena, stream);
+                               model.arena, request.dwd_rgb_fold, stream);
   result.dwd_frames = std::move(dwd.frames);
   result.dwd_frame_count = dwd.frame_count;
   result.dwd_width = dwd.width;
@@ -644,6 +648,7 @@ void run_dwd_head(Model& model, const Request& request, const DwdCapture& captur
 struct DitShape {
   int rows = 0, text = 0, ref_rows = 0, max_sparse_rows = 0;
   int steps = 1, timesteps = 4, range_count = 0, step_ranges_cap = 0, hist = 1, video_head_rows = 0, audio_head_rows = 0;
+  int audio_rows = 0, video_rows = 0;
   std::size_t floats = 0, video_floats = 0, audio_floats = 0, cond_video = 0, cond_audio = 0;
   bool has_mask = false, has_step_noise = false, has_dyn_layout = false, use_row_mod = false, has_cfg = false;
   coarse::Footprint spectral;
@@ -740,7 +745,7 @@ void fill_vmm_spans(std::size_t used, std::size_t non_block, const std::array<st
   }
 }
 
-DitShape make_dit_shape(const Request& request, std::span<const EvalPoint> evals) {
+DitShape make_dit_shape(const Model& model, const Request& request, std::span<const EvalPoint> evals) {
   if (request.video_h % 2 || request.video_w % 2)
     throw std::runtime_error("request: the video latent's h and w must be even");
   DitShape s;
@@ -788,9 +793,27 @@ DitShape make_dit_shape(const Request& request, std::span<const EvalPoint> evals
   }
   if (has_video_head_t) s.video_head_rows = video_segment_rows(request.layout);
   if (has_audio_head_t) s.audio_head_rows = audio_segment_rows(request.layout);
-  s.ref_rows = std::max(0, max_over_layouts(request, s.has_cfg, [](const layout::Layout& l) {
-                          return l.ref_video_end - l.ref_video_begin;
+  s.ref_rows = std::max(0, max_over_layouts(request, s.has_cfg, [&](const layout::Layout& l) {
+                          const RowSpan span = ref_lora_span(model, l);
+                          return span.end - span.begin;
                         }));
+  if (model.ref_lora != nullptr && model.ref_lora->row_kind() == RowKind::audio)
+    log("audio_lora", std::format("anyflow audio-only LoRA active: audio_rows={} of {} total rows, blocks={} slots={}, "
+                                  "video rows untouched", s.ref_rows, request.layout.rows,
+                                  model.ref_lora->active_block_count(), model.ref_lora->slot_count()));
+  s.audio_rows = max_over_layouts(request, s.has_cfg, [](const layout::Layout& l) {
+    int rows = 0;
+    for (const layout::Segment& segment : l.segments)
+      if (segment.kind == layout::Kind::audio) rows += segment.end - segment.begin;
+    return rows;
+  });
+  s.video_rows = max_over_layouts(request, s.has_cfg, [](const layout::Layout& l) {
+    int rows = 0;
+    for (const layout::Segment& segment : l.segments)
+      if (segment.kind == layout::Kind::video) rows += segment.end - segment.begin;
+    return rows;
+  });
+
   s.max_sparse_rows = max_over_layouts(request, s.has_cfg, [](const layout::Layout& l) {
     return plan::spark::sparse_rows(l.plan);
   });
@@ -900,7 +923,8 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.control_c, has_control ? std::size_t(s.rows) * hidden : 0, inputs, head);
   slots.add(b.video_rows, s.video_floats, inputs, inputs);
   slots.add(b.audio_rows, s.audio_floats, inputs, inputs);
-  slots.add(b.adaln, std::size_t(s.timesteps) * modalities * 6 * hidden, attention_in, mlp);
+  slots.add(b.adaln, std::size_t(s.timesteps) * (model.weights.dwd_rows.enabled ? 2 : 1) * modalities * 6 * hidden,
+            attention_in, mlp);
   if (request) {
     slots.add(b.plan_scratch,
               max_over_layouts(*request, s.has_cfg, [&](const layout::Layout& l) { return plan::scratch_bytes(mode_attn, l.plan, heads); }),
@@ -917,6 +941,14 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
       slots.add(b.block_hdr_stage, hdr, attention_in, mlp);
   }
   slots.add(b.head_adaln, std::size_t(s.timesteps) * 2 * hidden, head, head);
+  const bool has_f1 = model.weights.f1_audio.enabled;
+  const bool has_vmlp = model.weights.f1_audio.video_mlp_enabled;
+  const std::size_t f1_audio_rows = has_f1 ? std::size_t(s.audio_rows) : 0;
+  const std::size_t f1_video_rows = has_vmlp ? std::size_t(std::min(s.video_rows, k_video_mlp_chunk)) : 0;
+  slots.add(b.f1_h_pre, (f1_audio_rows + f1_video_rows) * hidden, setup, head);
+  slots.add(b.f1_m_ref, std::max(f1_audio_rows, f1_video_rows) * hidden, setup, head);
+  slots.add(b.f1_ranges, (has_f1 || has_vmlp) ? std::size_t(s.step_ranges_cap) : 0, setup, head);
+  slots.add(b.f1_head_adaln, has_f1 ? std::size_t(2) * hidden : 0, setup, head);
   slots.add(b.head_rows, std::max(s.video_floats, s.audio_floats), head, head);
   if (model.weights.head.is_dynamic()) {
     slots.add(b.head_scratch.dyn_w, model.weights.head.dyn_weight_elems(), head, head);
@@ -1052,7 +1084,7 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
                       cudaStream_t stream) {
   const Weights& w = model.weights;
   const std::vector<EvalPoint> evals = eval_schedule(request.sampler, request.sigmas);
-  const DitShape shape = make_dit_shape(request, evals);
+  const DitShape shape = make_dit_shape(model, request, evals);
   const bool use_liteca = attention.step_cache == plan::StepCache::liteca;
   const int m_va = use_liteca ? (audio_segment_rows(request.layout) + video_segment_rows(request.layout)) : 0;
   auto [plan, liteca_host_history] = pick_dit_plan(
@@ -1179,9 +1211,145 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
                   model.buffers.head_groups, model.buffers.branch_streamed ? "on" : "off", peak_mib));
 }
 
+
+constexpr int k_tone_phases = 5;
+
+bool read_tone_anchor(const std::filesystem::path& path, std::vector<double>& ref) {
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec)) return false;
+  const std::string name = path.string();
+  std::ifstream in(path);
+  std::string header;
+  if (!in || !std::getline(in, header))
+    throw parse::ValidationError("tone-anchor: cannot read " + name, "tone-anchor");
+  const std::string want = std::format("tela-tone-anchor v1 channels={} phases={}", latent_channels, k_tone_phases);
+  while (!header.empty() && (header.back() == '\r' || header.back() == ' ')) header.pop_back();
+  if (header != want)
+    throw parse::ValidationError("tone-anchor: " + name + " has header '" + header + "', expected '" + want + "'", "tone-anchor");
+  ref.assign(std::size_t(latent_channels) * k_tone_phases, 0.0);
+  for (double& v : ref)
+    if (!(in >> v) || !std::isfinite(v))
+      throw parse::ValidationError("tone-anchor: " + name + " is malformed (expected " +
+                                       std::to_string(ref.size()) + " finite values)", "tone-anchor");
+  std::string extra;
+  if (in >> extra) throw parse::ValidationError("tone-anchor: " + name + " has trailing data", "tone-anchor");
+  return true;
+}
+
+void write_tone_anchor(const std::filesystem::path& path, const std::vector<double>& ref) {
+  std::filesystem::path tmp = path;
+  tmp += ".tmp";
+  {
+    std::ofstream out(tmp, std::ios::trunc);
+    out << std::format("tela-tone-anchor v1 channels={} phases={}\n", latent_channels, k_tone_phases);
+    char buf[64];
+    for (const double v : ref) {
+      std::snprintf(buf, sizeof buf, "%.9g\n", v);
+      out << buf;
+    }
+    out.flush();
+    if (!out) throw std::runtime_error("tone-anchor: cannot write " + tmp.string());
+  }
+  std::error_code ec;
+  std::filesystem::rename(tmp, path, ec);
+  if (ec) throw std::runtime_error("tone-anchor: cannot rename " + tmp.string() + " to " + path.string() + ": " + ec.message());
+}
+
+void apply_tone_anchor(const Request& request, float* denoised, int h, int w, int step, int steps, cudaStream_t stream) {
+  if (request.tone_anchor.empty()) return;
+  const int max_step = steps - 2;
+  if (steps < 3) {
+    static bool logged = false;
+    if (!logged) log("tone-anchor", std::format("needs >= 3 steps, got {}; skipped", steps)), logged = true;
+    return;
+  }
+  const int t = request.video_t;
+  if (step > max_step || t <= 0) return;
+  constexpr int P = k_tone_phases;
+  const std::size_t plane = std::size_t(h) * w, total = std::size_t(latent_channels) * t * plane;
+  std::vector<float> host(total);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  CUDA_CHECK(cudaMemcpy(host.data(), denoised, total * sizeof(float), cudaMemcpyDeviceToHost));
+  std::vector<double> mean(std::size_t(latent_channels) * t);
+  for (int c = 0; c < latent_channels; ++c)
+    for (int f = 0; f < t; ++f) {
+      const float* p = host.data() + (std::size_t(c) * t + f) * plane;
+      double sum = 0.0;
+      for (std::size_t i = 0; i < plane; ++i) sum += p[i];
+      mean[std::size_t(c) * t + f] = sum / double(plane);
+    }
+  std::vector<double> ref;
+  const bool from_file = read_tone_anchor(request.tone_anchor, ref);
+  if (!from_file) {
+    ref.assign(std::size_t(latent_channels) * P, 0.0);
+    for (int c = 0; c < latent_channels; ++c)
+      for (int p = 0; p < P; ++p) {
+        int n = 0;
+        for (int f = p; f < t; f += P) ref[std::size_t(c) * P + p] += mean[std::size_t(c) * t + f], ++n;
+        if (n > 0) ref[std::size_t(c) * P + p] /= n;
+      }
+    if (step == max_step) write_tone_anchor(request.tone_anchor, ref);
+  }
+  if (step < max_step)
+    for (int c = 0; c < latent_channels; ++c) {
+      double level = 0.0;
+      for (int f = 0; f < t; ++f) level += ref[std::size_t(c) * P + f % P] / t;
+      for (int p = 0; p < P; ++p) ref[std::size_t(c) * P + p] = level;
+    }
+  const int apply_from = from_file ? std::clamp(request.tone_anchor_skip_t, 0, t) : 0;
+  double max_dev = 0.0;
+  for (int c = 0; c < latent_channels; ++c)
+    for (int f = apply_from; f < t; ++f) {
+      float* p = host.data() + (std::size_t(c) * t + f) * plane;
+      const double shift = ref[std::size_t(c) * P + f % P] - mean[std::size_t(c) * t + f];
+      max_dev = std::max(max_dev, std::abs(shift));
+      for (std::size_t i = 0; i < plane; ++i) p[i] = float(p[i] + shift);
+    }
+  CUDA_CHECK(cudaMemcpy(denoised, host.data(), total * sizeof(float), cudaMemcpyHostToDevice));
+  log("tone-anchor", std::format("step={} {}x{} ref={} skip_t={} max_dev={:.4f}", step, h, w, from_file ? "file" : "self", apply_from, max_dev));
+}
+
+constexpr int k_x0_tail_max_t = 17;
+
+struct X0Tail {
+  Arena arena;
+  float* dev = nullptr;
+  int t = 0;
+  bool captured = false;
+
+  void reserve(const Request& request) {
+    if (!request.capture_x0_prev || request.sigmas.size() < 3) return;
+    t = std::min(request.video_t, k_x0_tail_max_t);
+    arena.resize(std::size_t(latent_channels) * t * request.video_h * request.video_w * sizeof(float));
+    dev = reinterpret_cast<float*>(arena.at(0));
+  }
+
+  void capture(const Request& request, const float* denoised, int h, int w, cudaStream_t stream) {
+    if (h != request.video_h || w != request.video_w) {
+      log("context", std::format("save-x0-tail: step N-1 ran at {}x{} (not full {}x{}), tail not captured", w * 16, h * 16,
+                                 request.video_w * 16, request.video_h * 16));
+      return;
+    }
+    const std::size_t plane = std::size_t(h) * w, run = std::size_t(t) * plane * sizeof(float);
+    CUDA_CHECK(cudaMemcpy2DAsync(dev, run, denoised + std::size_t(request.video_t - t) * plane,
+                                 std::size_t(request.video_t) * plane * sizeof(float), run, latent_channels,
+                                 cudaMemcpyDeviceToDevice, stream));
+    captured = true;
+  }
+
+  void download(const Request& request, Result& result, cudaStream_t stream) const {
+    if (!captured) return;
+    result.x0_prev_video.resize(std::size_t(latent_channels) * t * request.video_h * request.video_w);
+    CUDA_CHECK(cudaMemcpyAsync(result.x0_prev_video.data(), dev, result.x0_prev_video.size() * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream));
+    result.x0_prev_t = t, result.x0_prev_h = request.video_h, result.x0_prev_w = request.video_w;
+  }
+};
+
 void run_denoise_loop(Model& model, const Request& request, const plan::Settings& planned_attention,
                       std::span<const EvalPoint> evals, bool has_cfg, bool has_dwd, CfgState& cfg, Arena& dwd_cap_arena,
-                      DwdCapture& dwd_capture, Result& result, const TimerEvents& timer, cudaStream_t stream) {
+                      DwdCapture& dwd_capture, X0Tail& x0_tail, Result& result, const TimerEvents& timer,
+                      cudaStream_t stream) {
   const plan::Settings attention = coarse::stage_attention(request, planned_attention);
   if (has_dwd && has_cfg)
     throw std::runtime_error("dwd_adapter: --dwd-adapter does not support CFG (--cfg > 1.0); use --cfg 1.0 or omit --dwd-adapter");
@@ -1306,11 +1474,15 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       }
     }
     mask_output(request, b.latents, ev.step, b.denoised, stream);
+    apply_tone_anchor(request, b.denoised, request.video_h, request.video_w, ev.step, steps, stream);
+    if (x0_tail.dev != nullptr && ev.step == steps - 2) x0_tail.capture(request, b.denoised, request.video_h, request.video_w, stream);
   };
 
   auto run_one_step = [&](int step, int eval_idx, bool sub, bool skip) {
     if (skip) {
       cache.run_cached_step(attention, request, b, hist, step, steps, &noise_stage, stream);
+      if (x0_tail.dev != nullptr && step == steps - 2)
+        x0_tail.capture(request, b.denoised, request.video_h, request.video_w, stream);
       return;
     }
     const bool stop_here = early_stop && (step == run_steps - 1);
@@ -1535,8 +1707,10 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
 
   Arena dwd_cap_arena;
   DwdCapture dwd_capture{};
-  run_denoise_loop(model, request, eff_attn, evals, has_cfg, has_dwd, cfg, dwd_cap_arena, dwd_capture, result, timer,
-                   stream);
+  X0Tail x0_tail;
+  x0_tail.reserve(request);
+  run_denoise_loop(model, request, eff_attn, evals, has_cfg, has_dwd, cfg, dwd_cap_arena, dwd_capture, x0_tail, result,
+                   timer, stream);
 
   const float* out_src = (request.stop_after_step > 0) ? b.denoised : b.x;
   result.video.resize(video_floats);
@@ -1545,6 +1719,7 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
   {
     gpu::StreamSyncGuard d2h_guard{stream};
     CUDA_CHECK(cudaMemcpyAsync(result.video.data(), out_src, video_floats * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    x0_tail.download(request, result, stream);
     if (!result.audio.empty())
       CUDA_CHECK(cudaMemcpyAsync(result.audio.data(), out_src + video_floats, result.audio.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     if (!result.audio_state.empty())

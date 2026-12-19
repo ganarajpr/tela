@@ -114,6 +114,14 @@ __device__ __forceinline__ void load_head_row(const __nv_bfloat16* base, const _
   apply_norm_rope(x, norm, src.rope, src.eps, e, lane);
 }
 
+__device__ __forceinline__ void load_k_row(const Source& src, int e, int h, int lane, float (&x)[4]) {
+  load_head_row(src.k, src.k_norm, src, e, h, lane, x);
+  if (src.input == Input::qkv && e < src.k_boost_rows) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) x[i] *= src.k_boost;
+  }
+}
+
 __device__ __forceinline__ void rotate(float (&x)[4], int lane) {
   constexpr std::uint64_t lo = 0x9E3779B97F4A7C15ull, hi = 0xBF58476D1CE4E5B9ull;
 #pragma unroll

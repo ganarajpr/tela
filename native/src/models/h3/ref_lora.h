@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string_view>
@@ -36,9 +37,16 @@ struct RefBlock {
   bool has_qkv() const noexcept { return active(q) || active(k) || active(v); }
 };
 
+enum class RowKind : std::uint8_t { ref_video, audio };
+
 class RefLora {
  public:
-  static std::unique_ptr<RefLora> open(const std::filesystem::path& file, const RefDims& dims, float strength = 1.f);
+  // last_block >= 0 (audio rows only): load no LoRA slots past that block, e.g. so pi-H3 F1 alone owns blocks 46-49.
+  static std::unique_ptr<RefLora> open(const std::filesystem::path& file, const RefDims& dims, float strength = 1.f,
+                                       RowKind kind = RowKind::ref_video, int last_block = -1);
+  RowKind row_kind() const noexcept { return kind_; }
+  int active_block_count() const noexcept { return int(active_blocks_.size()); }
+  int slot_count() const noexcept { return slot_total_; }
   ~RefLora();
   RefLora(const RefLora&) = delete;
   RefLora& operator=(const RefLora&) = delete;
@@ -83,6 +91,8 @@ class RefLora {
     std::array<lora::Factors, 6> slots{};
   };
 
+  RowKind kind_ = RowKind::ref_video;
+  int slot_total_ = 0;
   RefDims dims_{};
   std::unique_ptr<Pinned> pinned_;
   std::vector<BlockMeta> blocks_;

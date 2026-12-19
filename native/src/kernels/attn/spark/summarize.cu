@@ -48,7 +48,7 @@ __global__ void __launch_bounds__(threads)
       uint2 packed;
       float x[4];
       if constexpr (is_qkv) {
-        load_head_row(src.k, src.k_norm, src, e, h, lane, x);
+        load_k_row(src, e, h, lane, x);
         packed = pack_bf16x4(x);
         unpack_bf16x4(packed, x);
       } else {

@@ -50,7 +50,7 @@ struct VideoEncodeFlags {
 };
 
 struct RenderSpec {
-  std::string prompt, prompt_neg, model, size, out;
+  std::string prompt, prompt_neg, model, size, out, last_frame_out, audio_pcm_out, latent_out;
   std::vector<std::string> refs, options;
   int width = 0, height = 0, frames = 0;
   std::optional<double> seconds;
@@ -215,6 +215,7 @@ const engine::OptionDef* find_known_role(engine::OptionRole role, const engine::
 bool has_prompt_source(std::span<const std::string> opts, const engine::Family* family = nullptr) noexcept;
 bool has_option_key(std::span<const std::string> opts, std::string_view key);
 std::string find_option_value(std::span<const std::string> opts, std::string_view key);
+bool wants_skip_decode(const RenderSpec& spec);
 
 void validate_model_id(std::string_view requested);
 void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_view value, SpecPolicy policy,

@@ -108,6 +108,22 @@ std::string json_scalar_to_string(std::string_view param, const nlohmann::json& 
   throw BadRequest("'" + std::string(param) + "' must be a scalar value", std::string(param));
 }
 
+bool is_context_role(engine::OptionRole role) noexcept {
+  return role == engine::OptionRole::context_video || role == engine::OptionRole::context_audio;
+}
+
+bool is_context_keyword(std::string_view value) {
+  const std::string low = ascii_lower(parse::split_path_frames(value).path);
+  return low == "auto" || low == "prev" || low == "chain";
+}
+
+std::string resolve_context_media(const MediaResolver& res, std::string_view param, std::string_view value) {
+  if (is_context_keyword(value)) return std::string(value);
+  const parse::PathFrames split = parse::split_path_frames(value);
+  if (!split.has_frames) return res.resolve_media(param, value);
+  return res.resolve_media(param, split.path) + ":" + std::string(value.substr(split.path.size() + 1));
+}
+
 bool is_bare_asset_spec(std::string_view value, bool allow_colon_suffix) noexcept {
   if (parse::has_drive_prefix(value) || value.find("..") != std::string_view::npos ||
       value.find('/') != std::string_view::npos || value.find('\\') != std::string_view::npos)
@@ -783,6 +799,11 @@ std::string find_option_value(std::span<const std::string> opts, std::string_vie
   return out;
 }
 
+bool wants_skip_decode(const RenderSpec& spec) {
+  const std::string low = ascii_lower(find_option_value(spec.options, "skip-decode"));
+  return low == "on" || low == "1" || low == "true";
+}
+
 void validate_model_id(std::string_view requested) {
   if (!requested.empty() && !is_bare_asset_spec(requested, false))
     throw BadRequest("'model' must be a bare checkpoint name without path separators or traversal", "model", 400, "invalid_value");
@@ -872,6 +893,14 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
     spec.out = std::string(value);
     return;
   }
+  if (key == "last-frame-out" || key == "audio-pcm-out" || key == "latent-out") {
+    if (policy == SpecPolicy::http_upload)
+      throw BadRequest("'" + key + "' is not allowed over HTTP", param, 400, "invalid_value");
+    if (value.empty()) throw BadRequest("'" + key + "' must not be empty", param);
+    (key == "last-frame-out" ? spec.last_frame_out : key == "latent-out" ? spec.latent_out : spec.audio_pcm_out) =
+        std::string(value);
+    return;
+  }
   if (key == "ref" || key == "refs") {
     spec.refs.push_back(trusted_upload_path ? std::string(value) : res.resolve_media(param, value));
     return;
@@ -881,9 +910,14 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
   if (!def) throw BadRequest("unknown option '" + key + "'", param, 400, "unknown_parameter");
   if (policy == SpecPolicy::http_upload) {
     const std::string low = ascii_lower(value);
-    if (def->http == engine::HttpPolicy::deny)
+    const bool local_x0_path =
+        res.allow_local_paths && def->kind == engine::OptionKind::host_path && (key == "save-x0-tail" || key == "context-x0" || key == "tone-anchor");
+    if (def->http == engine::HttpPolicy::deny && !local_x0_path) {
       throw BadRequest("option '" + key + "' is not allowed over HTTP", param, 400, "invalid_value");
-    if (def->http == engine::HttpPolicy::bare_model_id && low != "none" && low != "off" &&
+    }
+    if (local_x0_path && value.empty()) throw BadRequest("'" + key + "' must not be empty", param);
+    const bool local_lora_path = res.allow_local_paths && key == "pih3-split-b46-lora" && !value.empty();
+    if (def->http == engine::HttpPolicy::bare_model_id && low != "none" && low != "off" && !local_lora_path &&
         !is_bare_asset_spec(value, def->repeatable || def->allow_colon_suffix))
       throw BadRequest("'" + param + "' must be a bare model identifier without path separators", param, 400, "invalid_value");
     if (def->http == engine::HttpPolicy::upload_only && !trusted_upload_path && low != "off" && low != "none" &&
@@ -891,7 +925,9 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
       const auto& field = key == "canvas" && value.starts_with("data:") ? key : param;
       try {
         const auto [media_base, media_suffix] = split_media_option_modifiers(value, key);
-        spec.options.push_back(key + "=" + res.resolve_media(field, media_base) + std::string(media_suffix));
+        spec.options.push_back(key + "=" + (is_context_role(def->role) ? resolve_context_media(res, field, media_base)
+                                                                        : res.resolve_media(field, media_base)) +
+                               std::string(media_suffix));
       } catch (BadRequest& e) {
         if (e.param) e.param = param;
         throw;
@@ -970,6 +1006,7 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
     const bool must_be_string =
         norm == "prompt" || norm == "prompt-neg" || norm == "model" || norm == "out" || norm == "pix-fmt" ||
         norm == "video-codec" || norm == "video-preset" ||
+        norm == "last-frame-out" || norm == "audio-pcm-out" || norm == "latent-out" || norm == "spectral" ||
         (def && (def->kind == engine::OptionKind::media_input || def->kind == engine::OptionKind::model_asset ||
                  def->kind == engine::OptionKind::host_path));
     if (must_be_string && !val.is_string()) throw BadRequest("'" + raw_key + "' must be a string", raw_key);
@@ -1085,13 +1122,9 @@ void validate_local_media_inputs(const RenderSpec& spec, const engine::Family* f
     if (!has_eq) continue;
     const engine::OptionDef* def = find_known_option(k, family);
     if (!def || def->kind != engine::OptionKind::media_input) continue;
-    if (!def->repeatable) {
-      std::erase_if(active_media, [&](const auto& p) { return p.first == k; });
-    }
-    active_media.emplace_back(k, std::string(v));
-  }
-  for (const auto& [k, v] : active_media) {
-    const fs::path p = extract_media_option_path(v, k);
+    if (is_context_role(def->role) && is_context_keyword(v)) continue;
+    const fs::path p = is_context_role(def->role) ? extract_media_option_path(parse::split_path_frames(v).path, k)
+                                                  : extract_media_option_path(v, k);
     if (!p.empty() && !fs::exists(p)) {
       std::string label = k;
       std::replace(label.begin(), label.end(), '-', ' ');

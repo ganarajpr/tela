@@ -19,6 +19,8 @@ struct QkvChunkView {
   const __nv_bfloat16* k = nullptr;
   const __nv_bfloat16* v = nullptr;
   std::size_t row_stride = 0;
+  int k_boost_rows = 0;
+  float k_boost = 1.f;
 
   static QkvChunkView interleaved(const __nv_bfloat16* qkv, int heads) noexcept {
     const std::size_t width = std::size_t(heads) * head_dim;

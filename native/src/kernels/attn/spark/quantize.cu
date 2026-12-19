@@ -39,7 +39,7 @@ __global__ void __launch_bounds__(gather_threads)
     for (int i = warp; i < len; i += gather_warps) {
       const int e = map_row(t0 + i, key_permutation, order, rows, video_tokens, h);
       float x[4];
-      load_head_row(src.k, src.k_norm, src, e, h, lane, x);
+      load_k_row(src, e, h, lane, x);
       *reinterpret_cast<uint2*>(staged_k + i * head_dim + 4 * lane) = pack_bf16x4(x);
       float v[4];
       unpack_bf16x4(l2::load_u32x2_cs(src.v + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane), v);
@@ -186,7 +186,7 @@ __global__ void __launch_bounds__(gather_threads)
     if (do_k) {
       float kx[4];
       if constexpr (is_qkv) {
-        load_head_row(src.k, src.k_norm, src, e, h, lane, kx);
+        load_k_row(src, e, h, lane, kx);
         unpack_bf16x4(pack_bf16x4(kx), kx);
       } else {
         unpack_bf16x4(

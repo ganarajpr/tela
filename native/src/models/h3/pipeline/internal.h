@@ -93,6 +93,9 @@ struct RenderState {
   std::vector<model::ContextWindow> ctx_windows;
   ProgressRelay relay;
   engine::Picture first_frame_pic, last_frame_pic;
+  engine::Clip context_clip;
+  engine::Pcm context_pcm;
+  int context_x0_h = 0, context_x0_w = 0, context_x0_saved_t = 0;
   engine::KeyframeInputs keyframes;
   std::vector<engine::Keyframe> guide_clip_keyframes;
   CanvasState canvas;
@@ -116,7 +119,9 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
                  std::size_t need_bytes, std::size_t headroom_bytes, const char* reason = "ensure_vram");
 
 bool is_latent_canvas_path(const std::filesystem::path& path);
+void check_context_options(const model::Options& opts);
 void check_canvas_options(const model::Options& opts);
+void load_init_latent(const std::filesystem::path& file, tela_inputs& eff, CanvasState& canvas);
 void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack, tela_inputs& eff, CanvasState& canvas,
                     engine::inpaint::CanvasMedia& cm);
 void encode_canvas(const model::Options& opts, model::Model& model, engine::Codecs& codecs, const engine::Geometry& g,

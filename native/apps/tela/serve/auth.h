@@ -45,7 +45,7 @@ inline std::string_view presented_key(std::string_view x_api_key, std::string_vi
 }
 
 inline bool route_needs_key(std::string_view path) noexcept {
-  return path.starts_with("/v1/") || path == "/free" || path == "/render";
+  return path.starts_with("/v1/") || path == "/free" || path == "/render" || path == "/cancel";
 }
 
 inline bool is_loopback_host(std::string_view host) noexcept {

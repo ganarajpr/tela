@@ -16,6 +16,7 @@
 #include "models/common/liteca.h"
 #include "models/common/sampler.h"
 #include "models/common/vram.h"
+#include "models/h3/baked_dwd.h"
 #include "models/h3/adaln_prune.h"
 #include "models/h3/controlnet.h"
 #include "models/h3/dit_graph.h"
@@ -41,6 +42,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -73,15 +75,6 @@ struct ConfigureStage {
 
 std::string meta_quant_name(const gpu::Precision& p) {
   return p.weights == linear::Format::int8 ? "int8" : parse::ascii_lower(model::quant_label(p));
-}
-
-std::vector<lora::File> effective_loras(const model::Options& options, bool dwd_has_dit) {
-  std::vector<lora::File> files = options.loras;
-  if (dwd_has_dit && std::none_of(files.begin(), files.end(), [&](const lora::File& f) {
-        return models::h3::same_file_path(f.path, options.dwd_adapter);
-      }))
-    files.push_back({.path = options.dwd_adapter, .strength = 1.f, .apply = lora::Apply::fold});
-  return files;
 }
 
 std::vector<lora::File> loras_with(std::span<const lora::File> all, lora::Apply apply) {
@@ -135,6 +128,7 @@ std::string identity_of(const model::Options& o) {
     id += "|codec_opsd=" + (o.codec_opsd.video_drop ? std::to_string(*o.codec_opsd.video_drop) : std::string("threshold")) +
           (o.codec_opsd.is_vlm_drop ? "|vlm=1" : "|vlm=0");
   }
+  if (o.codec_opsd.lora_audio_rows) id += "|audio_lora=" + o.codec_opsd.lora.string() + ":" + std::to_string(o.codec_opsd.lora_strength);
   if (o.pack.is_remake) id += "|remake=1";
   return id;
 }
@@ -175,12 +169,22 @@ void check_control_options(const model::Options& opts, bool check_render_inputs)
   if (check_render_inputs) engine::check_file(opts.control, "control");
 }
 
-void check_files(const model::Options& opts, bool check_render_inputs = false) {
+void check_files(const model::Options& opts, bool check_render_inputs = false, bool for_quantize = false) {
   engine::check_file(opts.checkpoint, "checkpoint");
   for (const lora::File& f : opts.loras) engine::check_file(f.path, "LoRA");
   if (!opts.dwd_adapter.empty()) {
     engine::check_file(opts.dwd_adapter, "DWD adapter");
     model::SolH3DWDHead::validate(opts.dwd_adapter);
+  }
+  if (!opts.pih3_f1_audio_donor.empty()) engine::check_file(opts.pih3_f1_audio_donor, "pih3-f1-audio donor");
+  if (!opts.pih3_split_b46_lora.empty()) engine::check_file(opts.pih3_split_b46_lora, "pih3-split-b46 LoRA");
+  if (opts.is_dwd_rows_video) {
+    if (opts.dwd_adapter.empty() || !model::has_dit_adapter_tensors(opts.dwd_adapter))
+      throw std::runtime_error("--dwd-adapter-rows video needs a --dwd-adapter that carries DiT weights (pi-H3)");
+    if (!opts.is_pih3_f1_audio && !for_quantize)
+      throw std::runtime_error("--dwd-adapter-rows video needs --pih3-f1-audio on (it supplies the base blocks 46-49 MLP and the base audio head)");
+    if (!opts.pih3_split_b46_lora.empty())
+      throw std::runtime_error("--dwd-adapter-rows video cannot be combined with --pih3-split-b46-lora");
   }
   if (opts.latent_upscaler.active()) {
     engine::check_file(opts.latent_upscaler.checkpoint, "latent_upscaler");
@@ -201,8 +205,31 @@ void check_files(const model::Options& opts, bool check_render_inputs = false) {
   if (!opts.codec_opsd.ref_mask.empty()) engine::check_file(opts.codec_opsd.ref_mask, "ref_mask");
   if (!opts.first_frame.empty()) engine::check_file(opts.first_frame, "first_frame");
   if (!opts.last_frame.empty()) engine::check_file(opts.last_frame, "last_frame");
+  if (!opts.context_video.empty()) engine::check_file(opts.context_video, "context_video");
+  if (!opts.context_audio.empty()) engine::check_file(opts.context_audio, "context_audio");
+  if (!opts.context_x0.empty()) engine::check_file(opts.context_x0, "context_x0");
   for (const refmod::Spec& rm : opts.refmods) engine::check_file(rm.path, "RefMod");
   models::h3::check_canvas_options(opts);
+}
+
+void resolve_baked_dwd(model::Options& options) {
+  options.is_dwd_baked = false;
+  options.is_dwd_baked_rows = false;
+  std::error_code ec;
+  if (!fs::is_regular_file(options.checkpoint, ec)) return;
+  std::optional<Safetensors> ckpt;
+  try {
+    ckpt.emplace(options.checkpoint);
+  } catch (const std::exception&) {
+    return;
+  }
+  const std::optional<model::BakedDwd> baked = model::read_baked_dwd(*ckpt);
+  if (!baked) return;
+  model::check_baked_dwd_rows_mode(*baked, options.is_dwd_rows_video, !options.dwd_adapter.empty(), options.checkpoint);
+  if (options.dwd_adapter.empty() || !fs::is_regular_file(options.dwd_adapter, ec)) return;
+  model::check_baked_dwd_matches(*baked, options.dwd_adapter, options.checkpoint);
+  options.is_dwd_baked = true;
+  options.is_dwd_baked_rows = baked->is_rows;
 }
 
 model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& overlay,
@@ -212,7 +239,11 @@ model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& o
           .vram_budget = o.vram_budget_bytes, .force_host_refiner = o.force_host_refiner,
           .nvfp4_hadamard = o.is_nvfp4_hadamard, .av_lambda = o.av_lambda.value_or(-1.f),
           .keep_int8_blocks_mask = o.keep_int8_blocks_mask, .on_calibrate = std::move(on_cal),
-          .dial_condition_bias = o.dial_condition_bias};
+          .dial_condition_bias = o.dial_condition_bias,
+          .f1_audio_donor = o.pih3_f1_audio_donor, .split_b46_lora = o.pih3_split_b46_lora,
+          .enable_f1_audio = o.is_pih3_f1_audio, .enable_video_mlp = o.is_pih3_video_mlp,
+          .dwd_rows_video = o.is_dwd_rows_video, .dwd_adapter = o.dwd_adapter, .baked_dwd_rows = o.is_dwd_baked_rows,
+          .baked_dwd = o.is_dwd_baked};
 }
 
 void build_default_knots(model::Options& options, const char* head_source = nullptr) {
@@ -273,6 +304,13 @@ model::Options resolve_options(model::Options options, bool query_gpu = true, bo
     const model::LatentUpscalerConfig lu_cfg = model::LatentUpscaler::probe(options.latent_upscaler.checkpoint);
     models::h3::resolve_latent_upscaler_mode(options.latent_upscaler, lu_cfg.has_spatial_residual, emit_log);
   }
+  resolve_baked_dwd(options);
+  if (!options.pih3_f1_audio_donor.empty())
+    options.pih3_f1_audio_donor =
+        parse::resolve_model(options.pih3_f1_audio_donor, "diffusion_models", roots, "pih3-f1-audio");
+  if (!options.pih3_split_b46_lora.empty())
+    options.pih3_split_b46_lora =
+        parse::resolve_model(options.pih3_split_b46_lora, "loras", roots, "pih3-split-b46-lora");
   engine::resolve_loras(options, roots, query_gpu, emit_log);
   if (options.auto_preset_lora_count > 0 && options.auto_preset_lora_count <= options.loras.size()) {
     bool user_has_basis = false;
@@ -300,6 +338,8 @@ model::Options resolve_options(model::Options options, bool query_gpu = true, bo
         "--ref-tokens codec needs the CodecOPSD :ref LoRA. Download it once: huggingface-cli download "
         "HikariDawn/CodecOPSD-H3-Ref2VA codecopsd_minimax_h3_ref2va.safetensors --local-dir \"$TELA_MODELS/loras\" "
         "then add --lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref");
+  if (options.codec_opsd.lora_audio_rows && options.codec_opsd.mode == engine::RefTokensMode::codec)
+    throw std::runtime_error("--lora ...:audio cannot be combined with codec-OPSD ref mode");
   if (!options.codec_opsd.lora.empty())
     options.codec_opsd.lora = parse::resolve_model(options.codec_opsd.lora, "loras", roots, "ref_lora", true, emit_log);
   return options;
@@ -324,11 +364,19 @@ model::CalibrateProgress make_calibrate_cb(tela_progress_fn fn, void* ctx, int c
 std::unique_ptr<model::RefLora> open_ref_lora(const model::Options& options) {
   if (options.codec_opsd.lora.empty()) return nullptr;
   engine::check_file(options.codec_opsd.lora, "Ref LoRA");
+  const bool audio = options.codec_opsd.lora_audio_rows;
   auto ref = model::RefLora::open(options.codec_opsd.lora,
                                   {model::block_count, model::hidden, model::ffn, model::heads, model::head_dim},
-                                  options.codec_opsd.lora_strength);
-  log("codec_opsd", std::format("ref_lora={} pinned_mib={:.1f}", options.codec_opsd.lora.filename().string(),
-                                double(ref->host_bytes()) / (1024.0 * 1024.0)));
+                                  options.codec_opsd.lora_strength,
+                                  audio ? model::RowKind::audio : model::RowKind::ref_video,
+                                  // F1 restores the base model's blocks 46-49 for audio; the audio LoRA stops before them
+                                  // (founder A/B 2026-12-16: F1 + LoRA blocks 0-45 beat LoRA 0-49 under F1).
+                                  audio && options.is_pih3_f1_audio ? model::F1AudioWeights::k_first_block - 1 : -1);
+  log(audio ? "audio_lora" : "codec_opsd",
+      std::format("{}={} blocks={} slots={} pinned_mib={:.1f}{}", audio ? "audio_rows_lora" : "ref_lora",
+                  options.codec_opsd.lora.filename().string(), ref->active_block_count(), ref->slot_count(),
+                  double(ref->host_bytes()) / (1024.0 * 1024.0),
+                  audio ? " (token_refiner / video basis tensors ignored; audio rows only)" : ""));
   return ref;
 }
 
@@ -340,7 +388,7 @@ void clear_model_state(model::Model& model, bool release_va) noexcept {
   model.arena.release();
   if (release_va) model.branch_heap.release_va(), model.heap.release_va();
   else model.branch_heap.reset_nothrow(), model.heap.reset_nothrow();
-  model.ref_lora.reset(), model.refiner_pinned.reset(), model.controlnet.reset();
+  model.ref_lora.reset(), model.refiner_pinned.reset(), model.controlnet.reset(), model.audio_basis_mem.reset();
   model.stream_pieces = {}, model.weights.reset(), model.buffers = {}, model.resident_blocks = 0;
 }
 
@@ -435,7 +483,7 @@ void log_head_config(const ConfigurePlan& plan, const model::Options& opts, cons
       notice("tela: hint: no 2D Image VAE found in models/vae/ (falling back to 3D video VAE); "
              "download minimax_h3_image_vae_fp16.safetensors from Comfy-Org/MiniMax-H3-Image "
              "(vae/minimax_h3_image_vae_fp16.safetensors)");
-  } else if (weights.head.kind == model::HeadKind::horizon_basis &&
+  } else if (weights.head.kind == model::HeadKind::horizon_basis && !weights.head.audio_only_basis &&
              (plan.reloads_weights() || plan.weights == WeightAction::rebranch)) {
     log("anyflow2", std::format("active config: steps={} sampler={} cfg={:.1f} shift={:g}/{:g} final_step={:g}",
                                 steps, opts.sampler_name, opts.cfg_scale, opts.pack.shift_video, opts.pack.shift_audio,
@@ -581,7 +629,7 @@ class H3Pipeline final : public engine::Pipeline {
       throw engine::ValidationError("controlnet: --controlnet needs --quant dit=int8 or dit=bf16", "controlnet");
     const std::vector<lora::File> next_eff = effective_loras(next, model::has_dit_adapter_tensors(next.dwd_adapter));
     const std::vector<lora::File> cur_eff =
-        configured_ ? effective_loras(options_, model::has_dit_adapter_tensors(options_.dwd_adapter))
+        configured_ ? model::effective_loras(options_, model::has_dit_adapter_tensors(options_.dwd_adapter))
                     : std::vector<lora::File>{};
     const fs::path next_overlay = model::resolve_adapter_overlay(next);
     check_files(next);
@@ -640,6 +688,17 @@ class H3Pipeline final : public engine::Pipeline {
     } else {
       stage_weights(plan, next_overlay, next_eff, stage, stream, fn, ctx, weights_released, rebranch_started);
       stage_controlnet(stage, cn_bytes, stream, controlnet_released);
+    if (plan.reload_ref_lora) {
+      model::drop_audio_only_basis(model_.weights.head);
+      model_.audio_basis_mem.reset();
+      const char* basis_env = std::getenv("TELA_AUDIO_LORA_BASIS");     // probe-only: "0" keeps the pi-H3 audio head
+      const bool want_basis = !(basis_env && std::string(basis_env) == "0");
+      if (stage.next_options.codec_opsd.lora_audio_rows && !want_basis)
+        log("audio_lora", "audio basis head OFF (TELA_AUDIO_LORA_BASIS=0): pi-H3 audio head kept");
+      if (stage.next_options.codec_opsd.lora_audio_rows && want_basis)
+        model::load_audio_only_basis(stage.next_options.codec_opsd.lora, stage.next_options.codec_opsd.lora_strength,
+                                     model_.weights.head, model_.audio_basis_mem, model_.weights.has_audio, stream);
+    }
     }
     const char* head_src = model::apply_head_defaults(stage.next_options, model_.weights.head, model_.weights.has_audio);
     build_default_knots(stage.next_options, head_src);
@@ -722,7 +781,7 @@ class H3Pipeline final : public engine::Pipeline {
     auto start_decode_prefetch = [&]() -> engine::Codecs::PrefetchGuard {
       if (in.request || skip_decode) return {};
       std::vector<engine::Stage> stages;
-      if (!s.eff_pack.is_lock_video && s.request.dwd_adapter.empty() && options_.dwd_adapter.empty())
+      if (!s.eff_pack.is_lock_video && !options_.is_skip_decode && s.request.dwd_adapter.empty() && options_.dwd_adapter.empty())
         stages.push_back((s.request.video_t == 1 && !options_.image_vae.empty()) ? engine::Stage::image_dec
                                                                                 : engine::Stage::video_dec);
       if (s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) stages.push_back(engine::Stage::audio_dec);
@@ -747,6 +806,18 @@ class H3Pipeline final : public engine::Pipeline {
         out.sample_ms += s1_sample, out.restore_ms += s1_restore, dit_result.refiner_ms += s1_refiner;
         s1_steps.insert(s1_steps.end(), dit_result.step_ms.begin(), dit_result.step_ms.end());
         dit_result.step_ms = std::move(s1_steps);
+      }
+    }
+    model::Result dit_result = run_dit(s, in, stream, out);
+    if (!options_.save_x0_tail.empty()) {
+      if (dit_result.x0_prev_video.empty()) {
+        log("context", "save-x0-tail: skipped, no step N-1 x0 was captured (needs >= 2 steps, single-pass, full resolution)");
+      } else {
+        engine::write_x0_tail(options_.save_x0_tail, dit_result.x0_prev_video, model::latent_channels,
+                              dit_result.x0_prev_t, dit_result.x0_prev_h, dit_result.x0_prev_w);
+        log("context", std::format("saved x0 tail latent_t={} {}x{} -> {}", dit_result.x0_prev_t,
+                                   dit_result.x0_prev_w * 16, dit_result.x0_prev_h * 16,
+                                   options_.save_x0_tail.string()));
       }
     }
     engine::Decoded decoded;
@@ -924,7 +995,11 @@ class H3Pipeline final : public engine::Pipeline {
                                                const std::string& gpu_name, const fs::path& overlay,
                                                cudaStream_t stream, tela_progress_fn fn, void* ctx) const {
     model::W4A4LoadOptions w4a4_opts = make_w4a4_opts(opts, overlay);
-    if (model::has_dit_adapter_tensors(opts.dwd_adapter))
+    if (opts.is_dwd_baked)
+      log("dwd_adapter", std::format("{} has {} baked into its DiT weights; head-only DWD from {}",
+                                     opts.checkpoint.filename().string(), opts.dwd_adapter.filename().string(),
+                                     opts.dwd_adapter.filename().string()));
+    else if (model::has_dit_adapter_tensors(opts.dwd_adapter))
       log("dwd_adapter",
           std::format("folding DiT adapter overlay + LoRA from {}", opts.dwd_adapter.filename().string()));
     else if (!overlay.empty())
@@ -1117,7 +1192,7 @@ class H3Pipeline final : public engine::Pipeline {
             ? 0
             : ensure_codecs().decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w,
                                                    s.request.audio_t, s.eff_pack.audio_mode, s.eff_pack.audio_window,
-                                                   s.eff_pack.is_lock_video);
+                                                   s.eff_pack.is_lock_video, options_.is_skip_decode);
     if (!s.wplan.is_windowed())
       model::prepare(model_, s.request, s.eff_attn, stage_bytes, stream);
     else
@@ -1189,7 +1264,7 @@ class H3Pipeline final : public engine::Pipeline {
     const std::size_t decode_scratch =
         dit_res.dwd_frames.empty()
             ? codecs.decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w, s.request.audio_t,
-                                          s.eff_pack.audio_mode, s.eff_pack.audio_window, s.eff_pack.is_lock_video)
+                                          s.eff_pack.audio_mode, s.eff_pack.audio_window, s.eff_pack.is_lock_video, options_.is_skip_decode)
             : ((s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
     if (options_.is_oneshot) model_.liteca_cache.reset();
     if (decode_scratch > model_.arena.capacity()) {
@@ -1217,7 +1292,7 @@ class H3Pipeline final : public engine::Pipeline {
     {
       perf::Range nvtx_vae("vae_decode");
       decoded = codecs.decode(dit_res, s.request, s.eff, s.geometry, model_.arena, stream, s.eff_pack.audio_mode,
-                              s.eff_pack.audio_window, s.eff_pack.is_lock_video);
+                              s.eff_pack.audio_window, s.eff_pack.is_lock_video, options_.is_skip_decode);
     }
     s.dit_peak_bytes = std::max(s.dit_peak_bytes, engine::current_vram_used_bytes(options_.device));
     if (!s.eff_pack.is_lock_video) models::h3::composite_canvas(s.canvas, options_.mask, decoded);
@@ -1364,10 +1439,12 @@ void validate_options(const engine::Options& common) {
 void quantize_model(const engine::Options& common, const fs::path& out_path, cudaStream_t stream, tela_progress_fn fn,
                     void* ctx) {
   const model::Options opts = resolve_options(model::parse(common, false));
-  check_files(opts);
+  check_files(opts, false, true);
   cudaDeviceProp prop{};
   CUDA_CHECK(cudaGetDeviceProperties(&prop, opts.device));
   const fs::path overlay = model::resolve_adapter_overlay(opts);
+  if (opts.is_dwd_rows_video && opts.quantize_format != linear::Format::nvfp4)
+    throw std::runtime_error("tela quantize --dwd-adapter-rows video is only supported with --format nvfp4");
   const std::vector<lora::File> eff_loras = effective_loras(opts, model::has_dit_adapter_tensors(opts.dwd_adapter));
   const Safetensors ckpt_probe(opts.checkpoint);
   model::validate_head_compat(ckpt_probe, opts.checkpoint, eff_loras, opts.dwd_adapter, overlay);
@@ -1383,6 +1460,10 @@ void quantize_model(const engine::Options& common, const fs::path& out_path, cud
       make_calibrate_cb(fn, ctx, prop.major * 10 + prop.minor, parse::clean_gpu_name(prop.name),
                         opts.quantize_format == linear::Format::nvfp4 ? "NVFP4" : "W4A4",
                         opts.vram_budget_bytes, stream, out_path.filename().string()));
+  if (opts.quantize_format == linear::Format::nvfp4 && !opts.dwd_adapter.empty() &&
+      model::has_dit_adapter_tensors(opts.dwd_adapter))
+    w4a4_opts.bake_dwd_adapter = opts.dwd_adapter;
+  w4a4_opts.bake_dwd_rows = opts.is_dwd_rows_video;
   if (opts.quantize_format == linear::Format::nvfp4)
     model::export_self_contained_nvfp4(opts.checkpoint, stack, out_path, stream, w4a4_opts);
   else
@@ -1504,9 +1585,20 @@ const char* quant_label(const gpu::Precision& p) noexcept {
   return "INT8";
 }
 
+std::vector<lora::File> effective_loras(const Options& options, bool dwd_has_dit) {
+  std::vector<lora::File> files = options.loras;
+  const DwdLoadPlan plan = plan_dwd_load(dwd_has_dit, false, options.is_dwd_baked);
+  if (plan.fold_adapter && !options.is_dwd_rows_video && std::none_of(files.begin(), files.end(), [&](const lora::File& f) {
+        return models::h3::same_file_path(f.path, options.dwd_adapter);
+      }))
+    files.push_back({.path = options.dwd_adapter, .strength = 1.f, .apply = lora::Apply::fold});
+  return files;
+}
+
 std::filesystem::path resolve_adapter_overlay(const Options& options) {
   std::filesystem::path overlay;
-  if (has_dit_overlay_tensors(options.dwd_adapter)) overlay = options.dwd_adapter;
+  if (plan_dwd_load(false, has_dit_overlay_tensors(options.dwd_adapter), options.is_dwd_baked).overlay_adapter)
+    overlay = options.dwd_adapter;
   for (const lora::File& f : options.loras) {
     if (!has_dit_overlay_tensors(f.path)) continue;
     if (!overlay.empty() && models::h3::same_file_path(overlay, f.path)) continue;
@@ -1526,6 +1618,8 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
                          const std::vector<lora::File>& next_eff) {
   return !is_ready || next.checkpoint != cur.checkpoint || next.device != cur.device ||
          next.dwd_adapter != cur.dwd_adapter || resolve_adapter_overlay(next) != resolve_adapter_overlay(cur) ||
+         next.is_pih3_f1_audio != cur.is_pih3_f1_audio || next.is_dwd_rows_video != cur.is_dwd_rows_video || next.is_pih3_video_mlp != cur.is_pih3_video_mlp ||
+         next.pih3_f1_audio_donor != cur.pih3_f1_audio_donor || next.pih3_split_b46_lora != cur.pih3_split_b46_lora ||
          next.vram_budget_bytes != cur.vram_budget_bytes || next.ram_budget_bytes != cur.ram_budget_bytes ||
          next.force_host_refiner != cur.force_host_refiner ||
          next.spill_dir != cur.spill_dir || next.act_scales != cur.act_scales ||
@@ -1571,11 +1665,14 @@ ConfigurePlan plan_configure(const ConfigureSnapshot& cur, const model::Options&
   const bool ref_lora_changed =
       cur.configured && (normalized.codec_opsd.is_enabled != cur_opts.codec_opsd.is_enabled ||
                          normalized.codec_opsd.lora != cur_opts.codec_opsd.lora ||
-                         normalized.codec_opsd.lora_strength != cur_opts.codec_opsd.lora_strength);
+                         normalized.codec_opsd.lora_strength != cur_opts.codec_opsd.lora_strength ||
+                         normalized.codec_opsd.lora_audio_rows != cur_opts.codec_opsd.lora_audio_rows ||
+                         (normalized.codec_opsd.lora_audio_rows &&
+                          normalized.is_pih3_f1_audio != cur_opts.is_pih3_f1_audio));   // F1 sets the LoRA's last block
   plan.reload_ref_lora = plan.reloads_weights() || ref_lora_changed;
   plan.reset_cache = !cur.configured || plan.reloads_weights() || plan.codecs == CodecAction::reset ||
                      identity_of(normalized) != identity_of(cur_opts);
-  plan.defer_dit_load = normalized.is_oneshot && plan.reloads_weights();
+  plan.defer_dit_load = normalized.is_oneshot && plan.reloads_weights() && !normalized.codec_opsd.lora_audio_rows;
   return plan;
 }
 

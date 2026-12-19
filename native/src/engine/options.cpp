@@ -43,10 +43,10 @@ void apply_lora(Options& opts, std::string_view key, std::string_view value, boo
   }
   const std::size_t base_start = parse::path_modifier_start(value);
   const std::vector<std::string_view> tail = split(value.substr(base_start), ':');
-  if (tail[0].empty() || tail.size() > 3) fail(key, value, "wanted file[:strength[:fold|branch|ref]]");
+  if (tail[0].empty() || tail.size() > 3) fail(key, value, "wanted file[:strength[:fold|branch|ref|audio]]");
   const std::string_view path_sv = value.substr(0, base_start + tail[0].size());
   const float strength = (tail.size() > 1 && !tail[1].empty()) ? number<float>(key, value, tail[1]) : 1.f;
-  if (tail.size() > 2 && ascii_lower(tail[2]) == "ref") {
+  if (tail.size() > 2 && (ascii_lower(tail[2]) == "ref" || ascii_lower(tail[2]) == "audio")) {
     opts.extra.push_back("lora=" + std::string(value));
     return;
   }
@@ -74,7 +74,12 @@ void apply_spectral(Options& opts, std::string_view key, std::string_view value)
   const std::string head = ascii_lower(spec.substr(0, colon));
   const std::string_view rest = colon == std::string_view::npos ? std::string_view{} : spec.substr(colon + 1);
   spectral::Config next;
-  if (head == "on" || head == "speed") {
+  if (head == "fixed") {
+    if (trim(rest).empty() || rest.find('@') == std::string_view::npos) fail(key, value, "wanted fixed:<schedule>");
+    next.mode = spectral::Mode::fixed;
+    next.schedule_spec = std::string(trim(rest));
+    spectral::validate_schedule_syntax(next.schedule_spec);
+  } else if (head == "on" || head == "speed") {
     next.shrink_refs = (head == "speed");
     const std::string expected = "wanted " + head + "[:<delta>[:<min_scale>]|:<schedule>]";
     if (colon != std::string_view::npos && trim(rest).empty()) fail(key, value, expected);
@@ -95,7 +100,7 @@ void apply_spectral(Options& opts, std::string_view key, std::string_view value)
     }
   } else if (head != "off" || colon != std::string_view::npos) {
     fail(key, value,
-         "wanted off, on[:<delta>[:<min_scale>]|:<schedule>], or speed[:<delta>[:<min_scale>]|:<schedule>]");
+         "wanted off, on[:<delta>[:<min_scale>]|:<schedule>], speed[:<delta>[:<min_scale>]|:<schedule>], or fixed:<schedule>");
   }
   opts.spectral = std::move(next);
 }

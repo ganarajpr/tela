@@ -204,6 +204,32 @@ void resolve_render_audio(tela_inputs& eff, PackSettings& pack, bool has_explici
   }
 }
 
+namespace {
+
+void check_context_video(const KeyframeInputs& kf, bool has_first) {
+  const auto refuse = [](const std::string& what) { throw std::runtime_error("inputs: " + what); };
+  const tela_video& ctx = kf.context_video;
+  if ((!ctx.rgb && !kf.has_context_latent()) || ctx.frames < 5 || ctx.width <= 0 || ctx.height <= 0)
+    refuse("context_video needs at least 5 frames of RGB pixels (or an x0 latent) at a positive size");
+  if ((ctx.frames - 5) % 17 != 0)
+    refuse("context_video frames must be 5, 22, 39, ... (17k + 5), got " + std::to_string(ctx.frames));
+  if (has_first) refuse("context_video cannot be combined with first_frame");
+}
+
+void set_context(Geometry& g, const KeyframeInputs& kf, AudioMode audio_mode) {
+  const auto refuse = [](const std::string& what) { throw std::runtime_error("inputs: " + what); };
+  if (g.frames < 5) refuse("context_video requires video generation (--frames >= 5)");
+  if (kf.context_video.frames >= g.frames) refuse("context_video frames must be strictly less than target frames");
+  g.context_video_frames = kf.context_video.frames;
+  g.context_video_t = latent_frames(g.context_video_frames);
+  g.context_from_latent = kf.has_context_latent();
+  if (g.audio_t <= 0 || audio_mode == AudioMode::none || !kf.has_context_audio()) return;
+  g.context_audio_frames = kf.context_audio_frames > 0 ? kf.context_audio_frames : g.context_video_frames;
+  g.context_audio_t = std::max(1, int(std::nearbyint(double(g.context_audio_frames) * (k_audio_hz / k_fps))));
+}
+
+}
+
 Geometry geometry(const tela_inputs& in, const PackSettings& settings, const KeyframeInputs* keyframes) {
   const auto refuse = [](const std::string& what) { throw std::runtime_error("inputs: " + what); };
   const bool g0_prompt = settings.is_prompt_guide(0);
@@ -231,6 +257,8 @@ Geometry geometry(const tela_inputs& in, const PackSettings& settings, const Key
     refuse("first_frame has no pixels");
   if (has_last && std::min(keyframes->last.width, keyframes->last.height) <= 0)
     refuse("last_frame has no pixels");
+  const bool has_context = keyframes != nullptr && keyframes->has_context_video();
+  if (has_context) check_context_video(*keyframes, has_first);
   const std::vector<tela_picture> pics = input_sheets(in);
   for (int idx : settings.prompt_refs.sheets) {
     if (idx < 0 || std::size_t(idx) >= pics.size())
@@ -315,6 +343,9 @@ Geometry geometry(const tela_inputs& in, const PackSettings& settings, const Key
     g.extend_canvas_inherited = true;
   } else if (!guides.empty()) {
     std::tie(g.width, g.height) = fit_mp(guides[0].width, guides[0].height, settings.megapixels, k_canvas_multiple);
+  } else if (has_context) {
+    std::tie(g.width, g.height) =
+        fit_mp(keyframes->context_video.width, keyframes->context_video.height, settings.megapixels, k_canvas_multiple);
   } else if (has_first) {
     std::tie(g.width, g.height) = fit_mp(keyframes->first.width, keyframes->first.height, settings.megapixels, k_canvas_multiple);
   } else if (has_last) {
@@ -335,6 +366,7 @@ Geometry geometry(const tela_inputs& in, const PackSettings& settings, const Key
       refuse("audio tick count exceeds maximum supported value");
     g.audio_t = int(audio_ticks);
   }
+  if (has_context) set_context(g, *keyframes, settings.audio_mode);
 
   if (!guides.empty() && g.frames >= 5) {
     g.guides.reserve(guides.size());

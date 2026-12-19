@@ -71,6 +71,16 @@ __device__ __forceinline__ void load_chunk_qk(const __nv_bfloat16* base, std::si
   apply_norm_rope(x, norm, rope, eps, e, lane);
 }
 
+__device__ __forceinline__ void load_chunk_k(const QkvChunkView& view, int local_r, int e, int h,
+                                             const __nv_bfloat16* norm, const __nv_bfloat16* rope, float eps,
+                                             int lane, float (&x)[4]) {
+  load_chunk_qk(view.k, view.row_stride, local_r, e, h, norm, rope, eps, lane, x);
+  if (e < view.k_boost_rows) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) x[i] *= view.k_boost;
+  }
+}
+
 __global__ void __launch_bounds__(warps * 32)
     extract_reuse_kv_chunk_kernel(QkvChunkView qkv, const __nv_bfloat16* k_norm,
                                   const __nv_bfloat16* rope, float eps, int chunk_r0, int e_begin, int active_rows,
@@ -80,7 +90,7 @@ __global__ void __launch_bounds__(warps * 32)
   const int e = e_begin + r;
   const int local_r = e - chunk_r0;
   float kx[4], vx[4];
-  load_chunk_qk(qkv.k, qkv.row_stride, local_r, e, h, k_norm, rope, eps, lane, kx);
+  load_chunk_k(qkv, local_r, e, h, k_norm, rope, eps, lane, kx);
   unpack_bf16x4(*reinterpret_cast<const uint2*>(qkv.v + std::size_t(local_r) * qkv.row_stride + std::size_t(h) * head_dim + 4 * lane), vx);
   store_reuse_kv_row(base, rh, std::size_t(e - active_rows) * total_heads + (head_offset + h), lane, kx, vx);
 }
@@ -97,7 +107,7 @@ __global__ void __launch_bounds__(warps * 32)
   for (int i = warp; i < len; i += warps) {
     const int e = r0 + i;
     float x[4];
-    load_chunk_qk(qkv.k, qkv.row_stride, e, e, h, k_norm, rope, eps, lane, x);
+    load_chunk_k(qkv, e, e, h, k_norm, rope, eps, lane, x);
 #pragma unroll
     for (int c = 0; c < 4; ++c) acc[c] += x[c];
   }
@@ -224,7 +234,7 @@ __global__ void __launch_bounds__(warps * 32)
     {
       float kx[4];
       if constexpr (is_tail) load_reuse_kv_part(tail_base, tail_rh, tail_row, 0, lane, kx);
-      else load_chunk_qk(src.k, src.row_stride, local_r, e, h, k_norm, rope, eps, lane, kx);
+      else load_chunk_k(src, local_r, e, h, k_norm, rope, eps, lane, kx);
 #pragma unroll
       for (int c = 0; c < 4; ++c) ksum[c] += kx[c];
       kx[0] -= mean.x, kx[1] -= mean.y, kx[2] -= mean.z, kx[3] -= mean.w;
@@ -496,7 +506,7 @@ __global__ void __launch_bounds__(warps * 32)
       if constexpr (is_tail) {
         load_reuse_kv_part(tail_base, tail_rh, tail_row, 0, lane, kx);
       } else {
-        load_chunk_qk(src.k, src.row_stride, local_r, e, h, k_norm, rope, eps, lane, kx);
+        load_chunk_k(src, local_r, e, h, k_norm, rope, eps, lane, kx);
         unpack_bf16x4(pack_bf16x4(kx), kx);
       }
       float diff[4] = {kx[0] - km.x, kx[1] - km.y, kx[2] - km.z, kx[3] - km.w};
@@ -785,7 +795,7 @@ __global__ void __launch_bounds__(warps * 32)
       if constexpr (is_tail) {
         load_reuse_kv_part(tail_base, tail_rh, tail_row, 0, lane, kx);
       } else {
-        load_chunk_qk(src.k, src.row_stride, local_r, e, h, k_norm, rope, eps, lane, kx);
+        load_chunk_k(src, local_r, e, h, k_norm, rope, eps, lane, kx);
         unpack_bf16x4(pack_bf16x4(kx), kx);
       }
       if constexpr (!has_lagged) {
