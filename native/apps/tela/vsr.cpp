@@ -32,6 +32,9 @@ namespace {
 namespace fs = std::filesystem;
 using bf16 = __nv_bfloat16;
 
+// The finish stage fits (top-left crop) to UHD, as the ComfyUI RTX node does: 3840x2208 -> 3840x2160.
+constexpr int k_uhd_w = 3840, k_uhd_h = 2160;
+
 struct VsrCli {
   fs::path input, output, models;
   int scale = 3;
@@ -96,7 +99,7 @@ class SdrSink {
                   std::to_string(g.out_w) + "x" + std::to_string(g.out_h), "-r", std::format("{:.6g}", g.fps), "-i",
                   "-", "-i", cli.input.string(), "-map", "0:v", "-map", "1:a?", "-c:a", "copy", "-c:v", "libx264",
                   "-preset", "fast", "-crf", std::to_string(cli.crf), "-pix_fmt", "yuv420p", "-colorspace", "bt709",
-                  "-color_primaries", "bt709", "-color_trc", "bt709", "-movflags", "+faststart", "-shortest",
+                  "-color_primaries", "bt709", "-color_trc", "bt709", "-movflags", "+faststart",
                   cli.output.string()},
                  true, false) {}
   void write(const void* data, std::size_t bytes) { process_.write_all(data, bytes); }
@@ -146,7 +149,7 @@ int run(const std::vector<std::string>& args) {
 #else
       ::recavsr::finish::FinishConfig config;
       config.crop_align = ::recavsr::finish::CropAlign::top_left;
-      config.out_width = g.out_w, config.out_height = g.out_h;
+      config.out_width = std::min(g.out_w, k_uhd_w), config.out_height = std::min(g.out_h, k_uhd_h);
       config.source_fps = int(std::lround(g.fps));
       config.fps_multiplier = cli.fps48 ? 2 : 1;
       config.hdr = cli.hdr;
