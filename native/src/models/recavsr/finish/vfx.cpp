@@ -123,8 +123,12 @@ void Effect::load() { check_status(rt_->load(handle_), selector_ + " load"); }
 void Effect::sync_stream() { CUDA_CHECK(cudaStreamSynchronize(stream_)); }  // perf-lint-ok: orders our input copy before the effect reads it
 
 void Effect::run() {
+  static const bool legacy = os::env_var("TELA_RTX_SYNC") != "device";
   check_status(rt_->run(handle_, 0), selector_ + " run");
-  CUDA_CHECK(cudaDeviceSynchronize());  // perf-lint-ok: the effects do not order their output against our stream
+  // The effects run on blocking internal streams, so the legacy stream waits for exactly their work and not for
+  // kernels other threads have queued on non-blocking streams.
+  if (legacy) CUDA_CHECK(cudaStreamSynchronize(cudaStreamLegacy));  // perf-lint-ok: waits for the effect's own work
+  else CUDA_CHECK(cudaDeviceSynchronize());  // perf-lint-ok: diagnostic fallback
 }
 
 }  // namespace recavsr::finish::vfx
