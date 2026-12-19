@@ -1,4 +1,5 @@
 #include "cli.h"
+#include "vsr.h"
 #include "core/log.h"
 #include "core/safetensors.h"
 #include "engine/media.h"
@@ -39,6 +40,9 @@ struct RenderCli {
   float preview_scale = 1.0f;
   int shots_context = 0;
   bool has_shots_context = false;
+  std::string vsr;  // "" = off; "recavsr": a 4K pass on -o after the render
+  int vsr_scale = 3;
+  bool fps48 = false, hdr = false;
 };
 
 struct ShotEntry {
@@ -198,6 +202,20 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       } catch (const std::exception& e) {
         usage(e.what());
       }
+    } else if (norm == "vsr") {
+      const std::string v = ascii_lower(cur.need(key, eq));
+      if (v == "off" || v == "none") cli.vsr.clear();
+      else if (v.starts_with("recavsr")) {
+        cli.vsr = "recavsr";
+        if (v.size() > 7) {
+          if (v[7] != ':') usage("--vsr is off or recavsr[:<scale>]");
+          cli.vsr_scale = parse_flag_int<int>(key, v.substr(8));
+        }
+      } else usage("--vsr is off or recavsr[:<scale>]");
+    } else if (norm == "fps48") {
+      cli.fps48 = parse::toggle(key, cur.opt(eq));
+    } else if (norm == "hdr") {
+      cli.hdr = parse::toggle(key, cur.opt(eq));
     } else {
       const engine::OptionDef* def = find_known_option(norm);
       if (!def) usage("unknown option '" + norm + "'");
@@ -869,15 +887,33 @@ void run_shots(const RenderCli& cli) {
 
 namespace render {
 
+// --vsr recavsr: once the render has written -o and freed its engine (H3 and ReCaVSR do not fit on one card
+// together), upscale that file to <stem>_4k.mp4 with `tela vsr`.
+void run_vsr(const RenderCli& cli) {
+  const std::string ext = parse::ascii_lower(cli.output.extension().string());
+  if (cli.output.empty() || ext != ".mp4")
+    usage("--vsr needs an explicit -o <file>.mp4 to upscale");
+  const fs::path out = fs::path(cli.output).replace_filename(cli.output.stem().string() + "_4k.mp4");
+  std::vector<std::string> args = {"--in", cli.output.string(), "-o", out.string(), "--scale",
+                                    std::to_string(cli.vsr_scale)};
+  if (cli.fps48) args.push_back("--fps48");
+  if (cli.hdr) args.push_back("--hdr");
+  vsr::run(args);
+}
+
 int run(const std::vector<std::string>& args) {
   const RenderCli cli = parse_args(args);
   if (cli.dry_run) {
     run_dry_run(cli);
     return 0;
   }
+  if (!cli.vsr.empty() && (cli.output.empty() || !cli.request.empty()))
+    usage("--vsr needs an explicit -o <file>.mp4 (and no --request)");
+  if ((cli.fps48 || cli.hdr) && cli.vsr.empty()) usage("--fps48 / --hdr apply to the --vsr pass: add --vsr recavsr");
   if (!cli.request.empty()) run_request(cli);
   else if (!cli.shots.empty()) run_shots(cli);
   else run_clips(cli);
+  if (!cli.vsr.empty()) run_vsr(cli);
   return 0;
 }
 
