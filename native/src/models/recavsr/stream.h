@@ -26,6 +26,7 @@ struct LqState {
   // int8 mode (conv1 only): each output's whole 4x3x3 im2col quantized (one row per padded grid cell); the product lands in
   // `product`.
   linear::int8::CodedBuf q_conv1{};
+  linear::int8::CodedBuf q_conv2{};
   __nv_bfloat16* product = nullptr;
   Arena arena;
 };

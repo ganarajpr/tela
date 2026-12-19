@@ -57,6 +57,10 @@ void conv_finish_bf16(const __nv_bfloat16* product, int rows, int cols, int pitc
                       const __nv_bfloat16* bias, const __nv_bfloat16* norm, float eps, Layout layout,
                       __nv_bfloat16* out, cudaStream_t stream);
 
+void conv_finish_mixed(const float* acc, const __nv_bfloat16* product, int rows, int cols, int pitch, int channels,
+                       const __nv_bfloat16* bias, const __nv_bfloat16* norm, float eps, Layout layout,
+                       __nv_bfloat16* out, cudaStream_t stream);
+
 // Layout: a conv's fp32 accumulator on its padded output grid ([rows * pitch, C]) -> bf16(acc + bias), RMS over channels,
 // * weight, bf16, SiLU, bf16: the reference's conv -> ChannelRMSNorm3d -> SiLU.
 void conv_finish(const float* acc, int rows, int cols, int pitch, int channels, const __nv_bfloat16* bias,
