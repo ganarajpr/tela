@@ -104,6 +104,8 @@ struct Options : engine::Options {
   std::filesystem::path save_x0_tail;
   std::filesystem::path context_x0;
   std::filesystem::path tone_anchor;
+  std::filesystem::path dump_video_h;
+  std::filesystem::path dump_teacher;
   DwdRgbFold dwd_rgb_fold;
   std::filesystem::path first_frame;
   std::filesystem::path last_frame;

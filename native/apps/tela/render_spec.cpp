@@ -911,7 +911,7 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
   if (policy == SpecPolicy::http_upload) {
     const std::string low = ascii_lower(value);
     const bool local_x0_path =
-        res.allow_local_paths && def->kind == engine::OptionKind::host_path && (key == "save-x0-tail" || key == "context-x0" || key == "tone-anchor");
+        res.allow_local_paths && def->kind == engine::OptionKind::host_path && (key == "save-x0-tail" || key == "context-x0" || key == "tone-anchor" || key == "dump-video-h" || key == "dump-teacher");
     if (def->http == engine::HttpPolicy::deny && !local_x0_path) {
       throw BadRequest("option '" + key + "' is not allowed over HTTP", param, 400, "invalid_value");
     }

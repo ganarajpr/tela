@@ -555,6 +555,10 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     set_opt_path(options.context_x0, key, value);
   } else if (key == "tone-anchor") {
     set_opt_path(options.tone_anchor, key, value);
+  } else if (key == "dump-video-h") {
+    set_opt_path(options.dump_video_h, key, value);
+  } else if (key == "dump-teacher") {
+    set_opt_path(options.dump_teacher, key, value);
   } else if (key == "pih3-video-mlp") {
     options.is_pih3_video_mlp = toggle(key, ascii_lower(trim(value)));
   } else if (key == "dwd-adapter-rows") {
@@ -808,6 +812,8 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"save-x0-tail", K::host_path, H::deny},
       {"context-x0", K::host_path, H::deny},
       {"tone-anchor", K::host_path, H::deny},
+      {"dump-video-h", K::host_path, H::deny},
+      {"dump-teacher", K::host_path, H::deny},
       {"pih3-video-mlp", K::text, H::allow},
       {"text-attn-boost", K::text, H::allow},
       {"dwd-adapter-rows", K::text, H::allow},

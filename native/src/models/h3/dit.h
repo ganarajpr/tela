@@ -18,6 +18,7 @@
 #include "models/h3/dwd_rgb_fold.h"
 #include "models/h3/step_head.h"
 #include "models/h3/text_attn_boost.h"
+#include "models/h3/teacher_dump.h"
 #include "plan/plan.h"
 
 #include <cuda_bf16.h>
@@ -86,6 +87,8 @@ struct Request {
   TextAttnBoost text_attn_boost;
   bool enable_split_b46 = false;
   bool capture_x0_prev = false;
+  bool capture_video_h = false;
+  bool capture_teacher = false;
   std::filesystem::path tone_anchor;
   int tone_anchor_skip_t = 0;
   float keyframe_until = 0.f;
@@ -135,6 +138,11 @@ struct Result {
   int dwd_frame_count = 0, dwd_width = 0, dwd_height = 0;
   std::vector<float> x0_prev_video;
   int x0_prev_t = 0, x0_prev_h = 0, x0_prev_w = 0;
+  std::vector<std::uint16_t> video_h_bf16;
+  std::vector<float> t_emb_f32;
+  int video_h_rows = 0, video_h_dim = 0;
+  float dump_sigma_last = 0.f;
+  std::vector<TeacherStep> teacher_steps;
 };
 
 enum class RingMode : std::uint8_t { none, block, linear_2slot };
