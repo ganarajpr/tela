@@ -4,6 +4,7 @@
 #include "doctor.h"
 #include "tela/engine.h"
 #include "preview.h"
+#include "vsr.h"
 
 #include <cstdio>
 #include <stdexcept>
@@ -27,7 +28,7 @@ int main(int argc, char** argv) {
       break;
     }
     if (cmd_i >= args.size())
-      tela::cli::usage("the command is `render`, `refmod`, `serve`, `doctor`, `quantize`, or `pull`");
+      tela::cli::usage("the command is `render`, `refmod`, `serve`, `doctor`, `quantize`, `pull`, or `vsr`");
     const std::string& cmd = args[cmd_i];
     if (cmd == "--version" || cmd == "-V" || cmd == "version") {
       std::printf("sfumato tela %s (abi v%u)\n", TELA_VERSION, tela_abi_version());
@@ -44,7 +45,8 @@ int main(int argc, char** argv) {
     if (cmd == "doctor") return tela::cli::doctor::run(rest);
     if (cmd == "quantize") return tela::cli::quantize::run(rest);
     if (cmd == "pull") return tela::cli::pull::run(rest);
-    tela::cli::usage("the command is `render`, `refmod`, `serve`, `doctor`, `quantize`, or `pull`");
+    if (cmd == "vsr") return tela::cli::vsr::run(rest);
+    tela::cli::usage("the command is `render`, `refmod`, `serve`, `doctor`, `quantize`, `pull`, or `vsr`");
   } catch (const std::exception& error) {
     std::fprintf(stderr, "tela: %s\n", error.what());
     return 1;

@@ -23,6 +23,7 @@ endif()
 
 project(tela LANGUAGES C CXX CUDA)
 
+option(TELA_RTX_FINISH "Build the NVIDIA RTX finish stage (frame generation, TrueHDR, NVENC); Windows only" ${WIN32})
 option(TELA_TESTS "Build the tests" ON)
 option(TELA_ROOFLINE_BENCH "Build GPU roofline benchmark CLI" ON)
 option(TELA_WARNINGS_AS_ERRORS "Treat compiler warnings as errors on tela targets" OFF)
@@ -364,6 +365,36 @@ add_library(tela_h3_latent_upscaler STATIC
 target_link_libraries(tela_h3_latent_upscaler PUBLIC tela_common)
 tela_apply_warnings(tela_h3_latent_upscaler)
 
+add_library(tela_recavsr STATIC
+  src/models/recavsr/weights.cpp
+  src/models/recavsr/cache.cpp
+  src/models/recavsr/conditioning.cpp
+  src/models/recavsr/dit.cpp
+  src/models/recavsr/stream.cpp
+  src/models/recavsr/upscale.cpp
+  src/models/recavsr/decoder.cpp
+  src/models/recavsr/kernels/attention.cu
+  src/models/recavsr/kernels/stem.cu
+  src/models/recavsr/kernels/decoder.cu
+  src/models/recavsr/kernels/decoder_attention.cu
+)
+target_link_libraries(tela_recavsr PUBLIC tela_common tela_engine_util)
+tela_apply_warnings(tela_recavsr)
+
+if(TELA_RTX_FINISH AND WIN32)
+  add_library(tela_recavsr_finish STATIC
+    src/models/recavsr/finish/finish.cpp
+    src/models/recavsr/finish/finish_c.cpp
+    src/models/recavsr/finish/hdr10.cpp
+    src/models/recavsr/finish/nvenc.cpp
+    src/models/recavsr/finish/vfx.cpp
+    src/models/recavsr/finish/kernels.cu
+  )
+  target_link_libraries(tela_recavsr_finish PUBLIC tela_common)
+  target_include_directories(tela_recavsr_finish SYSTEM PRIVATE third_party)
+  tela_apply_warnings(tela_recavsr_finish)
+endif()
+
 add_library(tela_qwen3vl STATIC
   src/models/qwen3vl/qwen3vl.cpp
   src/models/qwen3vl/weights.cpp
@@ -584,9 +615,14 @@ add_executable(tela-cli
   apps/tela/render.cpp
   apps/tela/quantize.cpp
   apps/tela/refmod.cpp
+  apps/tela/vsr.cpp
 )
 set_target_properties(tela-cli PROPERTIES OUTPUT_NAME tela)
-target_link_libraries(tela-cli PRIVATE tela_cli_support)
+target_link_libraries(tela-cli PRIVATE tela_cli_support tela_recavsr)
+if(TARGET tela_recavsr_finish)
+  target_link_libraries(tela-cli PRIVATE tela_recavsr_finish)
+  target_compile_definitions(tela-cli PRIVATE TELA_RTX_FINISH=1)
+endif()
 if(MSVC)
   target_sources(tela-cli PRIVATE apps/tela/tela.manifest)
 endif()
@@ -983,6 +1019,13 @@ if(TELA_TESTS)
   tela_add_test(l1 model_controlnet_oracle tests/l1/model_controlnet_oracle.cpp tela_h3_dit tela_engine)
   tela_add_test(l1 controlnet_reload tests/l1/controlnet_reload.cpp tela_engine)
   tela_add_test(l1 controlnet_stream_parity tests/l1/controlnet_stream_parity.cpp tela_h3_dit tela_engine)
+  tela_add_test(l1 model_recavsr_block tests/l1/model_recavsr_block.cpp tela_recavsr)
+  tela_add_test(l1 model_recavsr_decoder tests/l1/model_recavsr_decoder.cpp tela_recavsr)
+  tela_add_test(l1 model_recavsr_stack tests/l1/model_recavsr_stack.cpp tela_recavsr)
+  tela_add_test(l1 model_recavsr_latents tests/l1/model_recavsr_latents.cpp tela_recavsr)
+  if(TARGET tela_recavsr_finish)
+    tela_add_test(l1 recavsr_finish tests/l1/recavsr_finish.cpp tela_recavsr_finish)
+  endif()
   tela_add_test(l1 model_load tests/l1/model_load.cpp tela_h3_dit)
   tela_add_test(l1 model_lora_fold tests/l1/model_lora_fold.cu tela_h3_dit)
   tela_add_test(l1 model_reuse tests/l1/model_reuse.cpp tela_h3_dit tela_engine)
