@@ -25,8 +25,8 @@ constexpr int k_pairs_per_thread = 4;
 constexpr int k_rope_vectors = k_pairs / k_pairs_per_thread;
 
 __global__ void __launch_bounds__(k_threads)
-rope_kernel(const bf16* __restrict__ x, bf16* __restrict__ out, int heads, Frames frames, Rotate rotate,
-            Rotary rotary, std::int64_t total) {
+rope_kernel(const bf16* __restrict__ x, bf16* __restrict__ out, int heads, const __grid_constant__ Frames frames,
+            Rotate rotate, Rotary rotary, std::int64_t total) {
   const std::int64_t i = std::int64_t(blockIdx.x) * k_threads + threadIdx.x;
   if (i >= total) return;
   const int vec = int(i % k_rope_vectors);
