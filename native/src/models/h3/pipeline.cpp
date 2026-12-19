@@ -28,6 +28,8 @@
 #include "models/h3/ref_lora.h"
 #include "models/h3/refmod.h"
 #include "models/h3/request.h"
+#include "models/h3/teacher_dump.h"
+#include "models/h3/video_h_dump.h"
 #include "models/h3/video_vae.h"
 
 #include <cuda_runtime.h>
@@ -836,6 +838,64 @@ class H3Pipeline final : public engine::Pipeline {
         log("context", std::format("saved x0 tail latent_t={} {}x{} -> {}", dit_result.x0_prev_t,
                                    dit_result.x0_prev_w * 16, dit_result.x0_prev_h * 16,
                                    options_.save_x0_tail.string()));
+      }
+    }
+    if (!options_.dump_video_h.empty()) {
+      if (dit_result.video_h_bf16.empty()) {
+        log("dump_video_h", "skipped, no final-step DiT hidden states were captured (step cache skipped the last step, or windowed mode)");
+      } else {
+        const int lh = s.request.video_h, lw = s.request.video_w;
+        model::write_video_h_dump(options_.dump_video_h,
+                                  {.video_h_bf16 = dit_result.video_h_bf16, .t_emb = dit_result.t_emb_f32,
+                                   .video_t = s.request.video_t, .latent_h = lh, .latent_w = lw,
+                                   .sigma_last = dit_result.dump_sigma_last,
+                                   .checkpoint = options_.checkpoint.filename().string()});
+        log("dump_video_h", std::format("video_h [{}, {}, {}, {}] bf16 + t_emb [{}] -> {}", s.request.video_t, lh / 2, lw / 2,
+                                        dit_result.video_h_dim, dit_result.t_emb_f32.size(), options_.dump_video_h.string()));
+      }
+    }
+    if (!options_.dump_teacher.empty()) {
+      if (dit_result.teacher_steps.empty()) {
+        log("dump_teacher", "skipped, no sampler steps were captured (windowed mode, or the step cache skipped every step)");
+      } else {
+        const model::Request& rq = s.request;
+        const engine::Geometry& g = s.geometry;
+        std::uint64_t prompt_hash = 1469598103934665603ull;
+        for (const char* c = s.eff.prompt ? s.eff.prompt : ""; *c; ++c) prompt_hash = (prompt_hash ^ std::uint8_t(*c)) * 1099511628211ull;
+        std::string cond_segments, sigmas;
+        for (const auto& seg : rq.layout.segments)
+          if (seg.kind == decltype(seg.kind)::cond)
+            cond_segments += std::format("{}{}:{}:{}x{}x{}", cond_segments.empty() ? "" : ";", seg.begin, seg.end, seg.t, seg.h, seg.w);
+        for (float v : rq.sigmas) sigmas += std::format("{}{}", sigmas.empty() ? "" : ",", v);
+        const model::VideoHDump vh{.video_h_bf16 = dit_result.video_h_bf16, .t_emb = dit_result.t_emb_f32,
+                                   .video_t = rq.video_t, .latent_h = rq.video_h, .latent_w = rq.video_w,
+                                   .sigma_last = dit_result.dump_sigma_last, .checkpoint = options_.checkpoint.filename().string()};
+        model::write_teacher_dump(
+            options_.dump_teacher,
+            {.video_t = rq.video_t, .latent_h = rq.video_h, .latent_w = rq.video_w, .audio_t = rq.audio_t,
+             .noise_video = rq.noise_video, .noise_audio = rq.noise_audio, .cond_video = rq.cond_video,
+             .steps = dit_result.teacher_steps, .video_h = dit_result.video_h_bf16.empty() ? nullptr : &vh,
+             .metadata = {{"sigmas", sigmas},
+                          {"num_steps", std::to_string(int(rq.sigmas.size()) - 1)},
+                          {"sampler", std::to_string(int(rq.sampler))},
+                          {"shift_video", std::format("{}", rq.shift_video)},
+                          {"shift_audio", std::format("{}", rq.shift_audio)},
+                          {"seed", std::to_string(s.eff.seed)},
+                          {"prompt_hash_fnv1a64", std::format("{:016x}", prompt_hash)},
+                          {"width", std::to_string(g.width)},
+                          {"height", std::to_string(g.height)},
+                          {"frames", std::to_string(g.frames)},
+                          {"context_video_frames", std::to_string(g.context_video_frames)},
+                          {"context_video_t", std::to_string(g.context_video_t)},
+                          {"context_audio_t", std::to_string(g.context_audio_t)},
+                          {"cond_segments", cond_segments},
+                          {"split_b46", rq.enable_split_b46 ? "1" : "0"},
+                          {"tone_anchor", rq.tone_anchor.empty() ? "off" : rq.tone_anchor.filename().string()},
+                          {"dwd_adapter", rq.dwd_adapter.empty() ? "off" : rq.dwd_adapter.filename().string()},
+                          {"checkpoint", options_.checkpoint.filename().string()}}});
+        log("dump_teacher", std::format("{} steps, video [24, {}, {}, {}] bf16, cond rows {}, context latents {} -> {}",
+                                        dit_result.teacher_steps.size(), rq.video_t, rq.video_h, rq.video_w,
+                                        rq.cond_video.size() / model::video_in, g.context_video_t, options_.dump_teacher.string()));
       }
     }
     engine::Decoded decoded;

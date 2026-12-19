@@ -27,7 +27,7 @@ inline std::string usage_text() {
       "                   [--audio forced|generate|none|<path>[:<start>-<end>]]\n"
       "                   [--lora none|file[:s[:fold|branch|ref]]] [--dial none|<name|path>[:strength[:hold]] ...]\n"
       "                   [--quant <part>=<type> ...] [--text-encoder <file>] [--plato-key <path>] [--dwd-adapter <path>] [--image-vae auto|off|<path>]\n"
-      "                   [--dwd-adapter-rows all|video|video:<a-b>] [--pih3-f1-audio off|on|<donor>] [--pih3-split-b46-lora <lora>] [--pih3-video-mlp on|off] [--text-attn-boost off|<blocks>:<k_scale>[:<v_scale>[:<sigma_min>]]] [--dwd-rgb-fold off|<contrast>,<lift>,<sat>] [--tone-anchor <path>]\n"
+      "                   [--dwd-adapter-rows all|video|video:<a-b>] [--pih3-f1-audio off|on|<donor>] [--pih3-split-b46-lora <lora>] [--pih3-video-mlp on|off] [--text-attn-boost off|<blocks>:<k_scale>[:<v_scale>[:<sigma_min>]]] [--dwd-rgb-fold off|<contrast>,<lift>,<sat>] [--tone-anchor <path>] [--dump-video-h <path.safetensors>] [--dump-teacher <path.safetensors>]\n"
       "                   [--preset <name|path>] [--remake [on|off]] [--pins <\"\"|f0,none,...>] [--keyframe-until <0..1>]\n"
       "                   [--canvas <image|video|latent.safetensors>] [--mask <path>[:invert|:grow=<px>|:feather=<px>]] [--denoise <0..1>] [--diff-diffusion auto|on|off] [--facefix] [--dub <video>]\n"
       "                   [--controlnet <file>[:strength[:start[:end]]]] [--control <image|video>]\n"

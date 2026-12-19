@@ -1116,7 +1116,7 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
   auto [plan, liteca_host_history] = pick_dit_plan(
       model, shape, &request, attention, m_va, shape.has_cfg, true, [&](const plan::Settings& ma) {
         return cfg_vram_bytes(request, ma, evals, shape.floats) +
-               dwd_capture_bytes(request.layout, !request.dwd_adapter.empty()) +
+               dwd_capture_bytes(request.layout, !request.dwd_adapter.empty() || request.capture_video_h) +
                guidance::workspace_bytes(request.guidance, shape.floats, shape.has_cfg);
       });
 
@@ -1368,6 +1368,34 @@ struct X0Tail {
   }
 };
 
+void capture_teacher_step(const Request& request, const Buffers& b, const EvalPoint& ev, Result& result, cudaStream_t stream) {
+  const StepView view = step_view(request, ev);
+  const int step = ev.step;
+  const std::size_t vf = b.latents.video_floats, af = b.latents.floats - vf;
+  TeacherStep t;
+  t.step = step;
+  t.sigma_video = view.sigmas.video, t.sigma_audio = view.sigmas.audio;
+  t.next_video = view.sigmas.next_video, t.next_audio = view.sigmas.next_audio;
+  std::vector<float> host(vf);
+  const auto pull_video = [&](const float* dev, std::vector<std::uint16_t>& out) {
+    CUDA_CHECK(cudaMemcpyAsync(host.data(), dev, vf * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    out.resize(vf);
+    for (std::size_t i = 0; i < vf; ++i) out[i] = f32_to_bf16(host[i]);
+  };
+  const auto pull_audio = [&](const float* dev, std::vector<float>& out) {
+    out.resize(af);
+    if (af == 0) return;
+    CUDA_CHECK(cudaMemcpyAsync(out.data(), dev + vf, af * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+  };
+  pull_video(b.x_in, t.x_in_video);
+  pull_video(b.denoised, t.x0_video);
+  pull_audio(b.x_in, t.x_in_audio);
+  pull_audio(b.denoised, t.x0_audio);
+  result.teacher_steps.push_back(std::move(t));
+}
+
 void run_denoise_loop(Model& model, const Request& request, const plan::Settings& planned_attention,
                       std::span<const EvalPoint> evals, bool has_cfg, bool has_dwd, CfgState& cfg, Arena& dwd_cap_arena,
                       DwdCapture& dwd_capture, X0Tail& x0_tail, Result& result, const TimerEvents& timer,
@@ -1426,7 +1454,8 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     if (need_mom) guidance_ws.apg_momentum = gb.alloc<float>(floats, 256);
     if (need_slg_buf) guidance_slg_out = gb.alloc<float>(floats, 256);
   }
-  if (has_dwd && dwd_video_rows > 0) {
+  const bool capture_h = has_dwd || request.capture_video_h;
+  if (capture_h && dwd_video_rows > 0) {
     dwd_cap_arena.resize(dwd_capture_bytes(request.layout, true));
     Bump da = Bump::over(dwd_cap_arena.at(0), dwd_cap_arena.capacity());
     dwd_capture.video_h = da.alloc<__nv_bfloat16>(std::size_t(dwd_video_rows) * hidden, 256);
@@ -1440,6 +1469,10 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
   coarse::Trace trace(model, request, attention,
                         std::span<const coarse::Branch>(branches.data(), has_cfg ? 2 : 1), stream);
 
+  if (request.capture_teacher && trace.active())
+    throw std::runtime_error("dump-teacher: needs full-resolution steps, use --spectral off");
+  if (request.capture_teacher && stage_count(request.sampler) > 1)
+    throw std::runtime_error("dump-teacher: needs a single-stage sampler");
   bool prev_no_kf = request.use_no_kf_layout(evals[0].sigma);
   auto eval_model = [&](int eval_idx, const EvalPoint& ev, const float* x_src, bool allow_dwd) {
     trace.refresh(ev.step, stream);
@@ -1455,7 +1488,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       prev_no_kf = cur_no_kf;
     }
     detail::mask_input_at(request, b.latents, ev, x_src, b.x_in, stream);
-    const DwdCapture* cap_ptr = (allow_dwd && has_dwd && dwd_video_rows > 0) ? &dwd_capture : nullptr;
+    const DwdCapture* cap_ptr = (allow_dwd && capture_h && dwd_video_rows > 0) ? &dwd_capture : nullptr;
     std::optional<LiteCaPass> lc_cond;
     if (liteca.active()) lc_cond = liteca.pass_for(0, ev.step, request.active_layout(ev.sigma));
     evaluate_with_capture(model, request, eval_idx, eval_count, ev, attention, b.x_in, b.denoised, cap_ptr, stream, 0,
@@ -1497,6 +1530,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     }
     mask_output(request, b.latents, ev.step, b.denoised, stream);
     apply_tone_anchor(request, b.denoised, request.video_h, request.video_w, ev.step, steps, stream);
+    if (request.capture_teacher) capture_teacher_step(request, b, ev, result, stream);
     if (x0_tail.dev != nullptr && ev.step == steps - 2) x0_tail.capture(request, b.denoised, request.video_h, request.video_w, stream);
   };
 
@@ -1530,7 +1564,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     cache.consec_skips = 0;
   };
 
-  const bool defer_sync = run_steps > 1 && !cache.active && !liteca.active() && !trace.active() &&
+  const bool defer_sync = run_steps > 1 && !cache.active && !liteca.active() && !trace.active() && !request.capture_teacher &&
                           request.layout_no_kf.rows == 0 && !gpu::is_paced();
   if (defer_sync) {
     std::vector<gpu::Event> step_start, step_end;
@@ -1752,6 +1786,20 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
     d2h_guard.dismiss();
   }
 
+  if (request.capture_video_h && request.stop_after_step <= 0 && dwd_capture.video_h != nullptr) {
+    const int rows = video_segment_rows(request.layout);
+    result.video_h_rows = rows;
+    result.video_h_dim = hidden;
+    result.video_h_bf16.resize(std::size_t(rows) * hidden);
+    result.t_emb_f32.resize(curve_dim);
+    result.dump_sigma_last = request.sigmas[request.sigmas.size() - 2];
+    gpu::StreamSyncGuard dump_guard{stream};
+    CUDA_CHECK(cudaMemcpyAsync(result.video_h_bf16.data(), dwd_capture.video_h, result.video_h_bf16.size() * sizeof(std::uint16_t),
+                               cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(result.t_emb_f32.data(), dwd_capture.t_emb, curve_dim * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    gpu::sync_download(stream);
+    dump_guard.dismiss();
+  }
   if (has_dwd && dwd_capture.video_h != nullptr)
     run_dwd_head(model, request, dwd_capture, cfg, result, stream);
   return result;

@@ -513,6 +513,8 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
     s.request.enable_split_b46 = !opts.pih3_split_b46_lora.empty();
     s.request.capture_x0_prev = !opts.save_x0_tail.empty() && int(s.request.sigmas.size()) - 1 >= 2;
     s.request.tone_anchor = opts.tone_anchor;
+    s.request.capture_video_h = !opts.dump_video_h.empty() || !opts.dump_teacher.empty();
+    s.request.capture_teacher = !opts.dump_teacher.empty();
     s.request.tone_anchor_skip_t = s.geometry.context_video_t;
     model::coarse::check_request(s.request);
     out.pack_ms += since_ms(mark);

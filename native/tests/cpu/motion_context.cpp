@@ -161,6 +161,15 @@ void test_x0_options() {
   require(anchored.tone_anchor == "/tmp/tone.txt", "tone-anchor parses");
   require(parse({"tone-anchor=off"}, anchored).tone_anchor.empty(), "tone-anchor=off clears the path");
   require(!check::error_of([&] { parse({"tone-anchor="}); }).empty(), "an empty tone-anchor path is rejected");
+  require(defaults.dump_video_h.empty(), "dump-video-h defaults to off");
+  const model::Options dumped = parse({"dump-video-h=/tmp/vh.safetensors"});
+  require(dumped.dump_video_h == "/tmp/vh.safetensors", "dump-video-h parses");
+  require(parse({"dump-video-h=off"}, dumped).dump_video_h.empty(), "dump-video-h=off clears the path");
+  require(!check::error_of([&] { parse({"dump-video-h="}); }).empty(), "an empty dump-video-h path is rejected");
+  require(defaults.dump_teacher.empty(), "dump-teacher defaults to off");
+  const model::Options teacher = parse({"dump-teacher=/tmp/td.safetensors"});
+  require(teacher.dump_teacher == "/tmp/td.safetensors", "dump-teacher parses");
+  require(parse({"dump-teacher=off"}, teacher).dump_teacher.empty(), "dump-teacher=off clears the path");
   require(!check::error_of([&] { parse({"context-video-frames=10"}); }).empty(), "context-video-frames must be 17k + 5");
   require(!check::error_of([&] { parse({"save-x0-tail="}); }).empty(), "an empty save-x0-tail path is rejected");
   require(parse({"reset=on"}, on).context_x0.empty() && parse({"reset=on"}, on).pih3_split_b46_lora.empty(),
