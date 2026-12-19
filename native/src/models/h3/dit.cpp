@@ -9,6 +9,7 @@
 #include "models/h3/dit_sampler.h"
 #include "models/h3/dit_sampler_internal.h"
 
+#include "core/os.h"
 #include "core/check.h"
 #include "core/duty.h"
 #include "core/math.h"
@@ -1047,8 +1048,11 @@ DwdRowsProbe parse_dwd_rows_probe(const char* blocks, const char* text, const ch
 }
 
 const DwdRowsProbe& dwd_rows_probe() {
-  static const DwdRowsProbe probe =
-      parse_dwd_rows_probe(std::getenv("TELA_VROWS_BLOCKS"), std::getenv("TELA_VROWS_TEXT"), std::getenv("TELA_VROWS_HEAD"));
+  static const DwdRowsProbe probe = [] {
+    const std::string blocks = os::env_var("TELA_VROWS_BLOCKS"), text = os::env_var("TELA_VROWS_TEXT"),
+                      head = os::env_var("TELA_VROWS_HEAD");
+    return parse_dwd_rows_probe(blocks.c_str(), text.c_str(), head.c_str());
+  }();
   return probe;
 }
 

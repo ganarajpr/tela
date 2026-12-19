@@ -78,6 +78,18 @@ GpuVramSnapshot query_vram(int device, std::string_view cuda_bus, std::string_vi
 
 inline void sync_download(cudaStream_t stream) { CUDA_CHECK(cudaStreamSynchronize(stream)); }
 inline void sync_setup(cudaStream_t stream) { CUDA_CHECK(cudaStreamSynchronize(stream)); }
+inline std::shared_ptr<void> setup_device_alloc(std::size_t bytes) {
+  void* raw = nullptr;
+  CUDA_CHECK(cudaMalloc(&raw, bytes));
+  return std::shared_ptr<void>(raw, [](void* p) { cudaFree(p); });
+}
+inline void download_blocking(void* host, const void* device, std::size_t bytes, cudaStream_t stream) {
+  sync_download(stream);
+  CUDA_CHECK(cudaMemcpy(host, device, bytes, cudaMemcpyDeviceToHost));
+}
+inline void upload_blocking(void* device, const void* host, std::size_t bytes) {
+  CUDA_CHECK(cudaMemcpy(device, host, bytes, cudaMemcpyHostToDevice));
+}
 inline void sync_diagnostic(cudaStream_t stream) { CUDA_CHECK(cudaStreamSynchronize(stream)); }
 inline void drain_stream(cudaStream_t stream) noexcept { (void)cudaStreamSynchronize(stream); }
 inline void drain_teardown(cudaStream_t stream) noexcept {

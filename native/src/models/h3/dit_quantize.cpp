@@ -1046,7 +1046,7 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
   const std::string schema_tag = cfg.is_nvfp4() ? cfg.nvfp4_schema_tag(leaf_name(opts.hessians_dir)) : std::string{};
   auto meta = build_metadata(cfg, true, act_scales_path, schema_tag);
   if (bake_dwd) {
-    meta.emplace_back(std::string(k_baked_dwd_key), encode_baked_dwd(describe_adapter(opts.bake_dwd_adapter)));
+    meta.emplace_back(std::string(k_baked_dwd_key), encode_bake(describe_adapter(opts.bake_dwd_adapter)));
     meta.emplace_back("tela.baked_dwd_base", checkpoint.filename().string());
     if (f1.enabled) meta.emplace_back(std::string(k_baked_f1_key), "true");
     if (rows.enabled) meta.emplace_back(std::string(k_baked_rows_key), "1");

@@ -915,11 +915,13 @@ ShotContextFiles write_shot_context(const tela_outputs& out, int frames, double 
   tail.audio = nullptr, tail.audio_samples = 0;
   engine::VideoEncodeOptions near_lossless = encode;
   near_lossless.crf = 12;
-  files.video = fs::path(stem).concat("_ctx.mp4");
+  files.video = stem;
+  files.video += "_ctx.mp4";
   engine::write_clip(tail, files.video, near_lossless, fps);
   const int audio_n = int(std::lround(double(frames) / fps * out.audio_rate));
   if (out.audio && out.audio_samples >= audio_n && audio_n > 0) {
-    files.audio = fs::path(stem).concat("_ctx.f32");
+    files.audio = stem;
+    files.audio += "_ctx.f32";
     engine::write_pcm(files.audio, std::span<const float>(out.audio + std::size_t(out.audio_samples - audio_n) * 2,
                                                           std::size_t(audio_n) * 2));
   }

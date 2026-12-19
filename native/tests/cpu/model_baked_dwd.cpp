@@ -55,15 +55,15 @@ int main() {
     check::require(da.size == db.size && da.hash != db.hash, "same-size adapters with different tensor data hash differently");
     check::require(model::describe_adapter(a_renamed).hash == da.hash, "the hash follows content, not the file name");
 
-    const std::string encoded = model::encode_baked_dwd(da);
-    const auto parsed = model::parse_baked_dwd(encoded, "true");
+    const std::string encoded = model::encode_bake(da);
+    const auto parsed = model::parse_bake(encoded, "true");
     check::require(parsed && parsed->name == da.name && parsed->size == da.size && parsed->hash == da.hash && parsed->has_f1_ref,
                    "encode/parse round trip keeps name, size, hash and the F1 flag");
-    check::require(!model::parse_baked_dwd(encoded)->has_f1_ref, "the F1 flag defaults to false");
-    check::require(!model::parse_baked_dwd("").has_value(), "empty metadata means no baked DWD");
-    check::require(!check::error_of([] { (void)model::parse_baked_dwd("name=x;size=abc;hash=1"); }).empty(),
+    check::require(!model::parse_bake(encoded)->has_f1_ref, "the F1 flag defaults to false");
+    check::require(!model::parse_bake("").has_value(), "empty metadata means no baked DWD");
+    check::require(!check::error_of([] { (void)model::parse_bake("name=x;size=abc;hash=1"); }).empty(),
                    "a non-numeric size is refused");
-    check::require(!check::error_of([] { (void)model::parse_baked_dwd("garbage"); }).empty(), "malformed metadata is refused");
+    check::require(!check::error_of([] { (void)model::parse_bake("garbage"); }).empty(), "malformed metadata is refused");
 
     const std::filesystem::path baked = check::scratch("baked_dwd_ckpt.safetensors");
     const std::filesystem::path plain = check::scratch("baked_dwd_plain.safetensors");
@@ -73,21 +73,21 @@ int main() {
         {std::string(model::k_baked_dwd_key), encoded}, {std::string(model::k_baked_f1_key), "true"}};
     write_safetensors(baked, ckpt_t, meta);
     write_safetensors(plain, ckpt_t);
-    const auto read_back = model::read_baked_dwd(baked);
-    check::require(read_back && read_back->hash == da.hash && read_back->has_f1_ref, "read_baked_dwd reads the metadata back");
-    check::require(!model::read_baked_dwd(plain).has_value(), "a checkpoint without the metadata reports no baked DWD");
+    const auto read_back = model::read_bake(baked);
+    check::require(read_back && read_back->hash == da.hash && read_back->has_f1_ref, "read_bake reads the metadata back");
+    check::require(!model::read_bake(plain).has_value(), "a checkpoint without the metadata reports no baked DWD");
 
 
-    const auto rows_parsed = model::parse_baked_dwd(encoded, "true", "1");
-    check::require(rows_parsed && rows_parsed->is_rows && !model::parse_baked_dwd(encoded, "true")->is_rows,
+    const auto rows_parsed = model::parse_bake(encoded, "true", "1");
+    check::require(rows_parsed && rows_parsed->is_rows && !model::parse_bake(encoded, "true")->is_rows,
                    "the rows flag is read from tela.baked_dwd_rows and defaults to false");
     const std::filesystem::path rows_ckpt = check::scratch("baked_dwd_rows_ckpt.safetensors");
     const std::vector<std::pair<std::string, std::string>> rows_meta{
         {std::string(model::k_baked_dwd_key), encoded}, {std::string(model::k_baked_f1_key), "true"},
         {std::string(model::k_baked_rows_key), "1"}};
     write_safetensors(rows_ckpt, ckpt_t, rows_meta);
-    const auto rows_read = model::read_baked_dwd(rows_ckpt);
-    check::require(rows_read && rows_read->is_rows && !read_back->is_rows, "read_baked_dwd reads the rows-bake flag back");
+    const auto rows_read = model::read_bake(rows_ckpt);
+    check::require(rows_read && rows_read->is_rows && !read_back->is_rows, "read_bake reads the rows-bake flag back");
     const std::string no_rows = check::error_of([&] { model::check_baked_dwd_rows_mode(*rows_read, false, true, rows_ckpt); });
     check::require(no_rows.find("rows bake") != std::string::npos && no_rows.find("--dwd-adapter-rows") != std::string::npos,
                    "a rows bake rendered without --dwd-adapter-rows is refused, got: " + no_rows);

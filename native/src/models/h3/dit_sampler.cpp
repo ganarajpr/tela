@@ -1239,20 +1239,17 @@ bool read_tone_anchor(const std::filesystem::path& path, std::vector<double>& re
 void write_tone_anchor(const std::filesystem::path& path, const std::vector<double>& ref) {
   std::filesystem::path tmp = path;
   tmp += ".tmp";
-  {
-    std::ofstream out(tmp, std::ios::trunc);
-    out << std::format("tela-tone-anchor v1 channels={} phases={}\n", latent_channels, k_tone_phases);
-    char buf[64];
-    for (const double v : ref) {
-      std::snprintf(buf, sizeof buf, "%.9g\n", v);
-      out << buf;
-    }
-    out.flush();
-    if (!out) throw std::runtime_error("tone-anchor: cannot write " + tmp.string());
+  std::string text = std::format("tela-tone-anchor v1 channels={} phases={}\n", latent_channels, k_tone_phases);
+  char buf[64];
+  for (const double v : ref) {
+    std::snprintf(buf, sizeof buf, "%.9g\n", v);
+    text += buf;
   }
-  std::error_code ec;
-  std::filesystem::rename(tmp, path, ec);
-  if (ec) throw std::runtime_error("tone-anchor: cannot rename " + tmp.string() + " to " + path.string() + ": " + ec.message());
+  std::FILE* fp = os::open_file_write(tmp);
+  const bool ok = fp != nullptr && std::fwrite(text.data(), 1, text.size(), fp) == text.size();
+  const bool closed = fp == nullptr || std::fclose(fp) == 0;
+  if (!ok || !closed) throw std::runtime_error("tone-anchor: cannot write " + tmp.string());
+  os::atomic_replace(tmp, path);
 }
 
 void apply_tone_anchor(const Request& request, float* denoised, int h, int w, int step, int steps, cudaStream_t stream) {
@@ -1268,8 +1265,7 @@ void apply_tone_anchor(const Request& request, float* denoised, int h, int w, in
   constexpr int P = k_tone_phases;
   const std::size_t plane = std::size_t(h) * w, total = std::size_t(latent_channels) * t * plane;
   std::vector<float> host(total);
-  CUDA_CHECK(cudaStreamSynchronize(stream));
-  CUDA_CHECK(cudaMemcpy(host.data(), denoised, total * sizeof(float), cudaMemcpyDeviceToHost));
+  gpu::download_blocking(host.data(), denoised, total * sizeof(float), stream);
   std::vector<double> mean(std::size_t(latent_channels) * t);
   for (int c = 0; c < latent_channels; ++c)
     for (int f = 0; f < t; ++f) {
@@ -1305,7 +1301,7 @@ void apply_tone_anchor(const Request& request, float* denoised, int h, int w, in
       max_dev = std::max(max_dev, std::abs(shift));
       for (std::size_t i = 0; i < plane; ++i) p[i] = float(p[i] + shift);
     }
-  CUDA_CHECK(cudaMemcpy(denoised, host.data(), total * sizeof(float), cudaMemcpyHostToDevice));
+  gpu::upload_blocking(denoised, host.data(), total * sizeof(float));
   log("tone-anchor", std::format("step={} {}x{} ref={} skip_t={} max_dev={:.4f}", step, h, w, from_file ? "file" : "self", apply_from, max_dev));
 }
 

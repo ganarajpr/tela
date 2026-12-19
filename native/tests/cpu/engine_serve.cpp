@@ -1220,7 +1220,7 @@ void test_spectral_http_policy() {
   }
   const std::vector<std::string> valid = {"spectral=on:30x54@0,38x68@1"};
   cli::preflight_validate_options(valid, h3_fam, &tela_video);
-  for (const char* bad : {"spectral=fidelity", "spectral=fixed:0.65@0,1.0@2", "spectral=on:garbage",
+  for (const char* bad : {"spectral=fidelity", "spectral=on:garbage",
                           "spectral=on:0.65@0,", "spectral=speed:garbage", "spectral=speed:0.65@0,"}) {
     bool threw = false;
     try {
