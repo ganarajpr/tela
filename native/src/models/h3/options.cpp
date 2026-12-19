@@ -559,6 +559,101 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     set_opt_path(options.dump_video_h, key, value);
   } else if (key == "dump-teacher") {
     set_opt_path(options.dump_teacher, key, value);
+  } else if (key == "chain-bridge") {
+    static constexpr std::pair<std::string_view, ChainBridgeMode> k_cb[] = {
+        {"off", ChainBridgeMode::off},   {"0", ChainBridgeMode::off},     {"false", ChainBridgeMode::off},
+        {"none", ChainBridgeMode::off},  {"traj", ChainBridgeMode::traj}, {"vh", ChainBridgeMode::vh},
+        {"full", ChainBridgeMode::full}, {"on", ChainBridgeMode::full},   {"1", ChainBridgeMode::full},
+        {"true", ChainBridgeMode::full},
+    };
+    options.chain_bridge = named(key, value, k_cb, ascii_lower(trim(value)));
+  } else if (key == "chain-calib") {
+    options.is_chain_calib = toggle(key, ascii_lower(trim(value)));
+  } else if (key == "chain-cond") {
+    const std::string low = ascii_lower(trim(value));
+    if (low == "x0_prev" || low == "x0" || low == "prev") {
+      options.chain_cond = ChainCondMode::x0_prev;
+    } else if (low == "x0_final" || low == "final") {
+      options.chain_cond = ChainCondMode::x0_final;
+    } else if (low == "vae" || low == "pixel" || low == "px") {
+      options.chain_cond = ChainCondMode::vae;
+    } else if (low == "blend") {
+      options.chain_cond = ChainCondMode::blend;
+      options.chain_cond_blend = 0.30f;
+    } else if (low.starts_with("blend:")) {
+      const float b = number<float>(key, value, std::string_view(low).substr(6));
+      if (!(b >= 0.f && b <= 1.f)) fail(key, value, "blend weight must be in [0, 1]");
+      options.chain_cond = ChainCondMode::blend;
+      options.chain_cond_blend = b;
+    } else {
+      fail(key, value, "wanted x0_prev, x0_final, vae, or blend[:<0..1>]");
+    }
+  } else if (key == "chain-anchor") {
+    const std::string low = ascii_lower(trim(value));
+    if (low == "off" || low == "0" || low == "false" || low == "none") {
+      options.chain_anchor_mode = ChainAnchorMode::off;
+      options.chain_anchor_mean = 0.f;
+      options.chain_anchor_std = 0.f;
+    } else if (low == "join" || low == "on" || low == "1" || low == "true") {
+      options.chain_anchor_mode = ChainAnchorMode::join;
+      options.chain_anchor_mean = 0.f;
+      options.chain_anchor_std = 0.85f;
+    } else if (low.starts_with("join:")) {
+      const float s = number<float>(key, value, std::string_view(low).substr(5));
+      if (!(s >= 0.f && s <= 1.f)) fail(key, value, "join strength must be in [0, 1]");
+      options.chain_anchor_mode = ChainAnchorMode::join;
+      options.chain_anchor_mean = 0.f;
+      options.chain_anchor_std = s;
+    } else if (low == "hf") {
+      options.chain_anchor_mode = ChainAnchorMode::hf;
+      options.chain_anchor_mean = 0.f;
+      options.chain_anchor_std = 0.85f;
+    } else if (low.starts_with("hf:")) {
+      const float s = number<float>(key, value, std::string_view(low).substr(3));
+      if (!(s >= 0.f && s <= 1.f)) fail(key, value, "hf strength must be in [0, 1]");
+      options.chain_anchor_mode = ChainAnchorMode::hf;
+      options.chain_anchor_mean = 0.f;
+      options.chain_anchor_std = s;
+    } else if (low == "mean") {
+      options.chain_anchor_mode = ChainAnchorMode::mean;
+      options.chain_anchor_mean = 1.f;
+      options.chain_anchor_std = 0.f;
+    } else if (low == "full") {
+      options.chain_anchor_mode = ChainAnchorMode::full;
+      options.chain_anchor_mean = 1.f;
+      options.chain_anchor_std = 0.90f;
+    } else if (low.starts_with("full:")) {
+      const float s = number<float>(key, value, std::string_view(low).substr(5));
+      if (!(s >= 0.f && s <= 1.f)) fail(key, value, "std strength must be in [0, 1]");
+      options.chain_anchor_mode = ChainAnchorMode::full;
+      options.chain_anchor_mean = 1.f;
+      options.chain_anchor_std = s;
+    } else {
+      fail(key, value, "wanted off, join[:<0..1>], hf[:<0..1>], mean, or full[:<0..1>]");
+    }
+  } else if (key == "chain-id-ref") {
+    const std::string low = ascii_lower(trim(value));
+    if (low == "off" || low == "0" || low == "false" || low == "none") {
+      options.chain_id_ref_enabled = false;
+    } else if (low == "on" || low == "1" || low == "true" || low == "early" || low == "shot0") {
+      options.chain_id_ref_enabled = true;
+      options.chain_id_ref_until_sigma = 0.91f;  // active on early high-noise steps (steps 0..1 of 4), dropped on detail steps
+    } else if (low == "full" || low == "all") {
+      options.chain_id_ref_enabled = true;
+      options.chain_id_ref_until_sigma = 0.f;
+    } else if (low.starts_with("on:") || low.starts_with("early:") || low.starts_with("until:")) {
+      const std::size_t colon = low.find(':');
+      const float s = number<float>(key, value, std::string_view(low).substr(colon + 1));
+      if (!(s >= 0.f && s <= 1.f)) fail(key, value, "until_sigma must be in [0, 1]");
+      options.chain_id_ref_enabled = true;
+      options.chain_id_ref_until_sigma = s;
+    } else {
+      fail(key, value, "wanted off, on[:<until_sigma>], early[:<until_sigma>], or full");
+    }
+  } else if (key == "save-chain-tail") {
+    set_opt_path(options.save_chain_tail, key, value);
+  } else if (key == "chain-tail") {
+    set_opt_path(options.chain_tail, key, value);
   } else if (key == "pih3-video-mlp") {
     options.is_pih3_video_mlp = toggle(key, ascii_lower(trim(value)));
   } else if (key == "dwd-adapter-rows") {
@@ -814,6 +909,13 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"tone-anchor", K::host_path, H::deny},
       {"dump-video-h", K::host_path, H::deny},
       {"dump-teacher", K::host_path, H::deny},
+      {"chain-bridge", K::text, H::allow},
+      {"chain-calib", K::text, H::allow},
+      {"chain-cond", K::text, H::allow},
+      {"chain-anchor", K::text, H::allow},
+      {"chain-id-ref", K::text, H::allow},
+      {"save-chain-tail", K::host_path, H::deny},
+      {"chain-tail", K::host_path, H::deny},
       {"pih3-video-mlp", K::text, H::allow},
       {"text-attn-boost", K::text, H::allow},
       {"dwd-adapter-rows", K::text, H::allow},

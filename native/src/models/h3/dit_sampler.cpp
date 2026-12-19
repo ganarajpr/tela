@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -609,8 +610,34 @@ void run_dwd_head(Model& model, const Request& request, const DwdCapture& captur
   model.liteca_cache.reset();
   cfg.arena.release();
   model.arena.release();
+
+  const int ph = request.video_h / 2, pw = request.video_w / 2;
+  const std::size_t frame_elems = std::size_t(ph) * pw * hidden;
+  const bool want_vh_bridge =
+      request.chain_bridge == ChainBridgeMode::vh &&
+      request.chain_ctx_t > 0 && request.prev_chain_tail != nullptr;
+  int halo_t = 0;
+  bool do_vh_bridge = false;
+  if (want_vh_bridge) {
+    const ChainTail& prev = *request.prev_chain_tail;
+    const int ctx_t = request.chain_ctx_t;
+    if (prev.h == request.video_h && prev.w == request.video_w && prev.vh_dim == hidden &&
+        prev.vh_t >= ctx_t && ctx_t <= request.video_t &&
+        prev.video_h_bf16.size() == std::size_t(prev.vh_t) * frame_elems) {
+      halo_t = ((prev.vh_t - ctx_t) >= 5) ? 5 : 0;
+      do_vh_bridge = true;
+    } else {
+      log("chain_bridge", std::format("vh_bridge skipped: prev vh={}x{}x{} (dim={}), cur={}x{}x{}, ctx_t={}",
+                                      prev.vh_t, prev.h, prev.w, prev.vh_dim, request.video_t, request.video_h,
+                                      request.video_w, ctx_t));
+    }
+  }
+
+  const int decode_t = request.video_t + halo_t;
+  const std::size_t bridged_bytes = do_vh_bridge ? std::size_t(decode_t) * frame_elems * sizeof(__nv_bfloat16) : 0;
   const std::size_t dwd_need =
-      SolH3DWDHead::working_set_bytes(request.dwd_adapter, request.video_t, request.video_h, request.video_w);
+      vram::sat_add(SolH3DWDHead::working_set_bytes(request.dwd_adapter, decode_t, request.video_h, request.video_w),
+                    bridged_bytes);
   int dev = model.heap.device();
   if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); dev = 0; }
   const std::size_t usable = vram::usable_bytes_or_fallback(dev, 0, model.vram_budget);
@@ -636,9 +663,75 @@ void run_dwd_head(Model& model, const Request& request, const DwdCapture& captur
       }
     }
   }
+
+  Arena bridged_arena;
+  const __nv_bfloat16* decode_vh = capture.video_h;
+  if (do_vh_bridge) {
+    const ChainTail& prev = *request.prev_chain_tail;
+    const int ctx_t = request.chain_ctx_t;
+    bridged_arena.resize(bridged_bytes);
+    auto* dst_dev = reinterpret_cast<__nv_bfloat16*>(bridged_arena.at(0));
+
+    std::vector<std::uint16_t> cur_ovl(std::size_t(ctx_t) * frame_elems);
+    gpu::download_blocking(cur_ovl.data(), capture.video_h, cur_ovl.size() * sizeof(std::uint16_t), stream);
+
+    int total_px = 0;
+    std::vector<double> p_mid(std::size_t(ctx_t), 0.0);
+    for (int k = 0; k < ctx_t; ++k) {
+      const int span = (k % 5 == 0) ? 1 : 4;
+      p_mid[std::size_t(k)] = double(total_px) + 0.5 * double(span - 1);
+      total_px += span;
+    }
+    auto bf16_to_f32 = [](std::uint16_t u) noexcept -> float {
+      return std::bit_cast<float>(std::uint32_t(u) << 16);
+    };
+    const std::uint16_t* prev_ovl = prev.video_h_bf16.data() + std::size_t(prev.vh_t - ctx_t) * frame_elems;
+    std::vector<std::uint16_t> blended_ovl(std::size_t(ctx_t) * frame_elems);
+    for (int k = 0; k < ctx_t; ++k) {
+      const double u = p_mid[std::size_t(k)] / double(std::max(1, total_px));
+      const float wk = float(0.5 * (1.0 - std::cos(3.14159265358979323846 * u)));
+      const float w0 = 1.f - wk;
+      const std::size_t base = std::size_t(k) * frame_elems;
+      for (std::size_t i = 0; i < frame_elems; ++i) {
+        const float v = w0 * bf16_to_f32(prev_ovl[base + i]) + wk * bf16_to_f32(cur_ovl[base + i]);
+        blended_ovl[base + i] = f32_to_bf16(v);
+      }
+    }
+
+    if (halo_t > 0) {
+      const std::uint16_t* prev_halo = prev.video_h_bf16.data() + std::size_t(prev.vh_t - ctx_t - halo_t) * frame_elems;
+      CUDA_CHECK(cudaMemcpyAsync(dst_dev, prev_halo, std::size_t(halo_t) * frame_elems * sizeof(std::uint16_t),
+                                 cudaMemcpyHostToDevice, stream));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(dst_dev + std::size_t(halo_t) * frame_elems, blended_ovl.data(),
+                               blended_ovl.size() * sizeof(std::uint16_t), cudaMemcpyHostToDevice, stream));
+    const int rem_t = request.video_t - ctx_t;
+    if (rem_t > 0) {
+      CUDA_CHECK(cudaMemcpyAsync(dst_dev + std::size_t(halo_t + ctx_t) * frame_elems,
+                                 capture.video_h + std::size_t(ctx_t) * frame_elems,
+                                 std::size_t(rem_t) * frame_elems * sizeof(__nv_bfloat16),
+                                 cudaMemcpyDeviceToDevice, stream));
+    }
+    gpu::sync_setup(stream);
+    decode_vh = dst_dev;
+  }
+
   const std::unique_ptr<SolH3DWDHead> head = SolH3DWDHead::load(request.dwd_adapter, stream);
-  DwdOutput dwd = head->decode(capture.video_h, capture.t_emb, request.video_t, request.video_h, request.video_w,
+  DwdOutput dwd = head->decode(decode_vh, capture.t_emb, decode_t, request.video_h, request.video_w,
                                model.arena, request.dwd_rgb_fold, stream);
+  if (do_vh_bridge && halo_t > 0) {
+    const int target_frames = SolH3DWDHead::output_frames(request.video_t);
+    const int drop_frames = std::max(0, dwd.frame_count - target_frames);
+    if (drop_frames > 0 && drop_frames < dwd.frame_count) {
+      const std::size_t drop_bytes = std::size_t(drop_frames) * dwd.width * dwd.height * 3;
+      dwd.frames.erase(dwd.frames.begin(), dwd.frames.begin() + static_cast<std::ptrdiff_t>(drop_bytes));
+      dwd.frame_count -= drop_frames;
+    }
+    log("chain_bridge", std::format("vh_bridge ctx_t={} halo_t={} dropped_halo_frames={} out_frames={}",
+                                    request.chain_ctx_t, halo_t, drop_frames, dwd.frame_count));
+  } else if (do_vh_bridge) {
+    log("chain_bridge", std::format("vh_bridge ctx_t={} halo_t=0 out_frames={}", request.chain_ctx_t, dwd.frame_count));
+  }
   result.dwd_frames = std::move(dwd.frames);
   result.dwd_frame_count = dwd.frame_count;
   result.dwd_width = dwd.width;
@@ -1305,6 +1398,290 @@ void apply_tone_anchor(const Request& request, float* denoised, int h, int w, in
   log("tone-anchor", std::format("step={} {}x{} ref={} skip_t={} max_dev={:.4f}", step, h, w, from_file ? "file" : "self", apply_from, max_dev));
 }
 
+void split_low_hf_5x5(const float* src, int h, int w, std::vector<float>& tmp, std::vector<float>& low,
+                      std::vector<float>& hf) {
+  const std::size_t n = std::size_t(h) * w;
+  tmp.resize(n);
+  low.resize(n);
+  hf.resize(n);
+  for (int y = 0; y < h; ++y) {
+    const float* row = src + std::size_t(y) * w;
+    float* dst = tmp.data() + std::size_t(y) * w;
+    for (int x = 0; x < w; ++x) {
+      float acc = 0.f;
+      for (int dx = -2; dx <= 2; ++dx) acc += row[std::clamp(x + dx, 0, w - 1)];
+      dst[x] = acc * 0.2f;
+    }
+  }
+  for (int y = 0; y < h; ++y) {
+    float* lrow = low.data() + std::size_t(y) * w;
+    float* hrow = hf.data() + std::size_t(y) * w;
+    const float* srow = src + std::size_t(y) * w;
+    for (int x = 0; x < w; ++x) {
+      float acc = 0.f;
+      for (int dy = -2; dy <= 2; ++dy) {
+        const int yy = std::clamp(y + dy, 0, h - 1);
+        acc += tmp[std::size_t(yy) * w + x];
+      }
+      const float lv = acc * 0.2f;
+      lrow[x] = lv;
+      hrow[x] = srow[x] - lv;
+    }
+  }
+}
+
+void apply_chain_anchor(const Request& request, float* denoised, int h, int w, int step, int steps, Result& result,
+                        cudaStream_t stream) {
+  const int max_step = steps - 2;
+  if (steps < 3 || step < 0 || step > max_step || request.video_t <= 0 || h <= 0 || w <= 0) return;
+  if (h != request.video_h || w != request.video_w) return;
+  const bool is_hf_like =
+      (request.chain_anchor_mode == ChainAnchorMode::hf || request.chain_anchor_mode == ChainAnchorMode::join);
+  if (is_hf_like && step != max_step) {
+    // Frequency-split HF / join anchor never touches early noisy steps (step=0..max_step-1), preserving macro lighting & identity.
+    return;
+  }
+  const bool do_cap = request.capture_chain_anchor && (request.chain_anchor_mode != ChainAnchorMode::off);
+  const bool do_apply = request.chain_anchor != nullptr && !request.chain_anchor->empty() &&
+                        request.chain_anchor->steps == steps && request.chain_anchor_mode != ChainAnchorMode::off &&
+                        (is_hf_like ? (request.chain_anchor_std_strength > 0.f)
+                                    : (request.chain_anchor_mean_strength > 0.f || request.chain_anchor_std_strength > 0.f));
+  if (!do_cap && !do_apply) return;
+
+  constexpr int P = k_tone_phases;
+  const int t = request.video_t;
+  const std::size_t plane = std::size_t(h) * w;
+  const std::size_t total = std::size_t(latent_channels) * t * plane;
+  std::vector<float> host(total);
+  gpu::download_blocking(host.data(), denoised, total * sizeof(float), stream);
+
+  const int n_slots = (steps - 1) * latent_channels * P;
+  std::vector<float> blur_tmp, low_buf, hf_buf;
+  if (do_cap) {
+    if (result.captured_chain_anchor.steps != steps) {
+      result.captured_chain_anchor.steps = steps;
+      result.captured_chain_anchor.mean.assign(std::size_t(n_slots), 0.0);
+      result.captured_chain_anchor.std.assign(std::size_t(n_slots), 1.0);
+      result.captured_chain_anchor.hf_rms.assign(std::size_t(n_slots), 0.0);
+    }
+    for (int c = 0; c < latent_channels; ++c) {
+      for (int p = 0; p < P; ++p) {
+        double sum = 0.0, hf_sq = 0.0;
+        std::size_t cnt = 0;
+        for (int f = p; f < t; f += P) {
+          const float* ptr = host.data() + (std::size_t(c) * t + f) * plane;
+          for (std::size_t i = 0; i < plane; ++i) sum += ptr[i];
+          if (step == max_step) {
+            split_low_hf_5x5(ptr, h, w, blur_tmp, low_buf, hf_buf);
+            for (std::size_t i = 0; i < plane; ++i) hf_sq += double(hf_buf[i]) * double(hf_buf[i]);
+          }
+          cnt += plane;
+        }
+        const double mu = cnt > 0 ? (sum / double(cnt)) : 0.0;
+        double vsum = 0.0;
+        for (int f = p; f < t; f += P) {
+          const float* ptr = host.data() + (std::size_t(c) * t + f) * plane;
+          for (std::size_t i = 0; i < plane; ++i) {
+            const double d = double(ptr[i]) - mu;
+            vsum += d * d;
+          }
+        }
+        const double sd = cnt > 0 ? std::sqrt(vsum / double(cnt)) : 1.0;
+        const std::size_t idx = (std::size_t(step) * latent_channels + c) * P + p;
+        result.captured_chain_anchor.mean[idx] = mu;
+        result.captured_chain_anchor.std[idx] = sd;
+        if (step == max_step)
+          result.captured_chain_anchor.hf_rms[idx] = cnt > 0 ? std::sqrt(hf_sq / double(cnt)) : 0.0;
+      }
+    }
+  }
+
+  if (do_apply && request.chain_anchor_mode == ChainAnchorMode::join) {
+    const int apply_from = std::clamp(request.chain_ctx_t, 0, std::max(0, t - 1));
+    const double ws = std::clamp(double(request.chain_anchor_std_strength), 0.0, 1.0);
+    constexpr int k_ramp_len = 5;
+    constexpr int k_head_window = 10;       // ~1.4 s right after the join: same framing/content as prev clip's tail
+    constexpr double k_join_tol = 1.02;     // 2% deadband across the local join
+    constexpr double k_backstop_tol = 1.25; // loose 25% ceiling against Shot 0 to block slow multi-clip creep
+    const bool has_prev_x0 = request.prev_chain_tail != nullptr && !request.prev_chain_tail->x0_prev.empty() &&
+                             request.prev_chain_tail->h == h && request.prev_chain_tail->w == w &&
+                             request.prev_chain_tail->tail_t >= apply_from && apply_from > 0;
+    const int head_end = std::min(t, apply_from + k_head_window);
+    double max_join_damp = 0.0, max_backstop_damp = 0.0;
+    bool any_modified = false;
+
+    for (int c = 0; c < latent_channels; ++c) {
+      double ratio_join = 1.0;
+      if (has_prev_x0 && head_end > apply_from) {
+        const ChainTail& prev = *request.prev_chain_tail;
+        double prev_sq = 0.0, head_sq = 0.0;
+        std::size_t prev_cnt = 0, head_cnt = 0;
+        for (int pf = prev.tail_t - apply_from; pf < prev.tail_t; ++pf) {
+          const float* ptr = prev.x0_prev.data() + (std::size_t(c) * prev.tail_t + pf) * plane;
+          split_low_hf_5x5(ptr, h, w, blur_tmp, low_buf, hf_buf);
+          for (std::size_t i = 0; i < plane; ++i) prev_sq += double(hf_buf[i]) * double(hf_buf[i]);
+          prev_cnt += plane;
+        }
+        for (int nf = apply_from; nf < head_end; ++nf) {
+          const float* ptr = host.data() + (std::size_t(c) * t + nf) * plane;
+          split_low_hf_5x5(ptr, h, w, blur_tmp, low_buf, hf_buf);
+          for (std::size_t i = 0; i < plane; ++i) head_sq += double(hf_buf[i]) * double(hf_buf[i]);
+          head_cnt += plane;
+        }
+        const double hf_prev = prev_cnt > 0 ? std::sqrt(prev_sq / double(prev_cnt)) : 0.0;
+        const double hf_head = head_cnt > 0 ? std::sqrt(head_sq / double(head_cnt)) : 0.0;
+        if (hf_prev > 1e-5 && hf_head > k_join_tol * hf_prev) {
+          ratio_join = std::clamp((k_join_tol * hf_prev) / hf_head, 0.50, 1.0);
+        }
+      }
+
+      for (int p = 0; p < P; ++p) {
+        double hf_sq = 0.0;
+        std::size_t cnt = 0;
+        for (int f = apply_from; f < t; ++f) {
+          if (f % P != p) continue;
+          const float* ptr = host.data() + (std::size_t(c) * t + f) * plane;
+          split_low_hf_5x5(ptr, h, w, blur_tmp, low_buf, hf_buf);
+          for (std::size_t i = 0; i < plane; ++i) hf_sq += double(hf_buf[i]) * double(hf_buf[i]);
+          cnt += plane;
+        }
+        if (cnt == 0) continue;
+        const double hf_cur = std::sqrt(hf_sq / double(cnt));
+        const std::size_t idx = (std::size_t(step) * latent_channels + c) * P + p;
+        const double hf_shot0 =
+            idx < request.chain_anchor->hf_rms.size() ? request.chain_anchor->hf_rms[idx] : 0.0;
+        double ratio_backstop = 1.0;
+        if (hf_shot0 > 1e-5 && hf_cur > k_backstop_tol * hf_shot0) {
+          ratio_backstop = std::clamp((k_backstop_tol * hf_shot0) / hf_cur, 0.50, 1.0);
+        }
+        const double s_join = (1.0 - ws) + ws * ratio_join;
+        const double s_back = (1.0 - ws) + ws * ratio_backstop;
+        max_join_damp = std::max(max_join_damp, 1.0 - s_join);
+        max_backstop_damp = std::max(max_backstop_damp, 1.0 - s_back);
+        const double scale = std::min(s_join, s_back);
+        if (scale >= 0.9999) continue;
+        any_modified = true;
+        // Start ramp at apply_from (first new frame after overlap), never inside the 7 replayed overlap latents.
+        for (int f = apply_from; f < t; ++f) {
+          if (f % P != p) continue;
+          const double rf = std::clamp(double(f - apply_from + 1) / double(k_ramp_len), 0.0, 1.0);
+          const double f_sc = (1.0 - rf) * 1.0 + rf * scale;
+          float* ptr = host.data() + (std::size_t(c) * t + f) * plane;
+          split_low_hf_5x5(ptr, h, w, blur_tmp, low_buf, hf_buf);
+          for (std::size_t i = 0; i < plane; ++i)
+            ptr[i] = float(double(low_buf[i]) + f_sc * double(hf_buf[i]));
+        }
+      }
+    }
+    if (any_modified) gpu::upload_blocking(denoised, host.data(), total * sizeof(float));
+    log("chain_anchor",
+        std::format("mode=join step={} skip_t={} ws={:.2f} max_join_damp={:.4f} max_backstop_damp={:.4f}",
+                    step, apply_from, ws, max_join_damp, max_backstop_damp));
+    return;
+  }
+
+  if (do_apply && request.chain_anchor_mode == ChainAnchorMode::hf) {
+    const int apply_from = std::clamp(request.chain_ctx_t, 0, std::max(0, t - 1));
+    const double ws = std::clamp(double(request.chain_anchor_std_strength), 0.0, 1.0);
+    const int ramp_from = apply_from;
+    constexpr int k_ramp_len = 5;
+    double max_damp = 0.0;
+    for (int c = 0; c < latent_channels; ++c) {
+      for (int p = 0; p < P; ++p) {
+        double hf_sq = 0.0;
+        std::size_t cnt = 0;
+        for (int f = apply_from; f < t; ++f) {
+          if (f % P != p) continue;
+          const float* ptr = host.data() + (std::size_t(c) * t + f) * plane;
+          split_low_hf_5x5(ptr, h, w, blur_tmp, low_buf, hf_buf);
+          for (std::size_t i = 0; i < plane; ++i) hf_sq += double(hf_buf[i]) * double(hf_buf[i]);
+          cnt += plane;
+        }
+        if (cnt == 0) continue;
+        const double hf_cur = std::sqrt(hf_sq / double(cnt));
+        const std::size_t idx = (std::size_t(step) * latent_channels + c) * P + p;
+        const double hf_ref =
+            idx < request.chain_anchor->hf_rms.size() ? request.chain_anchor->hf_rms[idx] : 0.0;
+        // One-sided damping: only attenuate excess micro-texture inflation (> hf_ref), never boost noise or alter low-pass L.
+        double scale = 1.0;
+        if (hf_ref > 1e-5 && hf_cur > hf_ref) {
+          const double ratio = std::clamp(hf_ref / hf_cur, 0.50, 1.0);
+          scale = (1.0 - ws) + ws * ratio;
+        }
+        max_damp = std::max(max_damp, 1.0 - scale);
+        if (scale >= 0.9999) continue;
+        for (int f = ramp_from; f < t; ++f) {
+          if (f % P != p) continue;
+          const double rf = std::clamp(double(f - ramp_from + 1) / double(k_ramp_len), 0.0, 1.0);
+          const double f_sc = (1.0 - rf) * 1.0 + rf * scale;
+          float* ptr = host.data() + (std::size_t(c) * t + f) * plane;
+          split_low_hf_5x5(ptr, h, w, blur_tmp, low_buf, hf_buf);
+          for (std::size_t i = 0; i < plane; ++i)
+            ptr[i] = float(double(low_buf[i]) + f_sc * double(hf_buf[i]));
+        }
+      }
+    }
+    gpu::upload_blocking(denoised, host.data(), total * sizeof(float));
+    log("chain_anchor", std::format("mode=hf step={} skip_t={} ws={:.2f} max_hf_damp={:.4f} (macro L untouched)",
+                                    step, apply_from, ws, max_damp));
+    return;
+  }
+
+  if (do_apply) {
+    const int apply_from = std::clamp(request.chain_ctx_t, 0, std::max(0, t - 1));
+    const double wm = std::clamp(double(request.chain_anchor_mean_strength), 0.0, 1.0);
+    const double ws = std::clamp(double(request.chain_anchor_std_strength), 0.0, 1.0);
+    double max_dmu = 0.0, max_dscale = 0.0;
+    for (int c = 0; c < latent_channels; ++c) {
+      for (int p = 0; p < P; ++p) {
+        double sum = 0.0;
+        std::size_t cnt = 0;
+        for (int f = apply_from; f < t; ++f) {
+          if (f % P != p) continue;
+          const float* ptr = host.data() + (std::size_t(c) * t + f) * plane;
+          for (std::size_t i = 0; i < plane; ++i) sum += ptr[i];
+          cnt += plane;
+        }
+        if (cnt == 0) continue;
+        const double mu_cur = sum / double(cnt);
+        double vsum = 0.0;
+        for (int f = apply_from; f < t; ++f) {
+          if (f % P != p) continue;
+          const float* ptr = host.data() + (std::size_t(c) * t + f) * plane;
+          for (std::size_t i = 0; i < plane; ++i) {
+            const double d = double(ptr[i]) - mu_cur;
+            vsum += d * d;
+          }
+        }
+        const double sd_cur = std::sqrt(vsum / double(cnt));
+        const std::size_t idx = (std::size_t(step) * latent_channels + c) * P + p;
+        const double mu_ref = request.chain_anchor->mean[idx];
+        const double sd_ref = request.chain_anchor->std[idx];
+        const double target_mu = (1.0 - wm) * mu_cur + wm * mu_ref;
+        const double ratio = (sd_cur > 1e-4 && sd_ref > 1e-4) ? std::clamp(sd_ref / sd_cur, 0.72, 1.28) : 1.0;
+        const double scale = (1.0 - ws) + ws * ratio;
+        max_dmu = std::max(max_dmu, std::abs(target_mu - mu_cur));
+        max_dscale = std::max(max_dscale, std::abs(scale - 1.0));
+        const int ramp_from =
+            (request.chain_ctx_t >= 5) ? std::min(apply_from, (request.chain_ctx_t / 5) * 5) : apply_from;
+        constexpr int k_ramp_len = 5;
+        for (int f = ramp_from; f < t; ++f) {
+          if (f % P != p) continue;
+          const double rf = std::clamp(double(f - ramp_from + 1) / double(k_ramp_len), 0.0, 1.0);
+          const double f_mu = (1.0 - rf) * mu_cur + rf * target_mu;
+          const double f_sc = (1.0 - rf) * 1.0 + rf * scale;
+          float* ptr = host.data() + (std::size_t(c) * t + f) * plane;
+          for (std::size_t i = 0; i < plane; ++i)
+            ptr[i] = float(f_mu + f_sc * (double(ptr[i]) - mu_cur));
+        }
+      }
+    }
+    gpu::upload_blocking(denoised, host.data(), total * sizeof(float));
+    log("chain_anchor", std::format("step={} skip_t={} wm={:.2f} ws={:.2f} max_dmu={:.4f} max_dscale={:.4f}",
+                                    step, apply_from, wm, ws, max_dmu, max_dscale));
+  }
+}
+
 constexpr int k_x0_tail_max_t = 17;
 
 struct X0Tail {
@@ -1342,6 +1719,148 @@ struct X0Tail {
   }
 };
 
+constexpr int k_chain_tail_max_t = 17;
+constexpr int k_chain_vh_max_t = 22;
+
+struct ChainTrajState {
+  Arena inject_arena;
+  float* inject_dev = nullptr;
+  int inject_steps = 0;
+  int inject_t = 0;
+  std::uint32_t inject_step_mask = 0;
+
+  Arena cap_arena;
+  float* cap_x_dev = nullptr;
+  float* cap_x0_dev = nullptr;
+  int cap_steps = 0;
+  int cap_t = 0;
+  bool x0_captured = false;
+  std::uint32_t x_captured_mask = 0;
+
+  void init(const Request& request, cudaStream_t stream) {
+    const int steps = int(request.sigmas.size()) - 1;
+    if (steps < 1 || request.video_t <= 0 || request.video_h <= 0 || request.video_w <= 0) return;
+    const std::size_t plane = std::size_t(request.video_h) * request.video_w;
+
+    const bool want_traj =
+        (request.chain_bridge == ChainBridgeMode::traj || request.chain_bridge == ChainBridgeMode::full) &&
+        request.chain_ctx_t > 0 && request.prev_chain_tail != nullptr;
+    if (want_traj) {
+      const ChainTail& prev = *request.prev_chain_tail;
+      const int raw_ctx_t = request.chain_ctx_t;
+      // Context frames are strictly 5 + 17k -> 2 + 5k latents (e.g. 22 frames -> 7 latents = 2 lead-in + 1 full 5-latent brick).
+      // Replay all raw_ctx_t latents so the first full 5-latent brick [2..6] is never split in half at latent 5.
+      if (raw_ctx_t < 2 || (raw_ctx_t - 2) % 5 != 0)
+        throw std::runtime_error("chain_bridge: context latent_t=" + std::to_string(raw_ctx_t) +
+                                 " is not 2 + 5k (context frames must satisfy 5 + 17k, e.g. 5, 22, 39)");
+      const int inj_t = raw_ctx_t;
+      const std::size_t expect_sz = std::size_t(prev.steps) * latent_channels * prev.tail_t * plane;
+      if (prev.steps == steps && prev.h == request.video_h && prev.w == request.video_w &&
+          prev.tail_t >= raw_ctx_t && inj_t > 0 && inj_t <= request.video_t && prev.x_steps.size() == expect_sz) {
+        inject_steps = steps;
+        inject_t = inj_t;
+        inject_step_mask =
+            prev.x_step_mask != 0
+                ? prev.x_step_mask
+                : ((prev.steps == 32) ? ~std::uint32_t(0) : ((std::uint32_t(1) << prev.steps) - 1u));
+        const std::size_t slice_floats = std::size_t(steps) * latent_channels * inj_t * plane;
+        std::vector<float> host_inj(slice_floats);
+        for (int s = 0; s < steps; ++s) {
+          for (int c = 0; c < latent_channels; ++c) {
+            // Take frames [prev.tail_t - raw_ctx_t .. prev.tail_t - raw_ctx_t + inj_t) to align with Kind::cond[0..inj_t)!
+            const float* src = prev.x_steps.data() +
+                               ((std::size_t(s) * latent_channels + c) * prev.tail_t + (prev.tail_t - raw_ctx_t)) * plane;
+            float* dst = host_inj.data() + ((std::size_t(s) * latent_channels + c) * inj_t) * plane;
+            std::memcpy(dst, src, std::size_t(inj_t) * plane * sizeof(float));
+          }
+        }
+        inject_arena.resize(slice_floats * sizeof(float));
+        inject_dev = reinterpret_cast<float*>(inject_arena.at(0));
+        CUDA_CHECK(cudaMemcpyAsync(inject_dev, host_inj.data(), slice_floats * sizeof(float),
+                                   cudaMemcpyHostToDevice, stream));
+        gpu::sync_setup(stream);
+        log("chain_bridge", std::format("traj_replay steps={} inj_t={}/{} {}x{}", steps, inj_t, raw_ctx_t,
+                                        request.video_w * 16, request.video_h * 16));
+      } else {
+        log("chain_bridge", std::format("traj_replay skipped: prev steps={} tail_t={} {}x{}, cur steps={} ctx_t={} {}x{}",
+                                        prev.steps, prev.tail_t, prev.h, prev.w, steps, raw_ctx_t, request.video_h, request.video_w));
+      }
+    }
+
+    if (request.capture_chain_tail && request.stop_after_step <= 0 && steps >= 2 && steps <= 32) {
+      cap_steps = steps;
+      cap_t = std::min(request.video_t, k_chain_tail_max_t);
+      const std::size_t step_floats = std::size_t(latent_channels) * cap_t * plane;
+      const std::size_t total_bytes = std::size_t(steps + 1) * step_floats * sizeof(float);
+      cap_arena.resize(total_bytes);
+      cap_x_dev = reinterpret_cast<float*>(cap_arena.at(0));
+      cap_x0_dev = cap_x_dev + std::size_t(steps) * step_floats;
+    }
+  }
+
+  void before_step(const Request& request, int step, int cur_h, int cur_w, float* x_dev, cudaStream_t stream) {
+    if (cur_h != request.video_h || cur_w != request.video_w) return;
+    const std::size_t plane = std::size_t(request.video_h) * request.video_w;
+    if (inject_dev != nullptr && step >= 0 && step < inject_steps &&
+        ((inject_step_mask & (std::uint32_t(1) << step)) != 0)) {
+      const std::size_t src_pitch = std::size_t(inject_t) * plane * sizeof(float);
+      const std::size_t dst_pitch = std::size_t(request.video_t) * plane * sizeof(float);
+      const float* src = inject_dev + std::size_t(step) * latent_channels * inject_t * plane;
+      CUDA_CHECK(cudaMemcpy2DAsync(x_dev, dst_pitch, src, src_pitch, src_pitch, latent_channels,
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
+    if (cap_x_dev != nullptr && step >= 0 && step < cap_steps) {
+      const std::size_t dst_pitch = std::size_t(cap_t) * plane * sizeof(float);
+      const std::size_t src_pitch = std::size_t(request.video_t) * plane * sizeof(float);
+      float* dst = cap_x_dev + std::size_t(step) * latent_channels * cap_t * plane;
+      const float* src = x_dev + std::size_t(request.video_t - cap_t) * plane;
+      CUDA_CHECK(cudaMemcpy2DAsync(dst, dst_pitch, src, src_pitch, dst_pitch, latent_channels,
+                                   cudaMemcpyDeviceToDevice, stream));
+      x_captured_mask |= (std::uint32_t(1) << step);
+    }
+  }
+
+  void capture_x0_prev(const Request& request, const float* denoised, int h, int w, cudaStream_t stream) {
+    if (cap_x0_dev == nullptr || h != request.video_h || w != request.video_w) return;
+    const std::size_t plane = std::size_t(h) * w;
+    const std::size_t dst_pitch = std::size_t(cap_t) * plane * sizeof(float);
+    const std::size_t src_pitch = std::size_t(request.video_t) * plane * sizeof(float);
+    CUDA_CHECK(cudaMemcpy2DAsync(cap_x0_dev, dst_pitch, denoised + std::size_t(request.video_t - cap_t) * plane,
+                                 src_pitch, dst_pitch, latent_channels, cudaMemcpyDeviceToDevice, stream));
+    x0_captured = true;
+  }
+
+  void download(const Request& request, const __nv_bfloat16* video_h_dev, Result& result, cudaStream_t stream) const {
+    if (cap_x_dev == nullptr || x_captured_mask == 0) return;
+    const std::size_t plane = std::size_t(request.video_h) * request.video_w;
+    const std::size_t step_floats = std::size_t(latent_channels) * cap_t * plane;
+    ChainTail& out = result.chain_tail;
+    out.steps = cap_steps;
+    out.tail_t = cap_t;
+    out.h = request.video_h;
+    out.w = request.video_w;
+    out.x_step_mask = x_captured_mask;
+    out.x_steps.resize(std::size_t(cap_steps) * step_floats);
+    CUDA_CHECK(cudaMemcpyAsync(out.x_steps.data(), cap_x_dev, out.x_steps.size() * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream));
+    if (x0_captured) {
+      out.x0_prev.resize(step_floats);
+      CUDA_CHECK(cudaMemcpyAsync(out.x0_prev.data(), cap_x0_dev, out.x0_prev.size() * sizeof(float),
+                                 cudaMemcpyDeviceToHost, stream));
+    }
+    if (video_h_dev != nullptr && request.video_t > 0) {
+      const int vh_t = std::min(request.video_t, k_chain_vh_max_t);
+      const std::size_t frame_elems = std::size_t(request.video_h / 2) * (request.video_w / 2) * hidden;
+      out.vh_t = vh_t;
+      out.vh_dim = hidden;
+      out.video_h_bf16.resize(std::size_t(vh_t) * frame_elems);
+      const __nv_bfloat16* src_vh = video_h_dev + std::size_t(request.video_t - vh_t) * frame_elems;
+      CUDA_CHECK(cudaMemcpyAsync(out.video_h_bf16.data(), src_vh, out.video_h_bf16.size() * sizeof(std::uint16_t),
+                                 cudaMemcpyDeviceToHost, stream));
+    }
+  }
+};
+
 void capture_teacher_step(const Request& request, const Buffers& b, const EvalPoint& ev, Result& result, cudaStream_t stream) {
   const StepView view = step_view(request, ev);
   const int step = ev.step;
@@ -1372,8 +1891,8 @@ void capture_teacher_step(const Request& request, const Buffers& b, const EvalPo
 
 void run_denoise_loop(Model& model, const Request& request, const plan::Settings& planned_attention,
                       std::span<const EvalPoint> evals, bool has_cfg, bool has_dwd, CfgState& cfg, Arena& dwd_cap_arena,
-                      DwdCapture& dwd_capture, X0Tail& x0_tail, Result& result, const TimerEvents& timer,
-                      cudaStream_t stream) {
+                      DwdCapture& dwd_capture, X0Tail& x0_tail, ChainTrajState& chain_traj, Result& result,
+                      const TimerEvents& timer, cudaStream_t stream) {
   const plan::Settings attention = coarse::stage_attention(request, planned_attention);
   if (has_dwd && has_cfg)
     throw std::runtime_error("dwd_adapter: --dwd-adapter does not support CFG (--cfg > 1.0); use --cfg 1.0 or omit --dwd-adapter");
@@ -1428,7 +1947,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     if (need_mom) guidance_ws.apg_momentum = gb.alloc<float>(floats, 256);
     if (need_slg_buf) guidance_slg_out = gb.alloc<float>(floats, 256);
   }
-  const bool capture_h = has_dwd || request.capture_video_h;
+  const bool capture_h = has_dwd || request.capture_video_h || request.capture_chain_tail;
   if (capture_h && dwd_video_rows > 0) {
     dwd_cap_arena.resize(dwd_capture_bytes(request.layout, true));
     Bump da = Bump::over(dwd_cap_arena.at(0), dwd_cap_arena.capacity());
@@ -1502,17 +2021,25 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
                               request.guidance.slg_rescale, st.offset, st.count, guidance_ws.scratch, stream);
       }
     }
+    const int cur_eh = trace.video_h(request), cur_ew = trace.video_w(request);
     mask_output(request, b.latents, ev.step, b.denoised, stream);
-    apply_tone_anchor(request, b.denoised, request.video_h, request.video_w, ev.step, steps, stream);
+    apply_tone_anchor(request, b.denoised, cur_eh, cur_ew, ev.step, steps, stream);
+    apply_chain_anchor(request, b.denoised, cur_eh, cur_ew, ev.step, steps, result, stream);
     if (request.capture_teacher) capture_teacher_step(request, b, ev, result, stream);
-    if (x0_tail.dev != nullptr && ev.step == steps - 2) x0_tail.capture(request, b.denoised, request.video_h, request.video_w, stream);
+    if (x0_tail.dev != nullptr && ev.step == steps - 2) x0_tail.capture(request, b.denoised, cur_eh, cur_ew, stream);
+    if (chain_traj.cap_x0_dev != nullptr && ev.step == steps - 2)
+      chain_traj.capture_x0_prev(request, b.denoised, cur_eh, cur_ew, stream);
   };
 
   auto run_one_step = [&](int step, int eval_idx, bool sub, bool skip) {
+    chain_traj.before_step(request, step, trace.video_h(request), trace.video_w(request), b.x, stream);
     if (skip) {
       cache.run_cached_step(attention, request, b, hist, step, steps, &noise_stage, stream);
+      const int cur_eh = trace.video_h(request), cur_ew = trace.video_w(request);
       if (x0_tail.dev != nullptr && step == steps - 2)
-        x0_tail.capture(request, b.denoised, request.video_h, request.video_w, stream);
+        x0_tail.capture(request, b.denoised, cur_eh, cur_ew, stream);
+      if (chain_traj.cap_x0_dev != nullptr && step == steps - 2)
+        chain_traj.capture_x0_prev(request, b.denoised, cur_eh, cur_ew, stream);
       return;
     }
     const bool stop_here = early_stop && (step == run_steps - 1);
@@ -1739,8 +2266,10 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
   DwdCapture dwd_capture{};
   X0Tail x0_tail;
   x0_tail.reserve(request);
-  run_denoise_loop(model, request, eff_attn, evals, has_cfg, has_dwd, cfg, dwd_cap_arena, dwd_capture, x0_tail, result,
-                   timer, stream);
+  ChainTrajState chain_traj;
+  chain_traj.init(request, stream);
+  run_denoise_loop(model, request, eff_attn, evals, has_cfg, has_dwd, cfg, dwd_cap_arena, dwd_capture, x0_tail,
+                   chain_traj, result, timer, stream);
 
   const float* out_src = (request.stop_after_step > 0) ? b.denoised : b.x;
   result.video.resize(video_floats);
@@ -1750,6 +2279,7 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
     gpu::StreamSyncGuard d2h_guard{stream};
     CUDA_CHECK(cudaMemcpyAsync(result.video.data(), out_src, video_floats * sizeof(float), cudaMemcpyDeviceToHost, stream));
     x0_tail.download(request, result, stream);
+    chain_traj.download(request, dwd_capture.video_h, result, stream);
     if (!result.audio.empty())
       CUDA_CHECK(cudaMemcpyAsync(result.audio.data(), out_src + video_floats, result.audio.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     if (!result.audio_state.empty())
@@ -1758,6 +2288,29 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
     if (model.ref_lora) model.ref_lora->sync();
     gpu::sync_download(stream);
     d2h_guard.dismiss();
+  }
+  if (!result.chain_tail.empty() && result.chain_tail.tail_t > 0 && result.chain_tail.tail_t <= request.video_t &&
+      result.video.size() == video_floats && request.stop_after_step <= 0) {
+    const int ct = result.chain_tail.tail_t;
+    const std::size_t plane = std::size_t(request.video_h) * request.video_w;
+    result.chain_tail.x0_final.resize(std::size_t(latent_channels) * ct * plane);
+    for (int c = 0; c < latent_channels; ++c) {
+      const float* src = result.video.data() + (std::size_t(c) * request.video_t + (request.video_t - ct)) * plane;
+      float* dst = result.chain_tail.x0_final.data() + std::size_t(c) * ct * plane;
+      std::memcpy(dst, src, std::size_t(ct) * plane * sizeof(float));
+    }
+  }
+  if (request.capture_shot0_id_ref && request.video_t > 0 && result.video.size() == video_floats &&
+      request.stop_after_step <= 0) {
+    const int f_hero = std::min(4, request.video_t - 1);
+    const std::size_t plane = std::size_t(request.video_h) * request.video_w;
+    result.shot0_id_ref.resize(std::size_t(latent_channels) * plane);
+    result.shot0_id_ref_h = request.video_h;
+    result.shot0_id_ref_w = request.video_w;
+    for (int c = 0; c < latent_channels; ++c) {
+      const float* src = result.video.data() + (std::size_t(c) * request.video_t + f_hero) * plane;
+      std::memcpy(result.shot0_id_ref.data() + std::size_t(c) * plane, src, plane * sizeof(float));
+    }
   }
 
   if (request.capture_video_h && request.stop_after_step <= 0 && dwd_capture.video_h != nullptr) {

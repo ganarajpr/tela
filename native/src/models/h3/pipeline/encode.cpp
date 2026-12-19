@@ -470,13 +470,91 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
   const auto mark = Clock::now();
   std::optional<engine::Encoded> augmented;
   const engine::Encoded* src_encoded = &encoded;
-  if (s.canvas.active || !s.refmod_blocks.empty() || !s.guide_clip_keyframes.empty()) {
+  int chain_ctx_t = s.geometry.context_video_t;
+  if (chain_ctx_t <= 0) {
+    for (const engine::Keyframe& kf : s.guide_clip_keyframes) {
+      if (!kf.is_mask_bridge && kf.frame_index == 0 && kf.t > 0) {
+        chain_ctx_t = kf.t;
+        break;
+      }
+    }
+  }
+
+  const bool want_calib = opts.chain_bridge != model::ChainBridgeMode::off && !s.geometry.context_from_latent &&
+                          (opts.is_chain_calib || opts.chain_cond == model::ChainCondMode::blend) &&
+                          chain_ctx_t > 0 && s.prev_chain_tail != nullptr && !s.prev_chain_tail->x0_prev.empty();
+  if (s.canvas.active || !s.refmod_blocks.empty() || !s.guide_clip_keyframes.empty() || want_calib) {
     augmented = encoded;
     if (s.canvas.active) augmented->canvas = s.canvas.encoded;
     if (!s.refmod_blocks.empty()) augmented->refmods = s.refmod_blocks;
     if (!s.guide_clip_keyframes.empty())
       augmented->keyframes.insert(augmented->keyframes.end(), s.guide_clip_keyframes.begin(),
                                   s.guide_clip_keyframes.end());
+    if (want_calib) {
+      const model::ChainTail& prev = *s.prev_chain_tail;
+      const int lh = s.geometry.height / 16, lw = s.geometry.width / 16;
+      if (prev.tail_t >= chain_ctx_t && prev.h == lh && prev.w == lw &&
+          prev.x0_prev.size() == std::size_t(model::latent_channels) * prev.tail_t * lh * lw) {
+        const std::size_t plane = std::size_t(lh) * lw;
+        const std::size_t ch_elems = std::size_t(chain_ctx_t) * plane;
+        const bool do_blend = (opts.chain_cond == model::ChainCondMode::blend);
+        const double lam = std::clamp(double(opts.chain_cond_blend), 0.0, 1.0);
+        for (engine::Keyframe& kf : augmented->keyframes) {
+          if (kf.is_mask_bridge || kf.frame_index != 0 || kf.t != chain_ctx_t) continue;
+          if (kf.latent.size() != std::size_t(model::latent_channels) * ch_elems) continue;
+          double max_dmean = 0.0, max_dscale = 0.0;
+          for (int c = 0; c < model::latent_channels; ++c) {
+            const float* ref_p =
+                prev.x0_prev.data() + (std::size_t(c) * prev.tail_t + (prev.tail_t - chain_ctx_t)) * plane;
+            float* vae_p = kf.latent.data() + std::size_t(c) * ch_elems;
+            double mu_ref = 0.0, mu_vae = 0.0;
+            for (std::size_t i = 0; i < ch_elems; ++i) {
+              mu_ref += ref_p[i];
+              mu_vae += vae_p[i];
+            }
+            mu_ref /= double(ch_elems);
+            mu_vae /= double(ch_elems);
+            double var_ref = 0.0, var_vae = 0.0;
+            for (std::size_t i = 0; i < ch_elems; ++i) {
+              const double dr = ref_p[i] - mu_ref, dv = vae_p[i] - mu_vae;
+              var_ref += dr * dr;
+              var_vae += dv * dv;
+            }
+            const double sd_ref = std::sqrt(var_ref / double(ch_elems));
+            const double sd_vae = std::sqrt(var_vae / double(ch_elems));
+            const double scale = (sd_vae > 1e-4) ? std::clamp(sd_ref / sd_vae, 0.75, 1.25) : 1.0;
+            max_dmean = std::max(max_dmean, std::abs(mu_ref - mu_vae));
+            max_dscale = std::max(max_dscale, std::abs(scale - 1.0));
+            if (!do_blend) {
+              for (std::size_t i = 0; i < ch_elems; ++i)
+                vae_p[i] = float(mu_ref + scale * (double(vae_p[i]) - mu_vae));
+            } else {
+              double mu_m = 0.0;
+              for (std::size_t i = 0; i < ch_elems; ++i) {
+                const double zc = mu_ref + scale * (double(vae_p[i]) - mu_vae);
+                const double zm = (1.0 - lam) * double(ref_p[i]) + lam * zc;
+                vae_p[i] = float(zm);
+                mu_m += zm;
+              }
+              mu_m /= double(ch_elems);
+              double var_m = 0.0;
+              for (std::size_t i = 0; i < ch_elems; ++i) {
+                const double dm = double(vae_p[i]) - mu_m;
+                var_m += dm * dm;
+              }
+              const double sd_m = std::sqrt(var_m / double(ch_elems));
+              const double g_m = (sd_m > 1e-4 && sd_ref > 1e-4) ? std::clamp(sd_ref / sd_m, 0.80, 1.25) : 1.0;
+              for (std::size_t i = 0; i < ch_elems; ++i)
+                vae_p[i] = float(mu_ref + g_m * (double(vae_p[i]) - mu_m));
+            }
+          }
+          log("chain_bridge", std::format("{} context latent ctx_t={} lam={:.2f} max_dmean={:.4f} max_dscale={:.4f}",
+                                          do_blend ? "blended x0+vae" : "calibrated vae", chain_ctx_t,
+                                          do_blend ? lam : 1.0, max_dmean, max_dscale));
+          break;
+        }
+      }
+    }
     src_encoded = &*augmented;
   }
   if (!s.geometry.standalone_audios.empty()) {
@@ -515,6 +593,24 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
     s.request.tone_anchor = opts.tone_anchor;
     s.request.capture_video_h = !opts.dump_video_h.empty() || !opts.dump_teacher.empty();
     s.request.capture_teacher = !opts.dump_teacher.empty();
+    s.request.chain_bridge = opts.chain_bridge;
+    s.request.chain_ctx_t = chain_ctx_t;
+    s.request.prev_chain_tail = (chain_ctx_t > 0) ? s.prev_chain_tail : nullptr;
+    s.request.capture_chain_tail =
+        (opts.chain_bridge != model::ChainBridgeMode::off) || !opts.save_chain_tail.empty();
+    const bool is_hf_like_opt =
+        (opts.chain_anchor_mode == model::ChainAnchorMode::hf || opts.chain_anchor_mode == model::ChainAnchorMode::join);
+    const bool use_anchor = opts.chain_bridge != model::ChainBridgeMode::off &&
+                            opts.chain_anchor_mode != model::ChainAnchorMode::off &&
+                            (is_hf_like_opt ? (opts.chain_anchor_std > 0.f)
+                                            : (opts.chain_anchor_mean > 0.f || opts.chain_anchor_std > 0.f));
+    s.request.chain_anchor_mode = opts.chain_anchor_mode;
+    s.request.capture_chain_anchor = use_anchor && (chain_ctx_t == 0);
+    s.request.capture_shot0_id_ref =
+        (opts.chain_bridge != model::ChainBridgeMode::off) && opts.chain_id_ref_enabled && (chain_ctx_t == 0);
+    s.request.chain_anchor = (use_anchor && chain_ctx_t > 0) ? s.shot0_chain_anchor : nullptr;
+    s.request.chain_anchor_mean_strength = opts.chain_anchor_mean;
+    s.request.chain_anchor_std_strength = opts.chain_anchor_std;
     s.request.tone_anchor_skip_t = s.geometry.context_video_t;
     model::coarse::check_request(s.request);
     out.pack_ms += since_ms(mark);
@@ -706,6 +802,31 @@ void load_context(const model::Options& opts, RenderState& s) {
     load_context_x0(opts, s);
     return;
   }
+  if (opts.chain_bridge != model::ChainBridgeMode::off && s.prev_chain_tail != nullptr &&
+      (opts.chain_cond == model::ChainCondMode::x0_prev || opts.chain_cond == model::ChainCondMode::x0_final)) {
+    const model::ChainTail& prev = *s.prev_chain_tail;
+    const int frames = opts.context_video_frames > 0 ? opts.context_video_frames : model::k_context_default_frames;
+    if (!model::is_context_frame_count(frames))
+      throw engine::ValidationError(
+          "context-video: " + std::to_string(frames) +
+              " context frames does not satisfy 5 + 17k (allowed: 5, 22, 39, ...)",
+          "context-video");
+    const int need_t = engine::latent_frames(frames);
+    const bool want_final = (opts.chain_cond == model::ChainCondMode::x0_final && !prev.x0_final.empty());
+    const std::vector<float>& src_lat = want_final ? prev.x0_final : prev.x0_prev;
+    if (!src_lat.empty() && prev.tail_t >= need_t && prev.h > 0 && prev.w > 0) {
+      s.keyframes.context_video_latent =
+          engine::latent_tail(src_lat, model::latent_channels, prev.tail_t, prev.h, prev.w, need_t);
+      tela_video& cv = s.keyframes.context_video;
+      cv.frames = frames, cv.width = prev.w * k_latent_pixels, cv.height = prev.h * k_latent_pixels;
+      cv.fps = 24.f;
+      s.context_x0_h = prev.h, s.context_x0_w = prev.w, s.context_x0_saved_t = prev.tail_t;
+      load_context_audio(opts, s, frames);
+      log("chain_bridge", std::format("cond_source={} frames={} latent_t={} (DWD out-of-loop, skipped VideoVAE.encode)",
+                                      want_final ? "x0_final" : "x0_prev", frames, need_t));
+      return;
+    }
+  }
   engine::check_file(opts.context_video, "context_video");
   const bool want_clip_audio =
       opts.context_audio_mode == model::ContextAudioMode::auto_ && s.eff_pack.audio_mode != engine::AudioMode::none;
@@ -835,6 +956,18 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
     const bool allow_audio =
         model.weights.has_audio && s.eff_pack.audio_mode != engine::AudioMode::none && s.eff.frames != 1;
     s.refmod_blocks = open_refmod_blocks(opts.refmods, allow_audio);
+  }
+  const bool has_chain_ctx = s.keyframes.has_context_video() || !opts.context_video.empty() || !opts.context_x0.empty();
+  if (has_chain_ctx && opts.chain_bridge != model::ChainBridgeMode::off && opts.chain_id_ref_enabled &&
+      s.shot0_id_ref != nullptr && !s.shot0_id_ref->latent.empty()) {
+    const float eff_until = opts.spectral.active() ? 0.f : opts.chain_id_ref_until_sigma;
+    s.refmod_blocks.push_back(engine::RefModBlock{refmod::Kind::image, 1, s.shot0_id_ref->h, s.shot0_id_ref->w,
+                                                  s.shot0_id_ref->latent, eff_until});
+    log("chain_id_ref",
+        std::format("injected shot-0 final-step hero refmod {}x{} strength=1.00 (no blur) until_sigma={:.2f}",
+                    s.shot0_id_ref->w * 16, s.shot0_id_ref->h * 16, eff_until));
+  }
+  if (!s.refmod_blocks.empty()) {
     s.eff_pack.visual_refmod_count = int(std::count_if(
         s.refmod_blocks.begin(), s.refmod_blocks.end(),
         [](const engine::RefModBlock& b) { return b.kind != refmod::Kind::audio; }));

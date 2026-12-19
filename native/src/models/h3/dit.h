@@ -57,6 +57,33 @@ struct ControlNet;
 struct LiteCaPass;
 namespace hessian { class Capture; struct LayerSpec; }
 
+enum class ChainBridgeMode : std::uint8_t { off, traj, vh, full };
+enum class ChainCondMode : std::uint8_t { x0_prev, x0_final, vae, blend };
+enum class ChainAnchorMode : std::uint8_t { off, mean, full, hf, join };
+
+struct ChainAnchor {
+  int steps = 0;
+  std::vector<double> mean;    // [steps - 1, latent_channels, 5]
+  std::vector<double> std;     // [steps - 1, latent_channels, 5]
+  std::vector<double> hf_rms;  // [steps - 1, latent_channels, 5]
+  bool empty() const noexcept { return steps <= 1 || (mean.empty() && hf_rms.empty()); }
+};
+
+struct ChainTail {
+  int steps = 0;
+  int tail_t = 0;
+  int h = 0, w = 0;
+  std::uint32_t x_step_mask = 0;
+  std::vector<float> x_steps;   // [steps, latent_channels, tail_t, h, w]
+  std::vector<float> x0_prev;   // [latent_channels, tail_t, h, w] (step steps-2 denoised)
+  std::vector<float> x0_final;  // [latent_channels, tail_t, h, w] (step steps-1 denoised)
+  int vh_t = 0;
+  int vh_dim = 0;
+  std::vector<std::uint16_t> video_h_bf16;  // [vh_t, (h/2)*(w/2), vh_dim]
+
+  bool empty() const noexcept { return tail_t <= 0 && vh_t <= 0; }
+};
+
 struct Request {
   layout::Layout layout;
   std::vector<__nv_bfloat16> text;
@@ -89,12 +116,23 @@ struct Request {
   bool capture_x0_prev = false;
   bool capture_video_h = false;
   bool capture_teacher = false;
+  ChainBridgeMode chain_bridge = ChainBridgeMode::off;
+  int chain_ctx_t = 0;
+  const ChainTail* prev_chain_tail = nullptr;
+  bool capture_chain_tail = false;
+  const ChainAnchor* chain_anchor = nullptr;
+  ChainAnchorMode chain_anchor_mode = ChainAnchorMode::join;
+  float chain_anchor_mean_strength = 0.f;
+  float chain_anchor_std_strength = 0.85f;
+  bool capture_chain_anchor = false;
+  bool capture_shot0_id_ref = false;
   std::filesystem::path tone_anchor;
   int tone_anchor_skip_t = 0;
   float keyframe_until = 0.f;
   layout::Layout layout_no_kf;
   layout::Layout layout_uncond_no_kf;
   int cond_video_no_kf_rows = 0;
+  int cond_video_no_kf_tail_rows = 0;
   int cond_audio_no_kf_rows = 0;
   bool diff_diffusion = false;
   int min_timesteps = 0, min_ranges = 0;
@@ -143,6 +181,10 @@ struct Result {
   int video_h_rows = 0, video_h_dim = 0;
   float dump_sigma_last = 0.f;
   std::vector<TeacherStep> teacher_steps;
+  ChainTail chain_tail;
+  ChainAnchor captured_chain_anchor;
+  std::vector<float> shot0_id_ref;
+  int shot0_id_ref_h = 0, shot0_id_ref_w = 0;
 };
 
 enum class RingMode : std::uint8_t { none, block, linear_2slot };
