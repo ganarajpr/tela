@@ -588,7 +588,8 @@ void emit_summary(const model::Model& model, const tela_inputs& in, RenderState&
   });
 }
 
-void write_chain_tail_file(const fs::path& file, const model::ChainTail& ct) {
+void write_chain_tail_file(const fs::path& file, const model::ChainTail& ct, const model::ChainAnchor* anchor = nullptr,
+                           const engine::RefModBlock* id_ref = nullptr) {
   if (ct.empty()) return;
   if (file.has_parent_path()) fs::create_directories(file.parent_path());
   std::vector<std::pair<std::string, TensorView>> tensors;
@@ -621,7 +622,65 @@ void write_chain_tail_file(const fs::path& file, const model::ChainTail& ct) {
                         .data = reinterpret_cast<const std::byte*>(ct.video_h_bf16.data()),
                         .bytes = ct.video_h_bf16.size() * sizeof(std::uint16_t)}});
   }
+  // The shot-0 tone anchor and identity ref ride along, so a chain run as separate requests (tela serve, one clip each)
+  // gets exactly what the in-process --shots loop keeps in memory.
+  if (anchor != nullptr && !anchor->empty()) {
+    const std::int64_t rows = std::int64_t(anchor->steps - 1);
+    const std::int64_t per = rows > 0 ? std::int64_t(anchor->mean.size()) / rows / model::latent_channels : 0;
+    const auto add = [&](const char* name, const std::vector<double>& v) {
+      if (v.empty() || per <= 0) return;
+      tensors.push_back({name,
+                         {.dtype = Dtype::f64,
+                          .shape = {rows, model::latent_channels, per},
+                          .data = reinterpret_cast<const std::byte*>(v.data()),
+                          .bytes = v.size() * sizeof(double)}});
+    };
+    add("anchor_mean", anchor->mean);
+    add("anchor_std", anchor->std);
+    add("anchor_hf_rms", anchor->hf_rms);
+  }
+  if (id_ref != nullptr && !id_ref->latent.empty() && id_ref->h > 0 && id_ref->w > 0) {
+    const std::int64_t hw = std::int64_t(id_ref->h) * id_ref->w;
+    tensors.push_back({"id_ref",
+                       {.dtype = Dtype::f32,
+                        .shape = {std::int64_t(id_ref->latent.size()) / hw, id_ref->h, id_ref->w},
+                        .data = reinterpret_cast<const std::byte*>(id_ref->latent.data()),
+                        .bytes = id_ref->latent.size() * sizeof(float)}});
+  }
   write_safetensors(file, tensors, {});
+}
+
+// The shot-0 anchor and identity ref a chain-tail file carries (write_chain_tail_file); empty when it has none.
+void read_chain_tail_extras(const fs::path& file, std::optional<model::ChainAnchor>& anchor,
+                            std::optional<engine::RefModBlock>& id_ref) {
+  const Safetensors st(file);
+  if (st.has("anchor_mean")) {
+    const TensorView& tv = st.at("anchor_mean");
+    if (tv.dtype == Dtype::f64 && tv.shape.size() == 3) {
+      model::ChainAnchor a;
+      a.steps = int(tv.shape[0]) + 1;
+      const auto take = [&](const char* name, std::vector<double>& dst) {
+        if (!st.has(name)) return;
+        const TensorView& t = st.at(name);
+        if (t.dtype != Dtype::f64 || t.bytes != tv.bytes) return;
+        dst.resize(t.bytes / sizeof(double));
+        std::memcpy(dst.data(), t.data, t.bytes);
+      };
+      take("anchor_mean", a.mean);
+      take("anchor_std", a.std);
+      take("anchor_hf_rms", a.hf_rms);
+      if (!a.empty()) anchor = std::move(a);
+    }
+  }
+  if (st.has("id_ref")) {
+    const TensorView& tv = st.at("id_ref");
+    if (tv.dtype == Dtype::f32 && tv.shape.size() == 3) {
+      engine::RefModBlock r{refmod::Kind::image, 1, int(tv.shape[1]), int(tv.shape[2]), {}};
+      r.latent.resize(tv.bytes / sizeof(float));
+      std::memcpy(r.latent.data(), tv.data, tv.bytes);
+      id_ref = std::move(r);
+    }
+  }
 }
 
 model::ChainTail read_chain_tail_file(const fs::path& file) {
@@ -833,6 +892,11 @@ class H3Pipeline final : public engine::Pipeline {
     if (!options_.chain_tail.empty()) {
       loaded_chain_tail = read_chain_tail_file(options_.chain_tail);
       s.prev_chain_tail = &*loaded_chain_tail;
+      std::optional<model::ChainAnchor> file_anchor;
+      std::optional<engine::RefModBlock> file_id_ref;
+      read_chain_tail_extras(options_.chain_tail, file_anchor, file_id_ref);
+      if (file_anchor) shot0_chain_anchor_ = std::move(file_anchor);
+      if (file_id_ref) shot0_id_ref_ = std::move(file_id_ref);
     } else if (options_.chain_bridge != model::ChainBridgeMode::off && last_chain_tail_.has_value()) {
       s.prev_chain_tail = &*last_chain_tail_;
     }
@@ -923,17 +987,6 @@ class H3Pipeline final : public engine::Pipeline {
                                    options_.save_x0_tail.string()));
       }
     }
-    if (!dit_result.chain_tail.empty()) {
-      if (!options_.save_chain_tail.empty()) {
-        write_chain_tail_file(options_.save_chain_tail, dit_result.chain_tail);
-        log("chain_bridge", std::format("saved chain tail steps={} tail_t={} vh_t={} -> {}",
-                                        dit_result.chain_tail.steps, dit_result.chain_tail.tail_t,
-                                        dit_result.chain_tail.vh_t, options_.save_chain_tail.string()));
-      }
-      if (options_.chain_bridge != model::ChainBridgeMode::off) {
-        last_chain_tail_ = std::move(dit_result.chain_tail);
-      }
-    }
     if (!dit_result.captured_chain_anchor.empty() && options_.chain_bridge != model::ChainBridgeMode::off) {
       shot0_chain_anchor_ = std::move(dit_result.captured_chain_anchor);
       const char* mode_lbl =
@@ -948,6 +1001,19 @@ class H3Pipeline final : public engine::Pipeline {
                                           dit_result.shot0_id_ref_w, std::move(dit_result.shot0_id_ref)};
       log("chain_id_ref", std::format("captured shot-0 final-step hero refmod {}x{}",
                                       shot0_id_ref_->w * 16, shot0_id_ref_->h * 16));
+    }
+    if (!dit_result.chain_tail.empty()) {
+      if (!options_.save_chain_tail.empty()) {
+        write_chain_tail_file(options_.save_chain_tail, dit_result.chain_tail,
+                              shot0_chain_anchor_ ? &*shot0_chain_anchor_ : nullptr, shot0_id_ref_ ? &*shot0_id_ref_ : nullptr);
+        log("chain_bridge", std::format("saved chain tail steps={} tail_t={} vh_t={} anchor={} id_ref={} -> {}",
+                                        dit_result.chain_tail.steps, dit_result.chain_tail.tail_t,
+                                        dit_result.chain_tail.vh_t, shot0_chain_anchor_ ? "yes" : "no",
+                                        shot0_id_ref_ ? "yes" : "no", options_.save_chain_tail.string()));
+      }
+      if (options_.chain_bridge != model::ChainBridgeMode::off) {
+        last_chain_tail_ = std::move(dit_result.chain_tail);
+      }
     }
     if (!options_.dump_video_h.empty()) {
       if (dit_result.video_h_bf16.empty()) {
