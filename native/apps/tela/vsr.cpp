@@ -164,7 +164,7 @@ int run(const std::vector<std::string>& args) {
 
   const auto on_block = [&](const recavsr::Chunk& chunk, cudaStream_t stream) {
     const recavsr::flash::Frames frames = decoder->decode({.latents = chunk.latents,
-                                                           .type = recavsr::kernels::Latent::f32,
+                                                           .type = recavsr::flash::kernels::Latent::f32,
                                                            .frames = chunk.latent_frames,
                                                            .lq = chunk.lq,
                                                            .lq_frames = chunk.first_frame == 0
