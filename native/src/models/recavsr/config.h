@@ -48,6 +48,36 @@ inline constexpr int anchor_initial = 5;
 inline constexpr int anchor_stride = 6;
 inline constexpr int anchor_capacity = 2;
 
+namespace flash {
+
+inline constexpr int latent_channels = 48;
+inline constexpr int dim = 512;
+inline constexpr int heads = 8;
+inline constexpr int kv_heads = 2;
+inline constexpr int head_dim = 64;
+inline constexpr int backbone_depth = 12;
+inline constexpr int refinement_depth = 2;
+inline constexpr int ffn = 2048;
+inline constexpr int temporal_factor = 4;
+inline constexpr int spatial_factor = 16;
+inline constexpr int pixel_channels = 3;
+inline constexpr int spatial_out = pixel_channels * spatial_factor * spatial_factor;
+inline constexpr int stem_in = spatial_out;
+inline constexpr int stem_out = 48;
+inline constexpr int window_rows = 24;
+inline constexpr int window_cols = 24;
+inline constexpr float eps = 1e-5f;
+inline constexpr float rope_theta = 10000.f;
+inline constexpr int rope_temporal_pairs = 8;
+inline constexpr int rope_height_pairs = 12;
+inline constexpr int rope_width_pairs = 12;
+
+static_assert(heads * head_dim == dim);
+static_assert(heads % kv_heads == 0);
+static_assert(2 * (rope_temporal_pairs + rope_height_pairs + rope_width_pairs) == head_dim);
+
+}
+
 static_assert(heads * head_dim == hidden);
 static_assert(temporal_rope_dim == 44 && spatial_rope_dim == 42);
 
