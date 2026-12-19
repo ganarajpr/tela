@@ -513,7 +513,7 @@ void Finish::State::mux(const fs::path& mp4, const fs::path& audio_from) {
                             : "hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0";
   const std::vector<std::string> tags = cfg.hdr ? std::vector<std::string>{"bt2020", "smpte2084", "bt2020nc"} : std::vector<std::string>{"bt709", "bt709", "bt709"};
   args.insert(args.end(), {"-c", "copy", "-bsf:v", bsf, "-tag:v", "hvc1", "-color_primaries", tags[0], "-color_trc", tags[1], "-colorspace", tags[2], "-color_range", "tv",
-                           "-movflags", "+faststart", utf8_from_path(mp4)});
+                           "-video_track_timescale", std::to_string(cfg.source_fps * cfg.fps_multiplier * 1000), "-movflags", "+faststart", utf8_from_path(mp4)});
   const int rc = os::run_subprocess_stdin(args, nullptr, 0);
   TELA_CHECK(rc == 0, "rtx finish: ffmpeg mux failed with status " + std::to_string(rc));
 }
