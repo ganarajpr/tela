@@ -35,6 +35,8 @@ struct Source {
   int queries = 0;
   bool reuse_tail = false;
   long long kv_row_stride = 0;
+  int k_boost_rows = 0;
+  float k_boost = 1.f;
 };
 
 struct DenseOperands {

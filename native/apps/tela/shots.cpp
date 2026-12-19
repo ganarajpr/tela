@@ -43,6 +43,27 @@ std::optional<std::string> take_special_frame_token(nlohmann::json& obj, std::st
   return std::nullopt;
 }
 
+bool is_chain_word(std::string_view text) {
+  const std::string low = ascii_lower(text);
+  return low == "prev" || low == "chain";
+}
+
+int shot_context_frames(const ShotEntry& sh, const ShotFrames& sf, std::size_t idx, int base_frames) {
+  if (idx == 0 || !sf.chains_prev) return 0;
+  if (sh.context_frames >= 0) return sh.context_frames;
+  if (sh.context_prev && base_frames == 0) return k_default_shot_context_frames;
+  return base_frames;
+}
+
+}
+
+int parse_context_frames(std::string_view key, std::string_view text) {
+  const std::string low = ascii_lower(parse::trim(text));
+  if (low.empty() || low == "0" || low == "off" || low == "none") return 0;
+  const int frames = parse::number<int>(key, text, low);
+  if (frames < 5 || (frames - 5) % 17 != 0)
+    parse::fail(key, text, "context frames must be 0, 5, 22, 39, ... (17k + 5)");
+  return frames;
 }
 
 int resolve_frames_for_fps(const RenderSpec& spec, double fps) {
@@ -137,6 +158,18 @@ std::vector<ShotEntry> parse_shots_array(const nlohmann::json& arr, SpecPolicy p
       entry.chain = spec_obj[ck].get<bool>();
       spec_obj.erase(ck);
     }
+    if (spec_obj.contains("context_frames")) {
+      const nlohmann::json& cf = spec_obj["context_frames"];
+      if (!cf.is_null())
+        entry.context_frames = parse_context_frames("context_frames", cf.is_string() ? cf.get<std::string>() : cf.dump());
+      spec_obj.erase("context_frames");
+    }
+    for (const char* chained : {"context_video", "context_audio"}) {
+      if (!spec_obj.contains(chained) || !spec_obj[chained].is_string() || !is_chain_word(spec_obj[chained].get<std::string>()))
+        continue;
+      entry.context_prev = entry.context_prev || std::string_view(chained) == "context_video";
+      spec_obj.erase(chained);
+    }
     const auto special_ff = take_special_frame_token(spec_obj, ff_key, true);
     const auto special_lf = take_special_frame_token(spec_obj, lf_key, false);
     entry.has_refs = spec_obj.contains("ref") || spec_obj.contains("refs");
@@ -154,7 +187,7 @@ std::vector<ShotEntry> parse_shots_array(const nlohmann::json& arr, SpecPolicy p
 }
 
 std::vector<ShotEntry> load_shots_json(const std::string& raw, SpecPolicy policy, const engine::Family* family,
-                                       const MediaResolver* resolver) {
+                                       const MediaResolver* resolver, int* doc_context_frames) {
   std::string text;
   if (policy == SpecPolicy::http_upload) {
     text = raw;
@@ -179,6 +212,10 @@ std::vector<ShotEntry> load_shots_json(const std::string& raw, SpecPolicy policy
                                          ? &doc["shots"]
                                          : nullptr);
   if (!arr || arr->empty()) throw BadRequest("--shots: expected a non-empty JSON array of shots", "shots");
+  if (doc_context_frames && doc.is_object() && doc.contains("context_frames") && !doc["context_frames"].is_null()) {
+    const nlohmann::json& cf = doc["context_frames"];
+    *doc_context_frames = parse_context_frames("context_frames", cf.is_string() ? cf.get<std::string>() : cf.dump());
+  }
   return parse_shots_array(*arr, policy, family, resolver);
 }
 
@@ -270,7 +307,7 @@ ShotRunStats execute_shots(const RenderSpec& base, const RefBundle& base_refs, s
                            std::string_view metadata_json, const engine::Family* family,
                            const std::function<void(int)>& on_progress,
                            const std::function<ShotRenderOutput(const ShotRenderContext&)>& render_shot,
-                           const fs::path& work_root, const ShotConcatFn& concat_fn) {
+                           const fs::path& work_root, const ShotConcatFn& concat_fn, int base_context_frames) {
   if (shots.empty()) throw BadRequest("--shots: expected a non-empty JSON array of shots", "shots");
   const fs::path tmp_base = work_root.empty() ? fs::temp_directory_path() : work_root;
   const fs::path tmp_dir =
@@ -306,9 +343,19 @@ ShotRunStats execute_shots(const RenderSpec& base, const RefBundle& base_refs, s
     }
   };
 
+  std::vector<int> context_frames(shots.size(), 0);
+  for (std::size_t i = 0; i < shots.size(); ++i)
+    context_frames[i] = shot_context_frames(
+        shots[i], resolve_shot_frames(shots[i], base_ff, base_lf, ff_key, lf_key, i, shots.size()), i,
+        base_context_frames);
+  const bool uses_context = std::any_of(context_frames.begin(), context_frames.end(), [](int n) { return n > 0; });
+  const std::string ctx_video_key = uses_context ? role_key(engine::OptionRole::context_video, family) : std::string{};
+  const std::string ctx_audio_key = uses_context ? role_key(engine::OptionRole::context_audio, family) : std::string{};
+
   std::vector<fs::path> shot_mp4s;
   shot_mp4s.reserve(shots.size());
   fs::path prev_last_frame;
+  ShotRenderOutput prev_context;
   ShotRunStats stats{};
   stats.width = base.width;
   stats.height = base.height;
@@ -317,8 +364,11 @@ ShotRunStats execute_shots(const RenderSpec& base, const RefBundle& base_refs, s
   for (std::size_t i = 0; i < shots.size(); ++i) {
     const ShotEntry& sh = shots[i];
     const ShotFrames sf = resolve_shot_frames(sh, base_ff, base_lf, ff_key, lf_key, i, shots.size());
-    const std::string ff =
-        sf.chains_prev ? (prev_last_frame.empty() ? "off" : parse::utf8_from_path(prev_last_frame)) : sf.first;
+    const int ctx_n = context_frames[i];
+    const bool has_context = ctx_n > 0 && !prev_context.context_video.empty();
+    const std::string ff = has_context ? "off"
+                           : sf.chains_prev ? (prev_last_frame.empty() ? "off" : parse::utf8_from_path(prev_last_frame))
+                                            : sf.first;
     const RefBundle& eff_refs = sh.has_refs ? sh.refs : base_refs;
 
     const bool next_chains =
@@ -335,6 +385,17 @@ ShotRunStats execute_shots(const RenderSpec& base, const RefBundle& base_refs, s
     shot_spec.refs = sh.has_refs ? sh.spec.refs : base.refs;
     shot_spec.options =
         build_shot_options(base.options, sh.spec.options, ff_key, ff, lf_key, sf.last, prompt_refs_value(eff_refs));
+    if (uses_context && !ctx_video_key.empty() && !ctx_audio_key.empty()) {
+      shot_spec.options.push_back(
+          ctx_video_key + "=" +
+          (has_context ? parse::utf8_from_path(prev_context.context_video) + ":" + std::to_string(ctx_n)
+                       : std::string("off")));
+      shot_spec.options.push_back(ctx_audio_key + "=" +
+                                  (!has_context ? std::string("auto")
+                                   : prev_context.context_audio.empty()
+                                       ? std::string("off")
+                                       : parse::utf8_from_path(prev_context.context_audio)));
+    }
     shot_spec.frames = (sh.spec.frames > 0 || sh.spec.seconds) ? resolve_frames_for_fps(sh.spec, default_fps)
                                                                : base_default_frames;
     shot_spec.seconds.reset();
@@ -354,8 +415,9 @@ ShotRunStats execute_shots(const RenderSpec& base, const RefBundle& base_refs, s
       };
     }
 
+    const int next_ctx = i + 1 < shots.size() ? context_frames[i + 1] : 0;
     const ShotRenderContext ctx{i, shots.size(), std::move(shot_spec), eff_refs, shot_mp4, last_png,
-                                std::move(shot_progress)};
+                                std::move(shot_progress), has_context ? ctx_n : 0, next_ctx, tmp_dir / label};
     const ShotRenderOutput out = render_shot(ctx);
     emit_agg(static_cast<int>(std::lround(hi_pct)));
 
@@ -374,6 +436,9 @@ ShotRunStats execute_shots(const RenderSpec& base, const RefBundle& base_refs, s
 
     shot_mp4s.push_back(shot_mp4);
     prev_last_frame = (out.wrote_last_frame && !last_png.empty()) ? last_png : fs::path{};
+    prev_context = {};
+    prev_context.context_video = out.context_video;
+    prev_context.context_audio = out.context_audio;
   }
   stats.cache_hit = any_cache_hit;
 

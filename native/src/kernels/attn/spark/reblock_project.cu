@@ -199,7 +199,7 @@ __global__ void __launch_bounds__(k_project_threads, 2)
           x[2] = float(static_cast<std::int8_t>((w >> 16) & 0xffu)) * sc;
           x[3] = float(static_cast<std::int8_t>(w >> 24)) * sc;
         } else {
-          load_head_row(src.k, src.k_norm, src, e, h, lane, x);
+          load_k_row(src, e, h, lane, x);
         }
       }
       const __nv_bfloat162 lo = __floats2bfloat162_rn(x[0], x[1]), hi = __floats2bfloat162_rn(x[2], x[3]);

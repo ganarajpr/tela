@@ -21,6 +21,8 @@
 #include <format>
 #include <locale>
 #include <memory>
+#include <span>
+#include <array>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -91,13 +93,12 @@ void ProgressRelay::on_event(const tela_progress_event* ev) {
   if (preview_capture) {
     try { preview_capture->on_event(*ev); } catch (...) {}
   }
-  if (!on_progress || !*on_progress) return;
   engine::ProgressBand band{};
   if (engine) (void)tela_get_progress_pass(engine, &band.index, &band.count, &band.start, &band.end);
   const int pct = map_event(*ev, band);
   if (pct > last_pct) {
     last_pct = pct;
-    (*on_progress)(pct);
+    if (on_progress && *on_progress) (*on_progress)(pct);
   }
 }
 
@@ -156,8 +157,33 @@ std::pair<std::uint64_t, std::uint64_t> query_vram_mb(int device) {
   return {free_b >> 20, total_b >> 20};
 }
 
+class LiveStatus {
+ public:
+  RenderStatus get() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return value_;
+  }
+  void set(RenderStatus next) {
+    std::lock_guard<std::mutex> lk(mu_);
+    value_ = std::move(next);
+  }
+
+ private:
+  mutable std::mutex mu_;
+  RenderStatus value_;
+};
+
+struct BusyGuard {
+  LiveStatus& live;
+  explicit BusyGuard(LiveStatus& l) : live(l) { live.set({.busy = true, .stage = "prepare"}); }
+  ~BusyGuard() noexcept { live.set({}); }
+  BusyGuard(const BusyGuard&) = delete;
+  BusyGuard& operator=(const BusyGuard&) = delete;
+};
+
 struct ServerState {
   tela_engine* engine = nullptr;
+  LiveStatus live;
   std::atomic<tela_engine*> live_engine{nullptr};
   std::atomic<bool> vram_resident{false};
   int device = 0;
@@ -166,6 +192,29 @@ struct ServerState {
   std::vector<parse::ModelRoot> model_roots;
   std::vector<std::string> last_options;
   std::mutex render_mu;
+};
+
+const char* stage_name(tela_stage stage) noexcept {
+  switch (stage) {
+    case TELA_STAGE_ENCODE_START: case TELA_STAGE_ENCODE_DONE: return "encode";
+    case TELA_STAGE_SAMPLE_START: case TELA_STAGE_BLOCK: case TELA_STAGE_STEP_X0: return "sample";
+    case TELA_STAGE_DECODE_START: case TELA_STAGE_DECODE_DONE: return "decode";
+    case TELA_STAGE_DONE: return "done";
+    default: return "render";
+  }
+}
+
+struct LiveRelay {
+  ProgressRelay relay;
+  LiveStatus* live = nullptr;
+  static void callback(void* raw, const tela_progress_event* ev) {
+    auto* ctx = static_cast<LiveRelay*>(raw);
+    if (!ctx || !ev) return;
+    ctx->relay.on_event(ev);
+    if (ctx->live)
+      ctx->live->set({.busy = true, .stage = stage_name(ev->stage), .step = ev->step, .steps = ev->steps,
+                      .block = ev->block, .blocks = ev->blocks, .pct = ctx->relay.last_pct});
+  }
 };
 
 RenderResult execute_render(ServerState& st, const RenderSpec& job, const ProgressFn& on_progress,
@@ -229,10 +278,13 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   catch (const std::exception& e) { throw BadRequest(e.what(), "video_preset"); }
 
   OwnedOutput owned;
+  std::optional<BusyGuard> busy;
   double fps = double(k_default_video_fps);
+  std::array<int, 4> latent_dims{};
   bool streamed_output = false;
   {
     std::lock_guard<std::mutex> lk(st.render_mu);
+    busy.emplace(st.live);
     if (!st.engine) {
       std::vector<std::string> open_opts{"preload-codecs=on"};
       open_opts.insert(open_opts.end(), eff.begin(), eff.end());
@@ -260,7 +312,8 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
         live_spec.supports_streaming_source && !is_image_out && has_single_video_guide;
     const bool can_stream_sink =
         (live_up_spec ? live_up_spec->supports_streaming_sink : live_spec.supports_streaming_sink) &&
-        !is_image_out && dub_source_video(eff).empty();
+        !is_image_out && dub_source_video(eff).empty() && !job.out.empty() && job.audio_pcm_out.empty() &&
+        job.latent_out.empty();
 
     const std::atomic<bool>* cancel = engine::cancel_flag(st.engine);
     std::unique_ptr<engine::VideoReader> stream_reader;
@@ -290,8 +343,8 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
                                             job.prompt_neg, job.cfg);
     std::unique_ptr<ServePreviewCapture> preview_capture;
     if (preview_enabled) preview_capture = std::make_unique<ServePreviewCapture>(on_preview);
-    ProgressRelay rctx{on_progress ? &on_progress : nullptr, st.engine, 0, preview_capture.get()};
-    if (on_progress || preview_capture) tela_set_progress(st.engine, &ProgressRelay::callback, &rctx);
+    LiveRelay rctx{ProgressRelay{on_progress ? &on_progress : nullptr, st.engine, 0, preview_capture.get()}, &st.live};
+    tela_set_progress(st.engine, &LiveRelay::callback, &rctx);
     struct Detach {
       tela_engine* eng;
       ServePreviewCapture* cap;
@@ -313,12 +366,21 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
     tela_output_spec ospec{};
     tela_get_output_spec(st.engine, &ospec);
     if (ospec.fps > 0.f) fps = double(ospec.fps);
+    if (!job.audio_pcm_out.empty() && out.audio && out.audio_samples > 0)
+      engine::write_pcm(job.audio_pcm_out, std::span<const float>(out.audio, std::size_t(out.audio_samples) * 2));
+    if (!job.latent_out.empty()) {
+      if (!out.latent) throw std::runtime_error("the render returned no latent for latent_out");
+      engine::write_latent(job.latent_out, std::span<const float>(out.latent, out.latent_floats), ospec.latent_c,
+                           ospec.latent_t, ospec.latent_h, ospec.latent_w);
+    }
+    latent_dims = {ospec.latent_c, ospec.latent_t, ospec.latent_h, ospec.latent_w};
     if (streamed_output) owned.meta = out;
     else owned = copy_output(out);
   }
   const auto io0 = Clock::now();
   if (!streamed_output) {
-    write_output_media(owned.view(), job.out, encode, fps, {}, dub_source_video(eff), job.output_compression);
+    if (!owned.frames.empty() && !job.out.empty())
+      write_output_media(owned.view(), job.out, encode, fps, {}, dub_source_video(eff), job.output_compression);
     if (!job.last_frame_out.empty() && !owned.frames.empty() && owned.meta.frame_count > 0 && owned.meta.width > 0 &&
         owned.meta.height > 0) {
       tela_outputs last_view = owned.view();
@@ -332,7 +394,8 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   const double dit_ms = out.sample_ms;
   return RenderResult{job.out, since_ms(t0), dit_ms, out.encode_ms, out.pack_ms, out.restore_ms, out.sample_ms,
                       out.decode_ms, streamed_output ? 0.0 : since_ms(io0), out.is_cache_hit != 0, out.frame_count,
-                      out.width, out.height, out.audio_samples, out.audio_rate};
+                      out.width, out.height, out.audio_samples, out.audio_rate, latent_dims[0], latent_dims[1],
+                      latent_dims[2], latent_dims[3]};
 }
 
 }
@@ -558,6 +621,7 @@ int serve(const ServeConfig& cfg) {
     return query_vram_mb(st.device);
   };
   backend.cancel = [&] { if (tela_engine* eng = st.live_engine.load(std::memory_order_acquire)) tela_cancel(eng); };
+  backend.status = [&] { return st.live.get(); };
   backend.render = [&](const RenderSpec& job, const ProgressFn& on_progress) { return execute_render(st, job, on_progress); };
   backend.render_with_preview = [&](const RenderSpec& job, const ProgressFn& on_progress, const PreviewFn& on_preview) {
     return execute_render(st, job, on_progress, on_preview);

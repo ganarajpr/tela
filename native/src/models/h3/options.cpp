@@ -14,6 +14,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace tela::model {
@@ -35,6 +36,40 @@ float parse_drop(std::string_view key, std::string_view value, std::string_view 
   const float drop = number<float>(key, value, text);
   if (!(drop > 0.f && drop < 1.f)) fail(key, value, "drop must be in (0, 1)");
   return drop;
+}
+
+int checked_context_frames(std::string_view key, std::string_view value, int frames) {
+  if (!is_context_frame_count(frames))
+    fail(key, value, "context frames must be 5, 22, 39, 56, ... (17k + 5), got " + std::to_string(frames));
+  return frames;
+}
+
+void apply_context_video(Options& options, std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(trim(value));
+  if (low == "off" || low == "none") {
+    options.context_video.clear(), options.context_video_frames = 0;
+    return;
+  }
+  const parse::PathFrames split = parse::split_path_frames(trim(value));
+  if (split.path.empty()) fail(key, value, "is empty");
+  options.context_video = split.path;
+  options.context_video_frames =
+      checked_context_frames(key, value, split.has_frames ? split.frames : k_context_default_frames);
+}
+
+void apply_context_audio(Options& options, std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(trim(value));
+  options.context_audio.clear(), options.context_audio_frames = 0;
+  if (low == "off" || low == "none") {
+    options.context_audio_mode = ContextAudioMode::off;
+    return;
+  }
+  const parse::PathFrames split = parse::split_path_frames(trim(value));
+  if (split.path.empty()) fail(key, value, "is empty");
+  if (split.has_frames) options.context_audio_frames = split.frames;
+  if (ascii_lower(split.path) == "auto") options.context_audio_mode = ContextAudioMode::auto_;
+  else options.context_audio_mode = ContextAudioMode::file, options.context_audio = split.path;
+  if (split.has_frames && split.frames <= 0) fail(key, value, "frame count must be positive");
 }
 
 struct ParseState {
@@ -336,12 +371,15 @@ void apply_window_blend(Options& options, std::string_view key, std::string_view
 void apply_ref_lora(Options& options, std::string_view key, std::string_view value) {
   if (value == "none" || value == "off") {
     options.codec_opsd.lora.clear();
+    options.codec_opsd.lora_audio_rows = false;
     return;
   }
   const std::size_t base_start = parse::path_modifier_start(value);
   const std::vector<std::string_view> tail = split(value.substr(base_start), ':');
-  if (tail[0].empty() || tail.size() != 3 || ascii_lower(tail[2]) != "ref")
-    fail(key, value, "wanted file[:strength[:fold|branch|ref]]");
+  const std::string mode = tail.size() == 3 ? ascii_lower(tail[2]) : std::string{};
+  if (tail[0].empty() || (mode != "ref" && mode != "audio"))
+    fail(key, value, "wanted file[:strength[:fold|branch|ref|audio]]");
+  options.codec_opsd.lora_audio_rows = mode == "audio";
   options.codec_opsd.lora = parse::path_from_utf8(value.substr(0, base_start + tail[0].size()));
   options.codec_opsd.lora_strength = !tail[1].empty() ? number<float>(key, value, tail[1]) : 1.f;
 }
@@ -380,6 +418,95 @@ void apply_audio(Options& options, std::string_view key, std::string_view value)
   options.pack.audio_mode = engine::AudioMode::forced;
   options.pack.audio_window = {win.start_ms, win.end_ms};
   options.has_explicit_audio_mode = true;
+}
+
+void apply_pih3_f1_audio(Options& options, std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(trim(value));
+  options.pih3_f1_audio_donor.clear();
+  if (low.empty()) fail(key, value, "wanted off, on, or a diffusion model file");
+  if (low == "off" || low == "0" || low == "false" || low == "none") {
+    options.is_pih3_f1_audio = false;
+    return;
+  }
+  options.is_pih3_f1_audio = true;
+  if (low == "on" || low == "1" || low == "true" || low == "base") return;
+  set_path(options.pih3_f1_audio_donor, key, trim(value));
+}
+
+void set_text_attn_boost(Options& options, std::string_view key, std::string_view value) {
+  const std::string_view spec = trim(value);
+  if (ascii_lower(spec) == "off" || ascii_lower(spec) == "none") {
+    options.text_attn_boost = {};
+    return;
+  }
+  const char* wanted = "wanted off or <blocks>:<k_scale>[:<v_scale>[:<sigma_min>]] (e.g. 0-20:1.25:1.0:0.85)";
+  const std::vector<std::string_view> parts = split(spec, ':');
+  if (parts.size() < 2 || parts.size() > 4) fail(key, value, wanted);
+  TextAttnBoost next;
+  for (const std::string_view raw : split(parts[0], ',')) {
+    const std::string_view part = trim(raw);
+    if (part.empty()) continue;
+    const std::size_t dash = part.find('-');
+    const int lo = number<int>(key, value, dash == std::string_view::npos ? part : trim(part.substr(0, dash)));
+    const int hi = dash == std::string_view::npos ? lo : number<int>(key, value, trim(part.substr(dash + 1)));
+    if (lo < 0 || hi < lo || hi >= k_text_boost_blocks) fail(key, value, "blocks must name blocks within 0-49");
+    for (int b = lo; b <= hi; ++b) next.blocks |= std::uint64_t(1) << b;
+  }
+  if (next.blocks == 0) fail(key, value, "blocks must name blocks within 0-49");
+  next.k_scale = number<float>(key, value, trim(parts[1]));
+  if (parts.size() > 2) next.v_scale = number<float>(key, value, trim(parts[2]));
+  if (parts.size() > 3) next.sigma_min = number<double>(key, value, trim(parts[3]));
+  if (!(next.k_scale >= 0.2f && next.k_scale <= 3.0f)) fail(key, value, "k_scale must be in [0.2, 3.0]");
+  if (!(next.v_scale >= 0.2f && next.v_scale <= 3.0f)) fail(key, value, "v_scale must be in [0.2, 3.0]");
+  if (!(next.sigma_min >= 0.0 && next.sigma_min <= 1.0)) fail(key, value, "sigma_min must be in [0.0, 1.0]");
+  options.text_attn_boost = next;
+}
+
+void set_dwd_adapter_rows(Options& options, std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(trim(value));
+  const auto reset = [&] { options.dwd_rows_first = 0; options.dwd_rows_last = block_count - 1; };
+  if (low == "all") {
+    options.is_dwd_rows_video = false;
+    reset();
+  } else if (low == "video") {
+    options.is_dwd_rows_video = true;
+    reset();
+  } else if (low.rfind("video:", 0) == 0) {
+    const std::string range = low.substr(6);
+    const auto number = [&](const std::string& t) {
+      if (t.empty() || t.size() > 3 || t.find_first_not_of("0123456789") != std::string::npos)
+        fail(key, value, "video:<a-b> wants a block range such as video:12-24");
+      return std::stoi(t);
+    };
+    const std::size_t dash = range.find('-');
+    const int first = number(dash == std::string::npos ? range : range.substr(0, dash));
+    const int last = dash == std::string::npos ? first : number(range.substr(dash + 1));
+    if (first > last || last >= block_count)
+      fail(key, value, "video:<a-b> must satisfy 0 <= a <= b <= " + std::to_string(block_count - 1));
+    options.is_dwd_rows_video = true;
+    options.dwd_rows_first = first;
+    options.dwd_rows_last = last;
+  } else fail(key, value, "wanted all, video or video:<a-b>");
+}
+
+void set_dwd_rgb_fold(Options& options, std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(trim(value));
+  if (low == "off" || low == "none") {
+    options.dwd_rgb_fold = {};
+    return;
+  }
+  const std::vector<std::string_view> parts = split(low, ',');
+  if (parts.size() != 3) fail(key, value, "wanted off or <contrast>,<lift>,<sat>");
+  DwdRgbFold fold{.contrast = number<float>(key, value, trim(parts[0])),
+                  .lift = number<float>(key, value, trim(parts[1])),
+                  .sat = number<float>(key, value, trim(parts[2]))};
+  if (!(fold.contrast >= k_dwd_fold_contrast_min && fold.contrast <= k_dwd_fold_contrast_max))
+    fail(key, value, "contrast must be in [0.2, 2.0]");
+  if (!(fold.lift >= k_dwd_fold_lift_min && fold.lift <= k_dwd_fold_lift_max))
+    fail(key, value, "lift must be in [-0.5, 0.5]");
+  if (!(fold.sat >= k_dwd_fold_sat_min && fold.sat <= k_dwd_fold_sat_max))
+    fail(key, value, "sat must be in [0.0, 2.0]");
+  options.dwd_rgb_fold = fold;
 }
 
 bool apply_h3_only_option(Options& options, std::string_view key, std::string_view value, ParseState& state) {
@@ -425,6 +552,24 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
   } else if (key == "refiner-residency") {
     static constexpr std::pair<std::string_view, bool> k_residency[] = {{"auto", false}, {"host", true}};
     options.force_host_refiner = named(key, value, k_residency, ascii_lower(value));
+  } else if (key == "pih3-f1-audio") {
+    apply_pih3_f1_audio(options, key, value);
+  } else if (key == "pih3-split-b46-lora") {
+    set_opt_path(options.pih3_split_b46_lora, key, value);
+  } else if (key == "save-x0-tail") {
+    set_opt_path(options.save_x0_tail, key, value);
+  } else if (key == "context-x0") {
+    set_opt_path(options.context_x0, key, value);
+  } else if (key == "tone-anchor") {
+    set_opt_path(options.tone_anchor, key, value);
+  } else if (key == "pih3-video-mlp") {
+    options.is_pih3_video_mlp = toggle(key, ascii_lower(trim(value)));
+  } else if (key == "dwd-adapter-rows") {
+    set_dwd_adapter_rows(options, key, value);
+  } else if (key == "text-attn-boost") {
+    set_text_attn_boost(options, key, value);
+  } else if (key == "dwd-rgb-fold") {
+    set_dwd_rgb_fold(options, key, value);
   } else if (key == "window-frames") {
     options.window_frames = parse_nonneg_int(key, value);
   } else if (key == "window-overlap") {
@@ -507,6 +652,12 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
       }
       options.guide_clips.push_back(std::move(spec));
     }
+  } else if (key == "context-video") {
+    apply_context_video(options, key, value);
+  } else if (key == "context-video-frames") {
+    options.context_video_frames = checked_context_frames(key, value, number<int>(key, value, value));
+  } else if (key == "context-audio") {
+    apply_context_audio(options, key, value);
   } else if (key == "ref-vlm-drop") {
     options.codec_opsd.is_vlm_drop = toggle(key, value);
   } else if (key == "remake") {
@@ -534,6 +685,10 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     options.pack.keyframe_until = ku;
   } else if (key == "canvas") {
     set_opt_path(options.canvas, key, value);
+  } else if (key == "init-latent") {
+    set_opt_path(options.init_latent, key, value);
+  } else if (key == "skip-decode") {
+    options.is_skip_decode = toggle(key, value);
   } else if (key == "mask") {
     options.mask = engine::inpaint::parse_mask_spec(key, value);
   } else if (key == "denoise") {
@@ -657,6 +812,15 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"save-request", K::host_path, H::deny},
       {"resume-step", K::integer, H::allow},
       {"plato-key", K::model_asset, H::deny, R::none, "plato_keys"},
+      {"pih3-f1-audio", K::text, H::bare_model_id},
+      {"pih3-split-b46-lora", K::model_asset, H::bare_model_id, R::none, "loras"},
+      {"save-x0-tail", K::host_path, H::deny},
+      {"context-x0", K::host_path, H::deny},
+      {"tone-anchor", K::host_path, H::deny},
+      {"pih3-video-mlp", K::text, H::allow},
+      {"text-attn-boost", K::text, H::allow},
+      {"dwd-adapter-rows", K::text, H::allow},
+      {"dwd-rgb-fold", K::text, H::allow},
       {"window-frames", K::integer, H::allow},
       {"window-overlap", K::integer, H::allow},
       {"window-rope", K::text, H::allow},
@@ -671,11 +835,16 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"first-frame", K::media_input, H::upload_only, R::first_frame},
       {"last-frame", K::media_input, H::upload_only, R::last_frame},
       {"extend", K::media_input, H::upload_only, R::none, nullptr, true},
+      {"context-video", K::media_input, H::upload_only, R::context_video},
+      {"context-video-frames", K::integer, H::allow},
+      {"context-audio", K::media_input, H::upload_only, R::context_audio},
       {"ref-vlm-drop", K::flag, H::allow},
       {"remake", K::flag, H::allow},
       {"pins", K::text, H::allow},
       {"keyframe-until", K::number, H::allow},
       {"canvas", K::media_input, H::upload_only, R::edit_canvas},
+      {"init-latent", K::host_path, H::deny},
+      {"skip-decode", K::flag, H::deny},
       {"mask", K::media_input, H::upload_only, R::edit_mask},
       {"denoise", K::number, H::allow},
       {"diff-diffusion", K::text, H::allow},
@@ -1112,7 +1281,7 @@ const char* apply_head_defaults(Options& options, const StepHead& head, bool has
   options.pack.is_image_model = !has_audio;
   if (!has_audio && !options.has_explicit_audio_mode && !options.pack.is_lock_video)
     options.pack.audio_mode = engine::AudioMode::none;
-  if (head.kind == HeadKind::plain) return nullptr;
+  if (head.kind == HeadKind::plain || head.audio_only_basis) return nullptr;
   if (!options.has_explicit_sampler) {
     options.pack.sampler = Sampler::euler;
     options.sampler_name = "euler";

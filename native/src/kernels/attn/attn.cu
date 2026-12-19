@@ -3,6 +3,7 @@
 #include "kernels/attn/spark/buffers.h"
 #include "kernels/attn/spark/reblock.h"
 
+#include "core/check.h"
 #include "core/math.h"
 
 #include <algorithm>
@@ -12,6 +13,11 @@
 
 namespace tela::attn {
 namespace {
+
+__global__ void scale_rows_kernel(__nv_bfloat16* base, long long row_stride, int cols, float scale) {
+  __nv_bfloat16* row = base + blockIdx.x * row_stride;
+  for (int c = threadIdx.x; c < cols; c += blockDim.x) row[c] = __float2bfloat16(__bfloat162float(row[c]) * scale);
+}
 
 std::size_t strided_span_bytes(int rows, long long stride, int heads) {
   return (std::size_t(rows - 1) * std::size_t(stride) + std::size_t(heads) * head_dim) * sizeof(__nv_bfloat16);
@@ -46,7 +52,8 @@ Source source(const Args& args, int queries) {
   }
   return {.q = args.qkv, .k = args.qkv + width, .v = args.qkv + 2 * width, .row_stride = 3 * width,
           .head_stride = head_dim, .input = Input::qkv, .q_norm = args.q_norm, .k_norm = args.k_norm,
-          .rope = args.rope, .eps = args.eps, .queries = queries, .reuse_tail = false, .kv_row_stride = 3 * width};
+          .rope = args.rope, .eps = args.eps, .queries = queries, .reuse_tail = false, .kv_row_stride = 3 * width,
+          .k_boost_rows = args.k_boost_rows, .k_boost = args.k_boost};
 }
 
 std::size_t workspace_bytes(Path path, int rows, int heads, int kv_rows) {
@@ -116,6 +123,12 @@ void attend(const Args& args, const Plan& plan, cudaStream_t stream) {
   prepare_dense(args.path, src, plan.order, eff_kv, args.heads, ops, stream);
   run_dense(args.path, src, plan.order, args.rows, args.heads, ops, pick_shape(args.path, args.device), args.out,
             stream, 0, eff_kv);
+}
+
+void scale_rows(__nv_bfloat16* base, long long row_stride, int rows, int cols, float scale, cudaStream_t stream) {
+  if (rows <= 0 || scale == 1.f) return;
+  scale_rows_kernel<<<rows, 256, 0, stream>>>(base, row_stride, cols, scale);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 }

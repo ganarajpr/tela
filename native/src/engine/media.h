@@ -201,6 +201,10 @@ struct Picture {
   int height = 0;
 };
 
+struct Latent {
+  std::vector<float> data;
+  int c = 0, t = 0, h = 0, w = 0;
+};
 // Short-edge cap as an equivalent pixel area, so the C ABI keeps one size field.
 inline double ref_short_edge_megapixels(int width, int height, int short_edge) {
   const double scale = std::min(1.0, double(short_edge) / double(std::min(width, height)));
@@ -231,10 +235,12 @@ std::string default_video_codec();
 std::string default_video_preset();
 
 Clip read_clip(const std::filesystem::path& video, int max_frames = 0, double target_fps = 24.0);
+Clip read_clip_tail(const std::filesystem::path& video, int tail_frames, bool read_audio, double target_fps = 24.0);
 // ffprobe fields, no decode
 ClipProbe probe_clip(const std::filesystem::path& file);
 Picture read_picture(const std::filesystem::path& image);
 Pcm read_pcm(const std::filesystem::path& file);
+Pcm read_pcm_tail(const std::filesystem::path& file, int tail_samples_32k, int default_raw_rate = 32000);
 ControlFrames fit_control_frames(const std::uint8_t* src_rgb, int src_frames, int src_w, int src_h,
                                  int target_frames, int target_w, int target_h);
 ControlFrames load_control_frames(const std::filesystem::path& path, int target_frames, int target_w, int target_h,
@@ -251,6 +257,13 @@ void write_png(const std::uint8_t* rgb, int width, int height, const std::filesy
                std::string_view metadata_json = {});
 std::vector<std::uint8_t> encode_png(const std::uint8_t* rgb, int width, int height,
                                      std::string_view metadata_json = {});
+Latent read_latent(const std::filesystem::path& file);
+void write_latent(const std::filesystem::path& file, std::span<const float> data, int c, int t, int h, int w);
+inline constexpr std::string_view k_x0_tail_tensor = "x0_video";
+Latent read_x0_tail(const std::filesystem::path& file);
+void write_x0_tail(const std::filesystem::path& file, std::span<const float> data, int c, int t, int h, int w);
+std::vector<float> latent_tail(std::span<const float> data, int c, int t, int h, int w, int take);
+void write_pcm(const std::filesystem::path& file, std::span<const float> interleaved_stereo);
 void concat_clips(std::span<const std::filesystem::path> inputs, const std::filesystem::path& mp4,
                   const VideoEncodeOptions& encode = {}, std::string_view metadata_comment = {});
 std::optional<std::string> read_png_metadata(const std::filesystem::path& png);

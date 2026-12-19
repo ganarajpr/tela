@@ -108,9 +108,34 @@ CanvasState read_latent_canvas(const model::Options& opts, const tela_inputs& ef
   return next;
 }
 
+void check_context_options(const model::Options& opts) {
+  if (opts.context_video.empty() && opts.context_x0.empty()) {
+    if (opts.context_video_frames > 0)
+      throw engine::ValidationError("context-video-frames: needs --context-video or --context-x0", "context-video-frames");
+    return;
+  }
+  const char* const key = opts.context_x0.empty() ? "context-video" : "context-x0";
+  const auto conflict = [key](const char* flag) {
+    throw engine::ValidationError(std::string(key) + ": cannot be combined with --" + flag, key);
+  };
+  if (!opts.first_frame.empty()) conflict("first-frame");
+  if (!opts.canvas.empty()) conflict("canvas (inpaint)");
+  if (!opts.mask.empty()) conflict("mask (inpaint)");
+  if (!opts.init_latent.empty()) conflict("init-latent");
 }
 
 void check_canvas_options(const model::Options& opts) {
+  check_context_options(opts);
+  if (!opts.init_latent.empty()) {
+    const auto conflict = [](const char* flag) {
+      throw engine::ValidationError(std::string("init-latent: cannot be combined with --") + flag, flag);
+    };
+    if (!opts.canvas.empty()) conflict("canvas");
+    if (!opts.mask.empty()) conflict("mask");
+    if (opts.pack.is_facefix) conflict("facefix");
+    engine::check_file(opts.init_latent, "init_latent");
+    return;
+  }
   if (opts.pack.is_lock_video || !opts.dub.empty()) {
     if (!opts.canvas.empty())
       throw engine::ValidationError("dub: --dub cannot be combined with --canvas", "dub");
@@ -173,8 +198,41 @@ void check_canvas_options(const model::Options& opts) {
   }
 }
 
+void load_init_latent(const std::filesystem::path& file, tela_inputs& eff, CanvasState& canvas) {
+  const auto refuse = [](const std::string& what) { throw engine::ValidationError("init-latent: " + what, "init-latent"); };
+  engine::Latent latent = engine::read_latent(file);
+  if (latent.c != model::latent_channels)
+    refuse("expected " + std::to_string(model::latent_channels) + " channels, got " + std::to_string(latent.c));
+  if (latent.t < 1 || latent.h < 2 || latent.w < 2 || latent.h % 2 != 0 || latent.w % 2 != 0)
+    refuse("the latent grid " + std::to_string(latent.t) + "x" + std::to_string(latent.h) + "x" +
+           std::to_string(latent.w) + " needs T >= 1 and an even H, W >= 2");
+  const int frames = vae::Decoder::output_frames(latent.t);
+  const int width = latent.w * 16, height = latent.h * 16;
+  if ((eff.width != 0 || eff.height != 0) && (eff.width != width || eff.height != height))
+    refuse("the latent decodes to " + std::to_string(width) + "x" + std::to_string(height) + ", not " +
+           std::to_string(eff.width) + "x" + std::to_string(eff.height));
+  if (eff.frames < 0) refuse("frames must not be negative");
+  const int want_frames = eff.frames == 1 ? 1 : engine::round_up_frames(eff.frames);
+  if (eff.frames != 0 && want_frames != frames)
+    refuse("the latent decodes to " + std::to_string(frames) + " frames, not " + std::to_string(eff.frames));
+  canvas.active = true;
+  canvas.frames = frames, canvas.width = width, canvas.height = height;
+  canvas.encoded.t = latent.t, canvas.encoded.h = latent.h, canvas.encoded.w = latent.w;
+  canvas.encoded.latent = std::move(latent.data);
+  eff.width = width, eff.height = height, eff.frames = frames;
+  log("init_latent", std::format("{} latent={}x{}x{} size={}x{} frames={}", file.filename().string(), canvas.encoded.t,
+                                 canvas.encoded.h, canvas.encoded.w, width, height, frames));
+}
+
 void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack, tela_inputs& eff, CanvasState& canvas,
                     engine::inpaint::CanvasMedia& cm) {
+  if (!opts.init_latent.empty()) {
+    check_canvas_options(opts);
+    load_init_latent(opts.init_latent, eff, canvas);
+    return;
+  }
+  if (opts.canvas.empty()) {
+    check_canvas_options(opts);
   check_canvas_options(opts);
   const std::filesystem::path& media_path = pack.is_lock_video ? opts.dub : opts.canvas;
   if (media_path.empty()) return;

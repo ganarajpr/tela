@@ -3303,6 +3303,192 @@ void test_serve_audit_regressions() {
 
 }
 
+void test_status_cancel_and_legacy_sidecars() {
+  TempDir tmp("tela_status_cancel");
+  std::atomic<int> cancels{0};
+  std::mutex spec_mu;
+  cli::RenderSpec seen;
+
+  cli::RenderBackend backend;
+  backend.default_model = "default_h3.safetensors";
+  backend.work_dir = tmp.dir / "work";
+  backend.api_key = "sk-tela-secret-key-123";
+  backend.allow_legacy_render = true;
+  backend.status = [] {
+    return cli::RenderStatus{.busy = true, .stage = "sample", .step = 2, .steps = 4, .block = 10, .blocks = 50, .pct = 40};
+  };
+  backend.cancel = [&] { cancels.fetch_add(1); };
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    {
+      std::lock_guard<std::mutex> lk(spec_mu);
+      seen = spec;
+    }
+    return cli::RenderResult{spec.out, 2.0, 1.0, 0.2, 0.1, 0.0, 0.5, 0.2, 0.1, false, 24, 64, 64, 48000, 48000};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  httplib::Client cli_http("127.0.0.1", server.port());
+  const httplib::Headers auth{{"Authorization", "Bearer sk-tela-secret-key-123"}};
+
+  const auto status = cli_http.Get("/status");
+  require(status && status->status == 200, "GET /status needs no auth");
+  const nlohmann::json sj = nlohmann::json::parse(status->body);
+  require(sj["ok"] == true && sj["busy"] == true && sj["stage"] == "sample" && sj["step"] == 2 && sj["steps"] == 4 &&
+              sj["block"] == 10 && sj["blocks"] == 50 && sj["pct"] == 40,
+          "GET /status reports the live render status: " + status->body);
+  require(sj.contains("capabilities") && sj["capabilities"]["pih3_f1_audio"] == true &&
+              sj["capabilities"]["pih3_video_mlp"] == true && sj["capabilities"]["dwd_rgb_fold"] == true &&
+              sj["capabilities"]["motion_context"] == true && sj["capabilities"]["pih3_split_b46"] == true &&
+              sj["capabilities"]["x0_context"] == true && sj["capabilities"]["nvfp4_dwd"] == true && sj["capabilities"]["tone_anchor"] == true && sj["capabilities"]["audio_lora"] == true && sj["capabilities"]["text_attn_boost"] == true && sj["capabilities"]["dwd_adapter_rows"] == true && sj["capabilities"]["dwd_adapter_rows_range"] == true && sj["capabilities"]["nvfp4_dwd_rows"] == true,
+          "GET /status advertises pih3_f1_audio, pih3_video_mlp, dwd_rgb_fold, motion_context, pih3_split_b46, x0_context and nvfp4_dwd capabilities: " + status->body);
+  const auto status_post = cli_http.Post("/status", auth, "", "application/json");
+  require(status_post && status_post->status == 405 && status_post->get_header_value("Allow") == "GET",
+          "POST /status is 405 with Allow: GET");
+
+  const auto unauth_cancel = cli_http.Post("/cancel", "", "application/json");
+  require(unauth_cancel && unauth_cancel->status == 401 && cancels.load() == 0, "POST /cancel requires the API key");
+  const auto cancel = cli_http.Post("/cancel", auth, "", "application/json");
+  require(cancel && cancel->status == 200, "authenticated POST /cancel returns 200");
+  const nlohmann::json cj = nlohmann::json::parse(cancel->body);
+  require(cj["ok"] == true && cj["cancelled"] == true && cancels.load() == 1, "POST /cancel invokes backend.cancel once");
+  const auto cancel_get = cli_http.Get("/cancel", auth);
+  require(cancel_get && cancel_get->status == 405 && cancel_get->get_header_value("Allow") == "POST",
+          "GET /cancel is 405 with Allow: POST");
+
+  const std::string frame_out = (tmp.dir / "last.png").string(), pcm_out = (tmp.dir / "audio.f32").string();
+  const nlohmann::json legacy_body = {{"prompt", "x"}, {"out", (tmp.dir / "o.mp4").string()},
+                                      {"last_frame_out", frame_out}, {"audio_pcm_out", pcm_out}};
+  const auto legacy = cli_http.Post("/render", auth, legacy_body.dump(), "application/json");
+  require(legacy && legacy->status == 200, "POST /render accepts sidecar paths under local_fs: " + (legacy ? legacy->body : ""));
+  const nlohmann::json lj = nlohmann::json::parse(legacy->body);
+  require(lj["ok"] == true && lj["audio_samples"] == 48000 && lj["audio_rate"] == 48000 &&
+              lj["last_frame_out"] == frame_out && lj["audio_pcm_out"] == pcm_out,
+          "POST /render echoes audio_samples, audio_rate and the sidecar paths: " + legacy->body);
+  {
+    std::lock_guard<std::mutex> lk(spec_mu);
+    require(seen.last_frame_out == frame_out && seen.audio_pcm_out == pcm_out,
+            "the backend receives last_frame_out and audio_pcm_out");
+  }
+
+  for (const char* key : {"last_frame_out", "audio_pcm_out"}) {
+    const nlohmann::json body = {{"prompt", "x"}, {key, "/tmp/pwn"}};
+    for (const char* endpoint : {"/v1/videos", "/v1/images/generations"}) {
+      const auto r = cli_http.Post(endpoint, auth, body.dump(), "application/json");
+      require(r && r->status == 400, std::string(endpoint) + " rejects " + key + " over HTTP upload");
+      assert_openai_error_envelope(400, r->body, "invalid_request_error", key);
+    }
+  }
+  const auto empty_sidecar = cli_http.Post("/render", auth, R"({"prompt":"x","out":"/tmp/o.mp4","last_frame_out":""})",
+                                           "application/json");
+  require(empty_sidecar && empty_sidecar->status == 400, "an empty last_frame_out is rejected");
+
+  server.stop();
+}
+
+void test_latent_handoff_render_fields() {
+  TempDir tmp("tela_latent_handoff");
+  std::mutex spec_mu;
+  cli::RenderSpec seen;
+
+  cli::RenderBackend backend;
+  backend.default_model = "default_h3.safetensors";
+  backend.work_dir = tmp.dir / "work";
+  backend.api_key = "sk-tela-secret-key-123";
+  backend.allow_legacy_render = true;
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    {
+      std::lock_guard<std::mutex> lk(spec_mu);
+      seen = spec;
+    }
+    cli::RenderResult rr{spec.out, 2.0, 1.0, 0.2, 0.1, 0.0, 0.5, 0.0, 0.0, false, 121, 96, 64, 48000, 48000};
+    rr.latent_c = 24, rr.latent_t = 2, rr.latent_h = 4, rr.latent_w = 6;
+    return rr;
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  httplib::Client cli_http("127.0.0.1", server.port());
+  const httplib::Headers auth{{"Authorization", "Bearer sk-tela-secret-key-123"}};
+  const std::string latent_in = (tmp.dir / "pass1.safetensors").string(), latent_out = (tmp.dir / "pass2.safetensors").string();
+  const auto has_option = [&](std::string_view opt) {
+    std::lock_guard<std::mutex> lk(spec_mu);
+    return std::find(seen.options.begin(), seen.options.end(), opt) != seen.options.end();
+  };
+
+  const nlohmann::json handoff = {{"prompt", "x"}, {"init_latent", latent_in}, {"latent_out", latent_out}, {"skip_decode", true},
+                                  {"options", {"window-frames=17", "window-overlap=5", "window-blend=average",
+                                               "knots=0.8,0", "pih3-f1-audio=on", "pih3-video-mlp=on",
+                                               "dwd-rgb-fold=0.96,0.0,0.96", "text-attn-boost=0-20:1.25:1.0:0.85", "audio=none"}}};
+  const auto ok = cli_http.Post("/render", auth, handoff.dump(), "application/json");
+  require(ok && ok->status == 200, "POST /render accepts a latent-only handoff without 'out': " + (ok ? ok->body : ""));
+  const nlohmann::json oj = nlohmann::json::parse(ok->body);
+  require(oj["ok"] == true && oj["latent_out"] == latent_out && oj["latent_shape"] == nlohmann::json::array({1, 24, 2, 4, 6}),
+          "the response reports latent_shape and latent_out: " + ok->body);
+  {
+    std::lock_guard<std::mutex> lk(spec_mu);
+    require(seen.out.empty() && seen.latent_out == latent_out, "the backend sees an empty out and latent_out");
+  }
+  for (const char* opt : {"init-latent=", "skip-decode=on", "window-frames=17", "window-overlap=5", "window-blend=average",
+                          "knots=0.8,0", "pih3-f1-audio=on", "pih3-video-mlp=on", "dwd-rgb-fold=0.96,0.0,0.96",
+                          "text-attn-boost=0-20:1.25:1.0:0.85", "audio=none"}) {
+    const std::string want = std::string(opt) == "init-latent=" ? "init-latent=" + latent_in : std::string(opt);
+    require(has_option(want), "POST /render passes " + want + " through as an engine option");
+  }
+
+  const nlohmann::json spectral = {{"prompt", "x"}, {"out", (tmp.dir / "s.mp4").string()}, {"spectral", "on:0.02:0.5"}};
+  const auto r_spectral = cli_http.Post("/render", auth, spectral.dump(), "application/json");
+  require(r_spectral && r_spectral->status == 200, "POST /render accepts the spectral field: " + (r_spectral ? r_spectral->body : ""));
+  require(has_option("spectral=on:0.02:0.5"), "POST /render passes spectral=on:0.02:0.5 through as an engine option");
+  for (const nlohmann::json& bad : {nlohmann::json{{"spectral", 3}}, nlohmann::json{{"spectral", nlohmann::json::array()}}}) {
+    nlohmann::json body = {{"prompt", "x"}, {"out", (tmp.dir / "b.mp4").string()}};
+    body.update(bad);
+    const auto r = cli_http.Post("/render", auth, body.dump(), "application/json");
+    require(r && r->status == 400, "POST /render rejects a mistyped spectral field: " + body.dump());
+  }
+
+  const nlohmann::json no_out = {{"prompt", "x"}, {"skip_decode", true}};
+  const auto r_no_out = cli_http.Post("/render", auth, no_out.dump(), "application/json");
+  require(r_no_out && r_no_out->status == 400, "skip_decode without out or latent_out is rejected");
+  const nlohmann::json no_skip = {{"prompt", "x"}, {"latent_out", latent_out}};
+  const auto r_no_skip = cli_http.Post("/render", auth, no_skip.dump(), "application/json");
+  require(r_no_skip && r_no_skip->status == 400, "latent_out without skip_decode still needs out");
+  const nlohmann::json with_out = {{"prompt", "x"}, {"out", (tmp.dir / "o.mp4").string()}, {"latent_out", latent_out}};
+  const auto r_with_out = cli_http.Post("/render", auth, with_out.dump(), "application/json");
+  require(r_with_out && r_with_out->status == 200, "latent_out alongside out is accepted");
+
+  for (const char* key : {"init_latent", "latent_out", "skip_decode"}) {
+    const nlohmann::json body = {{"prompt", "x"}, {key, std::string(key) == "skip_decode" ? nlohmann::json(true) : nlohmann::json("/tmp/pwn")}};
+    for (const char* endpoint : {"/v1/videos", "/v1/images/generations"}) {
+      const auto r = cli_http.Post(endpoint, auth, body.dump(), "application/json");
+      require(r && r->status == 400, std::string(endpoint) + " rejects " + key + " over HTTP upload: " + (r ? r->body : ""));
+      assert_openai_error_envelope(400, r->body, "invalid_request_error", key);
+    }
+  }
+  server.stop();
+}
+
+void test_split_b46_lora_local_path() {
+  const std::string win = R"(C:\Users\user\ComfyUI-Shared\models\loras\pi-H3\minimax_pi_h3_1_5_4step_fl2va_pruned_rank_64_fp16.safetensors)";
+  const std::string rel = "pi-H3/minimax_pi_h3_1_5_4step_fl2va_pruned_rank_64_fp16.safetensors";
+  const auto apply = [](const std::string& value, bool allow_local) {
+    cli::RenderSpec spec;
+    cli::MediaResolver res;
+    res.allow_local_paths = allow_local;
+    cli::apply_spec_field(spec, "pih3_split_b46_lora", value, cli::SpecPolicy::http_upload, nullptr, &res);
+    return spec;
+  };
+  for (const std::string& path : {win, rel}) {
+    const cli::RenderSpec ok = apply(path, true);
+    require(std::find(ok.options.begin(), ok.options.end(), "pih3-split-b46-lora=" + path) != ok.options.end(),
+            "pih3-split-b46-lora keeps a path with separators when local paths are allowed: " + path);
+    require(!check::error_of([&] { apply(path, false); }).empty(),
+            "pih3-split-b46-lora rejects a path with separators when local paths are off: " + path);
+  }
+  require(apply("kijai_1_5.safetensors", false).options.size() == 1, "a bare pih3-split-b46-lora name is always accepted");
+  require(!check::error_of([&] { apply("", true); }).empty(), "an empty pih3-split-b46-lora is rejected");
+}
+
 int main() {
   return check::run("engine_serve", [] {
     test_canvas_upload_suffix();
@@ -3327,6 +3513,9 @@ int main() {
     test_openai_100_parity_images_and_cors();
     test_openai_100_parity_videos_and_remix();
     test_spectral_http_policy();
+    test_split_b46_lora_local_path();
+    test_status_cancel_and_legacy_sidecars();
+    test_latent_handoff_render_fields();
     test_weighted_multistage_sse_progress();
     test_start_free_and_idle_unload();
     test_serve_multishot_and_cli_parity();

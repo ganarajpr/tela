@@ -15,7 +15,9 @@
 #include "models/common/sampler.h"
 #include "models/h3/config.h"
 #include "models/common/spectral.h"
+#include "models/h3/dwd_rgb_fold.h"
 #include "models/h3/step_head.h"
+#include "models/h3/text_attn_boost.h"
 #include "plan/plan.h"
 
 #include <cuda_bf16.h>
@@ -40,7 +42,10 @@ namespace tela::model {
 
 inline constexpr perf::OffReason k_off_rows_le_32k{"rows<=32k", false}, k_off_ref_lora{"ref_lora", false},
     k_off_slg{"slg", false}, k_off_spectral_trace{"spectral_trace", false}, k_off_controlnet{"controlnet", false},
-    k_off_reuse_cache{"reuse_cache", false}, k_off_liteca{"liteca", false};
+    k_off_reuse_cache{"reuse_cache", false}, k_off_liteca{"liteca", false},
+    k_off_f1_audio{"f1_audio", false}, k_off_video_mlp{"video_mlp", false},
+    k_off_text_attn_boost{"text_attn_boost", false}, k_off_split_b46{"split_b46", false},
+    k_off_dwd_rows{"dwd_rows", false};
 inline constexpr perf::OffReason k_off_spark_reblock{"spark_reblock", true},
     k_off_streamed_branch{"streamed_branch", true};
 
@@ -74,6 +79,15 @@ struct Request {
   float cfg_scale = 0.f;
   GuidanceConfig guidance;
   std::filesystem::path dwd_adapter;
+  DwdRgbFold dwd_rgb_fold;
+  bool enable_video_mlp = false;
+  bool dwd_rows_video = false;
+  int dwd_rows_first = 0, dwd_rows_last = block_count - 1;
+  TextAttnBoost text_attn_boost;
+  bool enable_split_b46 = false;
+  bool capture_x0_prev = false;
+  std::filesystem::path tone_anchor;
+  int tone_anchor_skip_t = 0;
   float keyframe_until = 0.f;
   layout::Layout layout_no_kf;
   layout::Layout layout_uncond_no_kf;
@@ -119,6 +133,8 @@ struct Result {
   std::vector<double> step_ms;
   std::vector<std::uint8_t> dwd_frames;
   int dwd_frame_count = 0, dwd_width = 0, dwd_height = 0;
+  std::vector<float> x0_prev_video;
+  int x0_prev_t = 0, x0_prev_h = 0, x0_prev_w = 0;
 };
 
 enum class RingMode : std::uint8_t { none, block, linear_2slot };
@@ -159,6 +175,68 @@ struct RefinerBlock {
   const __nv_bfloat16 *norm1 = nullptr, *norm2 = nullptr, *q_norm = nullptr, *k_norm = nullptr;
 };
 
+struct F1AudioWeights {
+  static constexpr int k_first_block = 46;
+  static constexpr int k_block_count = 4;
+  bool enabled = false;
+  bool video_mlp_enabled = false;
+  bool ref_bf16 = false;
+  const __nv_bfloat16* head_adaln = nullptr;
+  const float* head_adaln_bias = nullptr;
+  const __nv_bfloat16* audio_out_w = nullptr;
+  const float* audio_out_b = nullptr;
+  std::array<linear::Weight, k_block_count> fc1{};
+  std::array<linear::Weight, k_block_count> fc2{};
+
+  static constexpr bool covers(int block) noexcept {
+    return block >= k_first_block && block < k_first_block + k_block_count;
+  }
+};
+static_assert(F1AudioWeights::k_first_block + F1AudioWeights::k_block_count == block_count);
+
+struct SplitB46Weights {
+  static constexpr int k_first_block = 46;
+  static constexpr int k_block_count = 4;
+  bool enabled = false;
+  std::array<const __nv_bfloat16*, k_block_count> adaln{};
+  std::array<const float*, k_block_count> adaln_bias{};
+  std::array<linear::Weight, k_block_count> out{}, fc1{}, fc2{};
+  std::array<std::span<const lora::Factors>, k_block_count> out_branch{}, fc1_branch{}, fc2_branch{};
+  std::vector<lora::Factors> factors;
+
+  static constexpr bool covers(int block) noexcept {
+    return block >= k_first_block && block < k_first_block + k_block_count;
+  }
+};
+static_assert(SplitB46Weights::k_first_block + SplitB46Weights::k_block_count == block_count);
+
+constexpr bool dwd_rows_base_kind(layout::Kind kind, bool text_base = true) noexcept {
+  return (text_base && kind == layout::Kind::text) || kind == layout::Kind::audio || kind == layout::Kind::cond_audio ||
+         kind == layout::Kind::ref_audio;
+}
+
+struct DwdRowsProbe {
+  int first_block = 0, last_block = block_count - 1;
+  bool text_base = true;
+  bool head_f1 = false;
+  bool blocks_set = false;
+  constexpr bool covers(int block) const noexcept { return block >= first_block && block <= last_block; }
+};
+DwdRowsProbe parse_dwd_rows_probe(const char* blocks, const char* text, const char* head);
+const DwdRowsProbe& dwd_rows_probe();
+DwdRowsProbe dwd_rows_probe_for(int first_block, int last_block);
+
+struct DwdRowsWeights {
+  bool enabled = false;
+  bool out_bf16 = false;
+  std::array<const __nv_bfloat16*, block_count> adaln{};
+  std::array<const float*, block_count> adaln_bias{};
+  std::array<linear::Weight, F1AudioWeights::k_block_count> out{};
+  const __nv_bfloat16* head_norm = nullptr;
+  std::vector<lora::Factors> factors;
+  std::array<std::array<std::span<const lora::Factors>, 3>, block_count> video_branch{};
+};
+
 struct Weights {
   std::array<Block, block_count> blocks;
   std::array<RefinerBlock, refiner_block_count> refiner;
@@ -181,6 +259,9 @@ struct Weights {
   std::array<std::size_t, block_count> branch_block_bytes{};
   std::size_t non_block_bytes = 0;
   std::size_t branch_non_block_bytes = 0;
+  F1AudioWeights f1_audio;
+  SplitB46Weights split_b46;
+  DwdRowsWeights dwd_rows;
 
   void reset() noexcept {
     blocks.fill({});
@@ -196,6 +277,9 @@ struct Weights {
     has_audio = true;
     adaln_unpruned = false;
     head = {};
+    f1_audio = {};
+    split_b46 = {};
+    dwd_rows = {};
     branch_factors.clear();
     branch_generation = 0;
     block_offset.fill(0);
@@ -209,6 +293,22 @@ struct Weights {
 };
 
 inline constexpr int k_qkv_branches = 3;
+inline constexpr float k_f1_gate_sigma = 0.92f + 1e-6f;
+inline constexpr float k_video_mlp_gate_sigma = 0.70f + 1e-4f;
+inline constexpr float k_video_mlp_mix = 0.5f;
+inline constexpr int k_video_mlp_chunk = 4096;
+
+inline bool f1_audio_active(const Weights& w, int audio_t, float sigma) noexcept {
+  return w.f1_audio.enabled && audio_t > 0 && sigma <= k_f1_gate_sigma;
+}
+
+inline bool video_mlp_active(const Weights& w, bool requested, float sigma) noexcept {
+  return requested && w.f1_audio.video_mlp_enabled && sigma <= k_video_mlp_gate_sigma;
+}
+
+inline bool split_b46_active(const Weights& w, bool requested, int step, int steps) noexcept {
+  return requested && w.split_b46.enabled && steps > 1 && step < steps - 1;
+}
 
 struct Latents {
   float* noise = nullptr;
@@ -242,6 +342,9 @@ struct Buffers {
   float *video_rows = nullptr, *audio_rows = nullptr;
   __nv_bfloat16 *attn = nullptr, *y = nullptr;
   float *adaln = nullptr, *head_adaln = nullptr, *head_rows = nullptr;
+  __nv_bfloat16 *f1_h_pre = nullptr, *f1_m_ref = nullptr;
+  norm::Range* f1_ranges = nullptr;
+  float* f1_head_adaln = nullptr;
   HeadScratch head_scratch;
   void *attn_scratch = nullptr, *out_scratch = nullptr, *mlp_scratch = nullptr;
   void *plan_scratch = nullptr, *ref_branch_scratch = nullptr, *stream_ring = nullptr;
@@ -309,10 +412,12 @@ struct Model {
   Pieces stream_pieces;
   std::unique_ptr<Pinned> refiner_pinned;
   std::unique_ptr<RefLora> ref_lora;
+  std::shared_ptr<void> audio_basis_mem;
   std::unique_ptr<DitGraphCache> graph_cache;
   std::unique_ptr<liteca::Cache> liteca_cache;
   std::atomic<std::uint64_t> heap_parks{0};
   std::unique_ptr<ControlNet> controlnet;
+  TextAttnBoost text_boost_step;
 
   Model();
   ~Model();
@@ -338,6 +443,9 @@ struct H3Linears {
 H3Linears linears_for(bool has_audio = true, int pdd_steps = 1, int pdd_audio_steps = 1);
 H3Linears linears_for(const Safetensors& ckpt);
 H3Linears linears_for(const Weights& w);
+struct RowSpan { int begin = 0, end = 0; };
+RowSpan ref_lora_span(const Model& model, const layout::Layout& layout);
+
 std::vector<lora::Linear> linears();
 std::vector<hessian::LayerSpec> default_dit_layers(int blocks = block_count);
 
@@ -349,11 +457,21 @@ struct W4A4LoadOptions {
   std::filesystem::path adapter_overlay;
   std::filesystem::path explicit_models_dir;
   std::filesystem::path spill_dir;
+  std::filesystem::path f1_audio_donor;
+  std::filesystem::path split_b46_lora;
+  bool enable_f1_audio = false;
+  bool enable_video_mlp = false;
+  bool dwd_rows_video = false;
+  std::filesystem::path dwd_adapter;
+  bool baked_dwd_rows = false;
+  bool bake_dwd_rows = false;
   std::size_t vram_budget = 0;
   bool force_host_refiner = false;
   bool nvfp4_hadamard = false;
   float av_lambda = -1.f;
   std::uint64_t keep_int8_blocks_mask = 0;
+  std::filesystem::path bake_dwd_adapter;
+  bool baked_dwd = false;
   CalibrateProgress on_calibrate;
   std::vector<float> dial_condition_bias;
 };
@@ -401,6 +519,12 @@ struct Modulation {
   std::vector<std::int32_t> audio_head_t;
   int video_t = 0, audio_t = 0;
   bool use_row_mod = false;
+  bool f1_audio = false;
+  bool video_mlp = false;
+  bool split_b46 = false;
+  bool dwd_rows = false;
+  bool dwd_head_base = false;
+  DwdRowsProbe dwd_probe;
 };
 Modulation assign_modulation(const Request& request, float sigma, float diff_threshold = -1.f);
 Modulation assign_modulation(const Request& request, const StepView& view, float diff_threshold = -1.f);

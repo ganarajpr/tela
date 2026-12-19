@@ -1126,16 +1126,25 @@ void handle_legacy_render(serve_detail::ServerCore& s, const httplib::Request& r
     ScopedTempFiles temps;
     const MediaResolver resolver = make_resolver(s, temps, true);
     parse_spec_json(parse_json_object(req.body), spec, SpecPolicy::local_fs, nullptr, &resolver, true);
-    if (spec.out.empty()) throw BadRequest("missing required string field 'out'", "out");
+    const bool latent_only = wants_skip_decode(spec) && !spec.latent_out.empty();
+    if (spec.out.empty() && !latent_only)
+      throw BadRequest("missing required string field 'out' (optional only with skip_decode and latent_out)", "out");
     validate_spec_geometry(spec);
     if (!s.backend.render) throw std::runtime_error("render backend not configured");
     serve_detail::SyncRenderGuard legacy_guard(s);
     const RenderResult rr = s.backend.render(spec, {});
     legacy_guard.mark_succeeded();
     s.renders.fetch_add(1, std::memory_order_relaxed);
-    send_json(res, 200, {{"ok", true}, {"out", rr.out}, {"frames", rr.frames}, {"width", rr.width}, {"height", rr.height},
-                         {"wall_ms", rr.wall_ms}, {"dit_ms", rr.dit_ms}, {"encode_ms", rr.encode_ms},
-                         {"decode_ms", rr.decode_ms}, {"io_ms", rr.io_ms}, {"cache_hit", rr.cache_hit}});
+    nlohmann::json body = {{"ok", true}, {"out", rr.out}, {"frames", rr.frames}, {"width", rr.width}, {"height", rr.height},
+                           {"wall_ms", rr.wall_ms}, {"dit_ms", rr.dit_ms}, {"encode_ms", rr.encode_ms},
+                           {"decode_ms", rr.decode_ms}, {"io_ms", rr.io_ms}, {"cache_hit", rr.cache_hit},
+                           {"audio_samples", rr.audio_samples}, {"audio_rate", rr.audio_rate},
+                           {"last_frame_out", spec.last_frame_out}, {"audio_pcm_out", spec.audio_pcm_out}};
+    if (rr.latent_c > 0) {
+      body["latent_shape"] = {1, rr.latent_c, rr.latent_t, rr.latent_h, rr.latent_w};
+      if (!spec.latent_out.empty()) body["latent_out"] = spec.latent_out;
+    }
+    send_json(res, 200, body);
   } catch (const BadRequest& e) {
     send_json(res, e.status, {{"ok", false}, {"error", e.what()}});
   } catch (const std::exception& e) {
@@ -1143,15 +1152,28 @@ void handle_legacy_render(serve_detail::ServerCore& s, const httplib::Request& r
   }
 }
 
+void handle_status(serve_detail::ServerCore& s, httplib::Response& res) {
+  const RenderStatus st = s.backend.status ? s.backend.status() : RenderStatus{};
+  send_json(res, 200, {{"ok", true}, {"busy", st.busy}, {"stage", st.stage}, {"step", st.step}, {"steps", st.steps},
+                       {"block", st.block}, {"blocks", st.blocks}, {"pct", st.pct},
+                       {"capabilities", {{"pih3_f1_audio", true}, {"pih3_video_mlp", true}, {"dwd_rgb_fold", true}, {"motion_context", true}, {"pih3_split_b46", true}, {"x0_context", true}, {"tone_anchor", true}, {"nvfp4_dwd", true}, {"audio_lora", true}, {"text_attn_boost", true}, {"dwd_adapter_rows", true}, {"dwd_adapter_rows_range", true}, {"nvfp4_dwd_rows", true}}}});
+}
+
+void handle_cancel(serve_detail::ServerCore& s, httplib::Response& res) {
+  if (!s.backend.cancel) { send_json(res, 500, openai_error(500, "cancel unavailable")); return; }
+  s.backend.cancel();
+  send_json(res, 200, {{"ok", true}, {"cancelled", true}});
+}
+
 std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s, std::string_view p) {
-  if (p == "/livez" || p == "/readyz" || p == "/health" || p == "/metrics" || p == "/v1/models" ||
+  if (p == "/livez" || p == "/readyz" || p == "/health" || p == "/status" || p == "/metrics" || p == "/v1/models" ||
       p == "/v1/refmods" || single_segment_suffix(p, "/v1/models/") ||
       single_segment_between(p, "/v1/images/", "/content") ||
       single_segment_between(p, "/v1/videos/", "/content") ||
       single_segment_between(p, "/v1/videos/", "/preview") ||
       single_segment_between(p, "/v1/videos/", "/events"))
     return "GET";
-  if (p == "/free" || (p == "/render" && s.backend.allow_legacy_render) || p == "/v1/images/generations" ||
+  if (p == "/free" || p == "/cancel" || (p == "/render" && s.backend.allow_legacy_render) || p == "/v1/images/generations" ||
       p == "/v1/images/edits" || single_segment_between(p, "/v1/videos/", "/remix"))
     return "POST";
   if (p == "/v1/videos") return "GET, POST";
@@ -1197,6 +1219,7 @@ void handle_get_route(serve_detail::ServerCore& s, const httplib::Request& req, 
   if (p == "/livez") { send_json(res, 200, {{"status", "ok"}, {"alive", true}}); return; }
   if (p == "/readyz") { handle_readyz(s, res); return; }
   if (p == "/health") { handle_health(s, res); return; }
+  if (p == "/status") { handle_status(s, res); return; }
   if (p == "/metrics") { handle_metrics(s, res); return; }
   if (p == "/v1/models") { handle_models(s, res, {}); return; }
   if (const auto id = single_segment_suffix(p, "/v1/models/")) { handle_models(s, res, *id); return; }
@@ -1284,6 +1307,7 @@ void handle_post_route(serve_detail::ServerCore& s, const httplib::Request& req,
     send_json(res, 200, {{"ok", true}, {"status", "ok"}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb}});
     return;
   }
+  if (p == "/cancel") { handle_cancel(s, res); return; }
   if (p == "/v1/images/generations") { handle_image(s, req, res, false); return; }
   if (p == "/v1/images/edits") { handle_image(s, req, res, true); return; }
   if (p == "/v1/videos") { handle_video_create(s, req, res); return; }

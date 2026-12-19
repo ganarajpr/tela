@@ -294,6 +294,12 @@ void check_pieces(const Encoded& e, const Geometry& g, AudioMode audio_mode) {
     refuse("the canvas init_latent requires a canvas latent");
   }
   const auto latent_size = [](int steps) { return std::size_t(audio_in) * audio_streams * steps; };
+  for (std::size_t i = 0; i < e.audio_keyframes.size(); ++i) {
+    const AudioKeyframe& akf = e.audio_keyframes[i];
+    if (akf.steps <= 0 || akf.latent.size() != latent_size(akf.steps))
+      refuse("audio keyframe " + std::to_string(i + 1) + " has " + std::to_string(akf.steps) + " steps and " +
+             std::to_string(akf.latent.size()) + " values, the latent needs " + std::to_string(latent_size(akf.steps)));
+  }
   std::vector<std::pair<int, int>> mask_spans;
   for (std::size_t i = 0; i < e.keyframes.size(); ++i) {
     const Keyframe& kf = e.keyframes[i];
@@ -370,6 +376,12 @@ struct PackedKeyframe {
   double audio_rel_t = 0.0;
 };
 
+struct PackedAudioKeyframe {
+  double cursor_offset = 0.0;
+  int steps = 0;
+  std::span<const float> rows;
+};
+
 struct PackedRefMod {
   refmod::Kind kind = refmod::Kind::image;
   int t = 1, h = 0, w = 0;
@@ -402,6 +414,7 @@ struct PackedAudio {
 struct SequenceSlice {
   const Prompt& prompt;
   std::span<const PackedKeyframe> keyframes;
+  std::span<const PackedAudioKeyframe> audio_keyframes;
   std::span<const PackedSheet> sheets;
   const Frame& target;
   int video_t = 0;
@@ -466,6 +479,11 @@ PackedSequence build_sequence(const SequenceSlice& s, bool build_cond = true) {
                 s.target.col_at.back());
       if (build_cond) cond_audio.insert(cond_audio.end(), kf.audio_rows.begin(), kf.audio_rows.end());
     }
+  }
+  for (const PackedAudioKeyframe& akf : s.audio_keyframes) {
+    seq.audio(Kind::cond_audio, akf.steps, target_cursor + akf.cursor_offset, s.target.col_at.front(),
+              s.target.col_at.back());
+    if (build_cond) cond_audio.insert(cond_audio.end(), akf.rows.begin(), akf.rows.end());
   }
   if (!s.is_remake) {
     for (std::size_t gi = 0; gi < s.guides.size(); ++gi) {
@@ -760,7 +778,7 @@ struct PreparedInputs {
   std::span<const Sheet> sheets;
   Frame target;
   AudioMode eff_audio = AudioMode::none;
-  std::vector<std::vector<float>> sheet_rows, kf_rows, kf_audio_rows, rm_rows;
+  std::vector<std::vector<float>> sheet_rows, kf_rows, kf_audio_rows, akf_rows, rm_rows;
   std::vector<PreparedGuide> guides;
   std::vector<PreparedAudio> standalone_audios;
 };
@@ -816,6 +834,9 @@ PreparedInputs prepare_inputs(const Encoded& e, const tela_inputs& inputs, const
       p.kf_audio_rows[i] = prepare_audio_rows(tr, kf.audio_t, settings.audio_aug, seed);
     }
   }
+  p.akf_rows.reserve(e.audio_keyframes.size());
+  for (const AudioKeyframe& akf : e.audio_keyframes)
+    p.akf_rows.push_back(prepare_audio_rows(AudioTrack{akf.latent, akf.steps}, akf.steps, settings.audio_aug, seed));
   p.rm_rows = build_refmod_rows(e.refmods, settings.visual_aug, settings.audio_aug, seed);
   const bool with_ref_audio = p.eff_audio != AudioMode::none && !p.g.is_remake;
   p.guides.reserve(e.guides.size());
@@ -844,6 +865,21 @@ PreparedInputs prepare_inputs(const Encoded& e, const tela_inputs& inputs, const
     }
   }
   return p;
+}
+
+std::vector<PackedAudioKeyframe> audio_keyframe_views(const PreparedInputs& p, const Encoded& e) {
+  std::vector<PackedAudioKeyframe> out;
+  if (p.eff_audio == AudioMode::none) return out;
+  out.reserve(e.audio_keyframes.size());
+  for (std::size_t i = 0; i < e.audio_keyframes.size(); ++i)
+    out.push_back({e.audio_keyframes[i].cursor_offset, e.audio_keyframes[i].steps, p.akf_rows[i]});
+  return out;
+}
+
+int audio_keyframe_rows(std::span<const PackedAudioKeyframe> akfs) {
+  int rows = 0;
+  for (const PackedAudioKeyframe& akf : akfs) rows += akf.steps * audio_streams;
+  return rows;
 }
 
 std::vector<PackedAudio> standalone_audio_views(const PreparedInputs& p) {
@@ -884,9 +920,12 @@ model::Request pack(const Encoded& e, const tela_inputs& inputs, const PackSetti
     cond_a_kf_rows += int(p.kf_audio_rows[i].size() / audio_in);
   }
 
+  const std::vector<PackedAudioKeyframe> packed_akfs = audio_keyframe_views(p, e);
+
   const SequenceSlice base_slice{
       .prompt = e.prompt,
       .keyframes = packed_kfs,
+      .audio_keyframes = packed_akfs,
       .sheets = packed_sheets,
       .target = p.target,
       .video_t = p.g.video_t,
@@ -906,10 +945,11 @@ model::Request pack(const Encoded& e, const tela_inputs& inputs, const PackSetti
   if (!packed_kfs.empty() && settings.keyframe_until > 0.f) {
     SequenceSlice no_kf_slice = base_slice;
     no_kf_slice.keyframes = {};
+    no_kf_slice.audio_keyframes = {};
     r.layout_no_kf = build_sequence(no_kf_slice, false).layout;
     r.keyframe_until = settings.keyframe_until;
     r.cond_video_no_kf_rows = cond_v_kf_rows;
-    r.cond_audio_no_kf_rows = cond_a_kf_rows;
+    r.cond_audio_no_kf_rows = cond_a_kf_rows + audio_keyframe_rows(packed_akfs);
   }
   init_request_noise(r, e, p.g, p.eff_audio, inputs, settings, true);
   return r;
@@ -1106,8 +1146,10 @@ PackedWindow pack_single_window(const PreparedInputs& p, const Encoded& e, std::
   } else {
     win_sa = standalone_audio_views(p);
   }
+  const std::vector<PackedAudioKeyframe> win_akfs =
+      win.video_begin == 0 ? audio_keyframe_views(p, e) : std::vector<PackedAudioKeyframe>{};
   PackedSequence packed = build_sequence({
-      .prompt = win_prompt, .keyframes = win_keyframes, .sheets = win_sheets,
+      .prompt = win_prompt, .keyframes = win_keyframes, .audio_keyframes = win_akfs, .sheets = win_sheets,
       .target = p.target, .video_t = win.video_len, .audio_t = win.audio_len,
       .guides = win_guides, .standalone_audios = win_sa,
       .refmods = refmods, .rope_shift = is_window_rope_global ? win.time_origin : 0.0, .is_remake = p.g.is_remake,
@@ -1173,7 +1215,9 @@ WindowTokenEstimate estimate_window_tokens(const Geometry& g, std::span<const Re
   const std::size_t ref_aud_rows = std::size_t(g.total_ref_audio_t()) * audio_streams;
   const std::size_t media = std::size_t(win_t) * frame_tokens + std::size_t(audio_t) * audio_streams +
                             ref_img_tokens + ref_video_tokens + refmod_tokens + guide_clip_audio_tokens +
-                            std::size_t(max_win_kfs) * frame_tokens + ref_aud_rows;
+                            std::size_t(max_win_kfs) * frame_tokens + ref_aud_rows +
+                            std::size_t(g.context_video_t) * frame_tokens +
+                            std::size_t(g.context_audio_t) * audio_streams;
   const std::size_t floats = std::size_t(latent_channels) * win_t * vh * vw +
                              std::size_t(audio_t) * audio_in * audio_streams;
   return {media, ref_video_tokens, audio_t, floats};

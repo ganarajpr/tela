@@ -6,6 +6,8 @@
 #include "kernels/norm/norm.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -72,11 +74,36 @@ void run_branch_strips(const lora::Factors& f, linear::Input input, const __nv_b
 
 }
 
-std::unique_ptr<RefLora> RefLora::open(const std::filesystem::path& file, const RefDims& dims, float strength) {
+std::unique_ptr<RefLora> RefLora::open(const std::filesystem::path& file, const RefDims& dims, float strength,
+                                       RowKind kind, int last_block) {
   if (dims.blocks <= 0 || dims.hidden <= 0 || dims.ffn <= 0 || dims.heads <= 0 || dims.head_dim <= 0)
     throw std::invalid_argument("RefLora::open: model dimensions must be positive");
   if (dims.ref_block_prefix.empty())
     throw std::invalid_argument("RefLora::open: ref_block_prefix must not be empty");
+
+  // Probe-only overrides for the audio-row LoRA (RowKind::audio); the env wins over last_block:
+  //   TELA_AUDIO_LORA_BLOCKS="first-last" keeps only those transformer blocks (inclusive);
+  //   TELA_AUDIO_LORA_SLOTS="attn" (q/k/v/out) or "mlp" (fc1/fc2) keeps only that half of each block.
+  int keep_first = 0, keep_last = (kind == RowKind::audio && last_block >= 0) ? std::min(last_block, dims.blocks - 1)
+                                                                                  : dims.blocks - 1;
+  bool keep_attn = true, keep_mlp = true;
+  if (kind == RowKind::audio) {
+    if (const char* e = std::getenv("TELA_AUDIO_LORA_BLOCKS"); e && *e) {
+      if (std::sscanf(e, "%d-%d", &keep_first, &keep_last) != 2)
+        throw std::runtime_error("TELA_AUDIO_LORA_BLOCKS: expected first-last, got " + std::string(e));
+    }
+    if (const char* e = std::getenv("TELA_AUDIO_LORA_SLOTS"); e && *e) {
+      const std::string v(e);
+      if (v == "attn") keep_mlp = false;
+      else if (v == "mlp") keep_attn = false;
+      else if (v != "all") throw std::runtime_error("TELA_AUDIO_LORA_SLOTS: expected attn|mlp|all, got " + v);
+    }
+    std::fprintf(stderr, "[audio_lora] dissect: blocks %d-%d attn=%d mlp=%d\n", keep_first, keep_last, int(keep_attn),
+                 int(keep_mlp));
+  }
+  const auto kept = [&](int b, int s) {
+    return kind != RowKind::audio || !(b < keep_first || b > keep_last || (s < 4 && !keep_attn) || (s >= 4 && !keep_mlp));
+  };
 
   const auto targets = target_specs(dims);
   std::vector<lora::Linear> linears;
@@ -89,13 +116,14 @@ std::unique_ptr<RefLora> RefLora::open(const std::filesystem::path& file, const 
 
   const lora::File lf{file, strength, lora::Apply::branch};
   const lora::Stack stack = lora::open(std::span(&lf, 1), linears);
-  if (!stack.stats.empty() && stack.stats[0].skipped_tensors > 0) {
+  if (kind == RowKind::ref_video && !stack.stats.empty() && stack.stats[0].skipped_tensors > 0) {
     const std::string sample = stack.stats[0].skipped_samples.empty() ? "" : stack.stats[0].skipped_samples[0];
     throw std::runtime_error(file.string() + ": unexpected tensor '" + sample + "' in ref-row LoRA");
   }
 
   auto rb = std::unique_ptr<RefLora>(new RefLora());
   rb->dims_ = dims;
+  rb->kind_ = kind;
   rb->blocks_.resize(std::size_t(dims.blocks));
   rb->piece_index_.assign(std::size_t(dims.blocks), -1);
 
@@ -111,9 +139,11 @@ std::unique_ptr<RefLora> RefLora::open(const std::filesystem::path& file, const 
     bm.host_off = total_host;
     std::size_t off = 0;
     for (int s = 0; s < 6; ++s) {
+      if (!kept(b, s)) continue;
       const std::string& key = linears[std::size_t(b) * 6 + s].key;
       const std::size_t bytes = lora::factor_bytes(stack, lora::Apply::branch, key);
       if (bytes == 0) continue;
+      ++rb->slot_total_;
       jobs.push_back({b, s, key, bm.host_off + off, off});
       off = round_up(off + bytes, k_align);
     }

@@ -1,5 +1,6 @@
 #include "models/h3/step_head.h"
 
+#include "core/check.h"
 #include "core/log.h"
 #include "models/common/sampler.h"
 #include "models/h3/adaln_prune.h"
@@ -10,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <format>
 #include <stdexcept>
@@ -38,7 +40,10 @@ void check_head_conflicts(const std::filesystem::path& ckpt_path, int pdd_steps,
   if (pdd_steps > 1 && ckpt_basis)
     throw std::runtime_error(std::format("{}: checkpoint contains both PDD multi-head and AnyFlow 2.0 basis_proj",
                                          ckpt_path.string()));
-  const bool has_overlay = !dwd_adapter.empty() || !overlay.empty();
+  // A head-only DWD file (dwd_* tensors, no DiT overlay/LoRA) only swaps the last-step pixel decoder, so it can sit
+  // on top of an AnyFlow 2.0 trunk (Phase 0 probe: AnyFlow trunk -> pi-H3 / UltraFrame SolH3DWDHead).
+  const bool dwd_folds_dit = !dwd_adapter.empty() && has_dit_adapter_tensors(dwd_adapter);
+  const bool has_overlay = dwd_folds_dit || !overlay.empty();
   const std::string ov = has_overlay ? (dwd_adapter.empty() ? overlay : dwd_adapter).filename().string() : "";
   if (!basis_lora.empty()) {
     const std::string name = basis_lora.filename().string();
@@ -120,8 +125,9 @@ std::size_t StepHead::dyn_weight_elems() const noexcept { return is_dynamic() ? 
 std::size_t StepHead::dyn_bias_elems() const noexcept { return has_output_head() && kind == HeadKind::pdd ? std::size_t(video_in) : 0; }
 std::size_t StepHead::scratch_bytes() const noexcept {
   if (!has_output_head() || kind != HeadKind::horizon_basis) return 0;
-  return std::max(basis::scratch_bytes(video_basis.out_dim, video_basis.rank, video_basis.basis_count),
-                  basis::scratch_bytes(audio_basis.out_dim, audio_basis.rank, audio_basis.basis_count));
+  const std::size_t v = video_basis.a ? basis::scratch_bytes(video_basis.out_dim, video_basis.rank, video_basis.basis_count) : 0;
+  const std::size_t a = audio_basis.a ? basis::scratch_bytes(audio_basis.out_dim, audio_basis.rank, audio_basis.basis_count) : 0;
+  return std::max(v, a);
 }
 
 std::array<basis::StreamSpec, 2> basis_streams(bool require_audio) noexcept {
@@ -297,6 +303,42 @@ void load_basis_head(const BasisSource& src, Heap& dst_heap, bool has_audio, Ste
                   head.video_basis.basis_count, head.video_basis.rank, head.video_basis.scale,
                   has_audio ? head.audio_basis.scale : 0.f, in_main_heap ? "main" : "branch",
                   double(bytes) / (1024.0 * 1024.0)));
+}
+
+void drop_audio_only_basis(StepHead& head) noexcept {
+  if (!head.audio_only_basis) return;
+  head.kind = HeadKind::plain;
+  head.audio_only_basis = false;
+  head.basis_in_main_heap = false;
+  head.video_basis = {};
+  head.audio_basis = {};
+}
+
+void load_audio_only_basis(const std::filesystem::path& file, float strength, StepHead& head,
+                           std::shared_ptr<void>& device_mem, bool has_audio, cudaStream_t stream) {
+  if (!has_audio) throw std::runtime_error("audio lora: checkpoint has no audio stream");
+  if (head.kind != HeadKind::plain)
+    throw std::runtime_error("audio lora: checkpoint already carries a PDD / basis output head");
+  if (!std::isfinite(strength)) throw std::runtime_error(file.string() + ": non-finite LoRA strength");
+  const Safetensors st(file);
+  const std::array<basis::StreamSpec, 1> streams{{{k_audio_basis_stem, audio_in, hidden, true}}};
+  const basis::Meta meta = validate_basis(st, file, streams, strength);
+  const std::size_t bytes = basis::factor_bytes(st, streams);
+  void* raw = nullptr;
+  CUDA_CHECK(cudaMalloc(&raw, bytes));
+  device_mem = std::shared_ptr<void>(raw, [](void* p) { cudaFree(p); });
+  const auto factors = basis::load_factors(st, file, streams, strength, raw, stream, nullptr);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  head.kind = HeadKind::horizon_basis;
+  head.audio_only_basis = true;
+  head.basis_in_main_heap = true;
+  head.basis_kind = meta.kind;
+  head.video_basis = {};
+  head.audio_basis = factors[0];
+  log("audio_lora", std::format("AnyFlow audio basis head active (video head untouched): basis={} rank={} scale={:.3f} "
+                                "out_dim={} basis_steps={} basis_final_step_scale={:g} ({:.2f} MiB)",
+                                factors[0].basis_count, factors[0].rank, factors[0].scale, factors[0].out_dim,
+                                meta.default_steps, meta.final_step_scale, double(bytes) / (1024.0 * 1024.0)));
 }
 
 HeadView select_head(const StepHead& head, bool is_audio, const StepInterval& iv, const HeadScratch& scratch,

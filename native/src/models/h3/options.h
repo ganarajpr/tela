@@ -7,13 +7,16 @@
 #include "lora/lora.h"
 #include "models/common/sampler.h"
 #include "models/h3/codecopsd.h"
+#include "models/h3/dwd_rgb_fold.h"
 #include "models/h3/refmod.h"
 #include "models/h3/stages.h"
+#include "models/h3/text_attn_boost.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "plan/plan.h"
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <span>
@@ -64,6 +67,11 @@ struct LatentUpscalerSpec {
 
 using LatentUpscaleMode = LatentUpscalerSpec::Mode;
 
+enum class ContextAudioMode : std::uint8_t { auto_, off, file };
+
+inline constexpr int k_context_default_frames = 22;
+inline constexpr bool is_context_frame_count(int frames) noexcept { return frames >= 5 && (frames - 5) % 17 == 0; }
+
 struct Options : engine::Options {
   Options() {
     text_encoder = k_text_int8_file;
@@ -91,11 +99,31 @@ struct Options : engine::Options {
   bool stop_preview = false;
   std::filesystem::path save_request;
   std::filesystem::path plato_key;
+  bool is_dwd_baked = false;
+  bool is_dwd_baked_rows = false;
+  bool is_pih3_f1_audio = false;
+  std::filesystem::path pih3_f1_audio_donor;
+  bool is_pih3_video_mlp = false;
+  bool is_dwd_rows_video = false;
+  int dwd_rows_first = 0, dwd_rows_last = 49;
+  TextAttnBoost text_attn_boost;
+  std::filesystem::path pih3_split_b46_lora;
+  std::filesystem::path save_x0_tail;
+  std::filesystem::path context_x0;
+  std::filesystem::path tone_anchor;
+  DwdRgbFold dwd_rgb_fold;
   std::filesystem::path first_frame;
   std::filesystem::path last_frame;
   std::vector<engine::GuideClipSpec> guide_clips;
+  std::filesystem::path context_video;
+  int context_video_frames = 0;
+  ContextAudioMode context_audio_mode = ContextAudioMode::auto_;
+  std::filesystem::path context_audio;
+  int context_audio_frames = 0;
   std::filesystem::path canvas;
   std::filesystem::path dub;
+  std::filesystem::path init_latent;
+  bool is_skip_decode = false;
   engine::MaskSpec mask;
   bool has_explicit_audio_mode = false;
   bool has_explicit_knots = false;
@@ -238,6 +266,7 @@ gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options);
 
 const char* quant_label(const gpu::Precision& p) noexcept;
 std::filesystem::path resolve_adapter_overlay(const Options& options);
+std::vector<lora::File> effective_loras(const Options& options, bool dwd_has_dit);
 bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next, const gpu::Precision& cur_precision,
                          const gpu::Precision& next_precision, const std::vector<lora::File>& cur_eff,
                          const std::vector<lora::File>& next_eff);

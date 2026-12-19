@@ -311,6 +311,7 @@ add_library(tela_h3_dit STATIC
   src/models/h3/adaln_prune.cpp
   src/models/h3/controlnet.cpp
   src/models/h3/layout.cpp
+  src/models/h3/baked_dwd.cpp
   src/models/h3/lora_policy.cpp
   src/models/h3/ref_lora.cpp
   src/models/h3/step_head.cpp
@@ -722,6 +723,7 @@ if(TELA_TESTS)
   add_dependencies(test_engine_options tela-cli)
   tela_add_test(cpu engine_output_name tests/cpu/engine_output_name.cpp tela_cli_support)
   tela_add_test(cpu engine_pack tests/cpu/engine_pack.cpp tela_engine)
+  tela_add_test(cpu motion_context tests/cpu/motion_context.cpp tela_engine)
   tela_add_test(cpu engine_preview tests/cpu/engine_preview.cpp tela_cli_support)
   tela_add_test(cpu engine_registry tests/cpu/engine_registry.cpp tela_engine)
   tela_add_test(cpu engine_request tests/cpu/engine_request.cpp tela_engine)
@@ -735,6 +737,7 @@ if(TELA_TESTS)
   tela_add_test(cpu kernels_w4a4_c tests/cpu/kernels_w4a4_c.cpp tela_kernels tela_w4a4)
   tela_add_test(cpu spectral_trace tests/cpu/spectral_trace.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu layout_regroup tests/cpu/layout_regroup.cpp tela_h3_dit)
+  tela_add_test(cpu model_baked_dwd tests/cpu/model_baked_dwd.cpp tela_h3_dit tela_h3_pipeline tela_engine)
   tela_add_test(cpu liteca_basis tests/cpu/liteca_basis.cpp tela_common)
   tela_add_test(cpu liteca_solver tests/cpu/liteca_solver.cpp tela_common)
   tela_add_test(cpu liteca_forecast tests/cpu/liteca_forecast.cpp tela_common)

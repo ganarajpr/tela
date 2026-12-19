@@ -566,7 +566,10 @@ std::string default_video_codec() {
   return env;
 }
 
-std::string default_video_preset() { return parse::ascii_lower(os::env_var("TELA_VIDEO_PRESET")); }
+std::string default_video_preset() {
+  const std::string preset = parse::ascii_lower(os::env_var("TELA_VIDEO_PRESET"));
+  return preset.empty() ? parse::ascii_lower(os::env_var("TELA_X264_PRESET")) : preset;
+}
 
 void write_clip(const tela_outputs& out, const fs::path& mp4, const VideoEncodeOptions& encode, double fps,
                 std::string_view metadata_comment) {

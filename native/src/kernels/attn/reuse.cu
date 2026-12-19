@@ -15,7 +15,7 @@ __global__ void __launch_bounds__(warps * 32)
   if (h >= heads) return;
   const int e = active_rows + r;
   float kx[4], vx[4];
-  load_head_row(src.k, src.k_norm, src, e, h, lane, kx);
+  load_k_row(src, e, h, lane, kx);
   unpack_bf16x4(*reinterpret_cast<const uint2*>(src.v + e * src.row_stride + h * src.head_stride + 4 * lane), vx);
   store_reuse_kv_row(base, rh, std::size_t(r) * heads + h, lane, kx, vx);
 }

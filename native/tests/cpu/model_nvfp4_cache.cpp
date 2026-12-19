@@ -378,6 +378,13 @@ void test_reload_and_guards() {
           "changing hessians dir must trigger reload");
 
   next = cur;
+  next.is_pih3_f1_audio = true;
+  require(needs_weight_reload(true, cur, next, nv4, nv4, no_loras, no_loras),
+          "toggling pih3-f1-audio must trigger reload");
+  Options f1_cur = next;
+  next.pih3_f1_audio_donor = "ref2va_donor.safetensors";
+  require(needs_weight_reload(true, f1_cur, next, nv4, nv4, no_loras, no_loras),
+          "changing the pih3-f1-audio donor must trigger reload");
   next.av_lambda = 0.5f;
   require(needs_weight_reload(true, cur, next, nv4, nv4, no_loras, no_loras),
           "changing av_lambda must trigger reload");

@@ -174,6 +174,11 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   if (request.layout_no_kf.rows > 0) return {false, perf::k_off_dynamic_layout};
   if (request.spectral.active()) return {false, k_off_spectral_trace};
   if (controlnet::is_on(request, sigma)) return {false, k_off_controlnet};
+  if (f1_audio_active(model.weights, request.audio_t, request.sigmas[step])) return {false, k_off_f1_audio};
+  if (video_mlp_active(model.weights, request.enable_video_mlp, request.sigmas[step])) return {false, k_off_video_mlp};
+  if (request.text_attn_boost.at_sigma(request.sigmas[step])) return {false, k_off_text_attn_boost};
+  if (model.weights.split_b46.enabled && request.enable_split_b46) return {false, k_off_split_b46};
+  if (model.weights.dwd_rows.enabled && request.dwd_rows_video) return {false, k_off_dwd_rows};
 
   const layout::Layout& layout = request.layout;
   if (((plan::reuse_max_blocks(attention, block_count) > 0 && step >= attention.reuse_anchor) ||
@@ -185,8 +190,9 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   const plan::Position at0{.step = step, .steps = steps, .block = 0, .blocks = block_count, .layout = &layout.plan};
   if (!plan::is_dense_step(attention, at0)) return {false, k_off_spark_reblock};
 
-  const int ref_begin = layout.ref_video_begin;
-  const int ref_end = std::min(layout.ref_video_end, layout.rows);
+  const RowSpan ref_span = ref_lora_span(model, layout);
+  const int ref_begin = ref_span.begin;
+  const int ref_end = std::min(ref_span.end, layout.rows);
   if (model.ref_lora != nullptr && ref_end > ref_begin) return {false, k_off_ref_lora};
 
   const Buffers& b = model.buffers;

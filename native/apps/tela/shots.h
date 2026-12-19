@@ -27,6 +27,8 @@ struct ShotEntry {
   std::optional<bool> chain;
   bool has_seed = false;
   bool has_cfg = false;
+  int context_frames = -1;
+  bool context_prev = false;
 };
 
 struct ShotFrames {
@@ -43,6 +45,9 @@ struct ShotRenderContext {
   std::filesystem::path shot_mp4;
   std::filesystem::path last_frame_png;
   std::function<void(int)> on_progress;
+  int trim_frames = 0;
+  int next_context_frames = 0;
+  std::filesystem::path context_stem;
 };
 
 struct ShotRenderOutput {
@@ -59,6 +64,7 @@ struct ShotRenderOutput {
   int audio_samples = 0;
   int audio_rate = 0;
   bool wrote_last_frame = false;
+  std::filesystem::path context_video, context_audio;
 };
 
 struct ShotRunStats {
@@ -78,6 +84,8 @@ struct ShotRunStats {
 
 using ShotConcatFn = std::function<void(std::span<const std::filesystem::path>, const ShotRunStats&)>;
 
+inline constexpr int k_default_shot_context_frames = 22;
+int parse_context_frames(std::string_view key, std::string_view text);
 int resolve_frames_for_fps(const RenderSpec& spec, double fps);
 bool is_off_token(std::string_view s);
 bool is_inactive_latent_only_val(std::string_view v);
@@ -92,7 +100,7 @@ std::vector<ShotEntry> parse_shots_array(const nlohmann::json& arr, SpecPolicy p
                                          const MediaResolver* resolver = nullptr);
 std::vector<ShotEntry> load_shots_json(const std::string& raw, SpecPolicy policy = SpecPolicy::local_fs,
                                        const engine::Family* family = nullptr,
-                                       const MediaResolver* resolver = nullptr);
+                                       const MediaResolver* resolver = nullptr, int* doc_context_frames = nullptr);
 
 ShotFrames resolve_shot_frames(const ShotEntry& sh, std::string_view cli_ff, std::string_view cli_lf,
                                std::string_view ff_key, std::string_view lf_key, std::size_t idx, std::size_t total);
@@ -107,6 +115,7 @@ ShotRunStats execute_shots(const RenderSpec& base, const RefBundle& base_refs, s
                            const engine::VideoEncodeOptions& encode, std::string_view metadata_json,
                            const engine::Family* family, const std::function<void(int)>& on_progress,
                            const std::function<ShotRenderOutput(const ShotRenderContext&)>& render_shot,
-                           const std::filesystem::path& work_root = {}, const ShotConcatFn& concat_fn = {});
+                           const std::filesystem::path& work_root = {}, const ShotConcatFn& concat_fn = {},
+                           int base_context_frames = 0);
 
 }

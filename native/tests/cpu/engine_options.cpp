@@ -10,6 +10,10 @@
 #include "engine/pipeline.h"
 #include "models/h3/dit.h"
 #include "models/h3/options.h"
+#include "models/h3/pipeline/internal.h"
+#include "models/h3/video_vae.h"
+#include "engine/media.h"
+#include "nn/ctx.h"
 
 #include <algorithm>
 #include <array>
@@ -310,6 +314,172 @@ void run() {
   require(cleared.has_reset && cleared.checkpoint.empty() && cleared.steps == 0 &&
               cleared.cfg_scale == 0.f && cleared.extra.empty(),
           "reset=on clears both universal options and opts.extra");
+}
+
+
+}
+
+namespace {
+
+void write_raw_latent(const fs::path& file, tela::Dtype dtype, std::vector<std::int64_t> shape, std::size_t elems) {
+  const std::size_t width = dtype == tela::Dtype::f32 ? 4 : 2;
+  std::vector<std::byte> bytes(elems * width, std::byte{0});
+  if (dtype == tela::Dtype::bf16) {
+    for (std::size_t i = 0; i < elems; ++i) bytes[2 * i + 1] = std::byte{0x3f}, bytes[2 * i] = std::byte{0x80};
+  }
+  const tela::TensorView view{dtype, std::move(shape), bytes.data(), bytes.size()};
+  tela::write_safetensors(file, std::vector<std::pair<std::string, tela::TensorView>>{{"video", view}});
+}
+
+void test_init_latent_and_skip_decode() {
+  namespace h3m = tela::models::h3;
+  require(!parse({}).is_skip_decode && parse({}).init_latent.empty(), "init-latent and skip-decode default off");
+  require(parse({"skip-decode=on"}).is_skip_decode && parse({"skip-decode=true"}).is_skip_decode, "skip-decode=on|true");
+  require(!parse({"skip-decode=off"}, parse({"skip-decode=on"})).is_skip_decode, "skip-decode=off clears");
+  expect_rejected("skip-decode=maybe", "skip-decode");
+  const model::Options with_latent = parse({"init-latent=pass1.safetensors"});
+  require(with_latent.init_latent == "pass1.safetensors", "init-latent parses a path");
+  require(parse({"init-latent=none"}, with_latent).init_latent.empty(), "init-latent=none clears");
+
+  check::ScratchDir scratch("engine_options_init_latent");
+  const fs::path f32_5d = scratch.dir / "f32_5d.safetensors";
+  std::vector<float> latent(std::size_t(24) * 2 * 4 * 6);
+  for (std::size_t i = 0; i < latent.size(); ++i) latent[i] = float(i) * 0.25f;
+  engine::write_latent(f32_5d, latent, 24, 2, 4, 6);
+  const engine::Latent back = engine::read_latent(f32_5d);
+  require(back.c == 24 && back.t == 2 && back.h == 4 && back.w == 6 && back.data == latent, "latent f32 [1,C,T,H,W] round trip");
+  require(tela::Safetensors(f32_5d).at("video").shape == std::vector<std::int64_t>({1, 24, 2, 4, 6}), "latent is saved as [1, C, T, H, W]");
+
+  const fs::path f32_4d = scratch.dir / "f32_4d.safetensors", bf16_5d = scratch.dir / "bf16_5d.safetensors",
+                 f16_4d = scratch.dir / "f16_4d.safetensors";
+  write_raw_latent(f32_4d, tela::Dtype::f32, {24, 2, 4, 6}, latent.size());
+  write_raw_latent(bf16_5d, tela::Dtype::bf16, {1, 24, 2, 4, 6}, latent.size());
+  write_raw_latent(f16_4d, tela::Dtype::f16, {24, 2, 4, 6}, latent.size());
+  require(engine::read_latent(f32_4d).data.size() == latent.size(), "latent f32 [C,T,H,W] loads");
+  const engine::Latent bf = engine::read_latent(bf16_5d);
+  require(bf.data.size() == latent.size() && bf.data.front() == 1.f, "latent bf16 [1,C,T,H,W] converts to float32");
+  require(engine::read_latent(f16_4d).data.size() == latent.size(), "latent f16 [C,T,H,W] loads");
+
+  const fs::path batch2 = scratch.dir / "batch2.safetensors", rank3 = scratch.dir / "rank3.safetensors",
+                 chan16 = scratch.dir / "chan16.safetensors", odd = scratch.dir / "odd.safetensors";
+  write_raw_latent(batch2, tela::Dtype::f32, {2, 24, 1, 2, 2}, std::size_t(2) * 24 * 4);
+  write_raw_latent(rank3, tela::Dtype::f32, {24, 4, 6}, std::size_t(24) * 4 * 6);
+  write_raw_latent(chan16, tela::Dtype::f32, {16, 2, 4, 6}, std::size_t(16) * 2 * 4 * 6);
+  write_raw_latent(odd, tela::Dtype::f32, {24, 2, 3, 6}, std::size_t(24) * 2 * 3 * 6);
+  require(!check::error_of([&] { engine::read_latent(batch2); }).empty(), "latent batch > 1 is rejected");
+  require(!check::error_of([&] { engine::read_latent(rank3); }).empty(), "latent rank 3 is rejected");
+  require(!check::error_of([&] { engine::read_latent(scratch.dir / "missing.safetensors"); }).empty(), "missing latent file is rejected");
+
+  tela_inputs eff{};
+  h3m::CanvasState canvas;
+  h3m::load_init_latent(f32_5d, eff, canvas);
+  require(canvas.active && canvas.encoded.t == 2 && canvas.encoded.h == 4 && canvas.encoded.w == 6 &&
+              canvas.encoded.latent == latent && canvas.width == 96 && canvas.height == 64 &&
+              canvas.frames == tela::vae::Decoder::output_frames(2) && eff.width == 96 && eff.height == 64 &&
+              eff.frames == canvas.frames,
+          "init latent fills the canvas and the output size");
+  const auto load_error = [&](const fs::path& file, int width = 0, int height = 0, int frames = 0) {
+    tela_inputs in{};
+    in.width = width, in.height = height, in.frames = frames;
+    h3m::CanvasState c;
+    return check::error_of([&] { h3m::load_init_latent(file, in, c); });
+  };
+  require(load_error(f32_5d, 96, 64).empty() && load_error(f32_5d, 0, 0, canvas.frames).empty(), "matching size and frames pass");
+  require(load_error(f32_5d, 128, 64).find("init-latent") != std::string::npos, "a mismatched size is rejected");
+  require(load_error(f32_5d, 0, 0, 1).find("init-latent") != std::string::npos, "frames=1 against a 5-frame latent is rejected");
+  require(load_error(f32_5d, 0, 0, 22).find("init-latent") != std::string::npos, "a multi-frame mismatch (22) is rejected");
+  require(load_error(f32_5d, 0, 0, -1).find("init-latent") != std::string::npos, "negative frames are rejected");
+  require(load_error(chan16).find("channels") != std::string::npos, "16 channels are rejected");
+  require(load_error(odd).find("init-latent") != std::string::npos, "an odd latent height is rejected");
+
+  const std::string latent_arg = "init-latent=" + f32_5d.string();
+  require(check::error_of([&] { h3m::check_canvas_options(parse({latent_arg})); }).empty(), "init-latent alone passes");
+  require(check::error_of([&] { h3m::check_canvas_options(parse({latent_arg, "denoise=0.8"})); }).empty(),
+          "init-latent allows --denoise < 1.0");
+  require(check::error_of([&] { h3m::check_canvas_options(parse({latent_arg, "canvas=c.png"})); }).find("canvas") != std::string::npos,
+          "init-latent + canvas is rejected");
+  require(check::error_of([&] { h3m::check_canvas_options(parse({latent_arg, "mask=m.png"})); }).find("mask") != std::string::npos,
+          "init-latent + mask is rejected");
+  require(check::error_of([&] { h3m::check_canvas_options(parse({latent_arg, "facefix=on"})); }).find("facefix") != std::string::npos,
+          "init-latent + facefix is rejected");
+  require(!check::error_of([&] { h3m::check_canvas_options(parse({"init-latent=" + (scratch.dir / "nope.safetensors").string()})); }).empty(),
+          "a missing init latent file is rejected");
+
+  model::Options a, b;
+  a.checkpoint = b.checkpoint = "base.safetensors";
+  b.init_latent = "x.safetensors", b.is_skip_decode = true;
+  const gpu::Precision w8a8{.weights = linear::Format::int8, .linear = linear::Path::base};
+  const std::vector<lora::File> no_loras;
+  require(!model::needs_weight_reload(true, a, b, w8a8, w8a8, no_loras, no_loras),
+          "init-latent and skip-decode are per-render and never reload weights");
+}
+
+void test_spectral_trace() {
+  namespace spec = tela::model::spectral;
+  const model::Options defaults = parse({});
+  require(defaults.spectral.mode == spec::Mode::off && !defaults.spectral.active(), "spectral defaults off");
+  require(defaults.spectral.delta == 0.01f && defaults.spectral.min_scale == 0.f && defaults.spectral.schedule_spec.empty(),
+          "spectral delta, min-scale and schedule defaults");
+  require(parse({"spectral=off"}).spectral.mode == spec::Mode::off, "spectral=off");
+  require(parse({"spectral=on"}).spectral.mode == spec::Mode::online, "spectral=on maps to online");
+  require(parse({"spectral=ON"}).spectral.mode == spec::Mode::online, "spectral is case-insensitive");
+  require(parse({"spectral=off"}, parse({"spectral=on"})).spectral.mode == spec::Mode::off, "spectral=off clears");
+  const model::Options with_delta = parse({"spectral=on:0.05"});
+  require(with_delta.spectral.mode == spec::Mode::online && with_delta.spectral.delta == 0.05f && with_delta.spectral.min_scale == 0.f,
+          "spectral=on:<delta> parses the delta");
+  const model::Options with_scale = parse({"spectral=on:0.02:0.5"});
+  require(with_scale.spectral.delta == 0.02f && with_scale.spectral.min_scale == 0.5f, "spectral=on:<delta>:<min_scale> parses both");
+  require(parse({"spectral=on:0.01:0"}).spectral.min_scale == 0.f && parse({"spectral=on:0.01:1"}).spectral.min_scale == 1.f,
+          "spectral min_scale accepts 0 (auto) and 1");
+  const model::Options fixed = parse({"spectral=fixed:30x54@0,38x68@1"});
+  require(fixed.spectral.mode == spec::Mode::fixed && fixed.spectral.schedule_spec == "30x54@0,38x68@1",
+          "spectral=fixed:<schedule> keeps the schedule verbatim");
+  require(parse({"spectral=fixed:0.65@0,1.0@2"}).spectral.schedule_spec == "0.65@0,1.0@2", "fixed accepts scale@step");
+  const model::Options serve_base = parse({"spectral=fixed:0.65@0,1.0@2"});
+  for (const char* mode : {"spectral=off", "spectral=on"}) {
+    const model::Options next = parse({mode}, serve_base);
+    require(next.spectral.schedule_spec.empty() && check::error_of([&] { model::check_spectral(next); }).empty(),
+            std::string(mode) + " replaces the inherited serve schedule");
+  }
+  for (const char* bad : {"spectral=maybe", "spectral=", "spectral=on:", "spectral=off:1", "spectral=fixed", "spectral=fixed:",
+                          "spectral=on:0", "spectral=on:1", "spectral=on:-0.1", "spectral=on:nan", "spectral=on:abc",
+                          "spectral=on:0.01:-0.1", "spectral=on:0.01:1.5", "spectral=on:0.01:nan", "spectral=on:0.01:x",
+                          "spectral=on:0.01:0.5:0.5"})
+    expect_rejected(bad, "spectral");
+
+  const auto checked = [](std::vector<std::string_view> pairs) {
+    return check::error_of([&] { model::check_spectral(parse(std::move(pairs))); });
+  };
+  require(checked({}).empty() && checked({"spectral=on"}).empty(), "off and on pass the spectral check");
+  require(checked({"spectral=fixed:0.65@0,1.0@2"}).empty(), "fixed with a schedule passes");
+  for (const std::string sampler : {"lcm", "euler", "piflow", "res_multistep", "dpmpp_2m"}) {
+    const std::string pair = "sampler=" + sampler;
+    require(checked({"spectral=on", pair}).empty(), "spectral allows sampler " + sampler);
+  }
+  for (const std::string sampler : {"er_sde", "euler_ancestral", "dpmpp_2m_sde", "dpmpp_3m_sde"}) {
+    const std::string pair = "sampler=" + sampler;
+    require(checked({"spectral=on", pair}).find("sampler") != std::string::npos, "spectral rejects sampler " + sampler);
+  }
+  require(checked({"spectral=on", "window-frames=17"}).find("window-frames") != std::string::npos, "spectral + windowed is rejected");
+  require(checked({"spectral=on", "remake=on"}).find("remake") != std::string::npos, "spectral + remake is rejected");
+  require(checked({"spectral=on", "diff-diffusion=on"}).find("diff-diffusion") != std::string::npos,
+          "spectral + diff-diffusion on is rejected");
+  require(checked({"spectral=on", "diff-diffusion=auto"}).empty() && checked({"spectral=on", "diff-diffusion=off"}).empty(),
+          "spectral allows diff-diffusion auto and off");
+  require(checked({"spectral=on", "canvas=c.png"}).find("canvas") != std::string::npos, "spectral + canvas is rejected");
+  require(checked({"spectral=on", "mask=m.png"}).find("mask") != std::string::npos, "spectral + mask is rejected");
+  require(checked({"spectral=on", "facefix=on"}).find("facefix") != std::string::npos, "spectral + facefix is rejected");
+  require(checked({"spectral=on", "init-latent=l.safetensors"}).find("init-latent") != std::string::npos,
+          "spectral + init-latent is rejected");
+  require(checked({"spectral=on", "keyframe-until=0.5"}).find("keyframe-until") != std::string::npos,
+          "spectral + keyframe-until is rejected");
+  require(checked({"window-frames=17", "remake=on", "canvas=c.png"}).empty(), "the spectral conflicts apply only when spectral is on");
+
+  model::Options a, b;
+  b.spectral.mode = spec::Mode::online, b.spectral.delta = 0.05f;
+  const gpu::Precision w8a8{.weights = linear::Format::int8, .linear = linear::Path::base};
+  const std::vector<lora::File> no_loras;
+  require(!model::needs_weight_reload(true, a, b, w8a8, w8a8, no_loras, no_loras), "spectral options never reload weights");
 }
 
 }
@@ -1528,6 +1698,8 @@ int main(int argc, char** argv) {
   }
   return check::run("engine_options", [argc, argv] {
     capability_tests::run();
+    test_init_latent_and_skip_decode();
+    test_spectral_trace();
     test_spectral_trace();
     test_spectral_model_spec();
     const fs::path preset = fs::path(__FILE__).parent_path() / "../../presets/default.txt";
@@ -2032,6 +2204,166 @@ int main(int argc, char** argv) {
         require(parse({"cfg=0", "dwd-adapter=none"}, r10).cfg_scale == 0.f &&
                     parse({"dwd-adapter=none"}, r10).dwd_adapter.empty(),
                 "cfg=0 and dwd-adapter=none clear cleanly");
+        const model::Options f1_default = parse({});
+        require(!f1_default.is_pih3_f1_audio && f1_default.pih3_f1_audio_donor.empty(), "pih3-f1-audio defaults to off");
+        for (const char* word : {"on", "1", "true", "base", "ON"}) {
+          const model::Options f1 = parse({std::string("pih3-f1-audio=") + word});
+          require(f1.is_pih3_f1_audio && f1.pih3_f1_audio_donor.empty(),
+                  std::string("pih3-f1-audio=") + word + " enables the base-checkpoint donor");
+        }
+        const char* f1_donor_file = "minimax_h3_ref2va_pruned_int8_convrot.safetensors";
+        const model::Options f1_donor = parse({std::string("pih3-f1-audio=") + f1_donor_file});
+        require(f1_donor.is_pih3_f1_audio && f1_donor.pih3_f1_audio_donor == f1_donor_file,
+                "pih3-f1-audio=<model> enables with that donor");
+        for (const char* word : {"off", "0", "false", "none"}) {
+          const model::Options f1 = parse({std::string("pih3-f1-audio=") + word}, f1_donor);
+          require(!f1.is_pih3_f1_audio && f1.pih3_f1_audio_donor.empty(),
+                  std::string("pih3-f1-audio=") + word + " disables and clears the donor");
+        }
+        require(parse({"pih3-f1-audio=on"}, f1_donor).pih3_f1_audio_donor.empty(), "pih3-f1-audio=on drops a prior donor");
+        expect_rejected("pih3-f1-audio=", "pih3-f1-audio");
+
+        require(!f1_default.is_pih3_video_mlp, "pih3-video-mlp defaults to off");
+        for (const char* word : {"on", "1", "true", "ON"})
+          require(parse({std::string("pih3-video-mlp=") + word}).is_pih3_video_mlp,
+                  std::string("pih3-video-mlp=") + word + " enables the video MLP mix");
+        for (const char* word : {"off", "0", "false"})
+          require(!parse({std::string("pih3-video-mlp=") + word}, parse({"pih3-video-mlp=on"})).is_pih3_video_mlp,
+                  std::string("pih3-video-mlp=") + word + " disables the video MLP mix");
+        {
+          const model::Options both = parse({"pih3-f1-audio=on", "pih3-video-mlp=on"});
+          require(both.is_pih3_f1_audio && both.is_pih3_video_mlp, "pih3-f1-audio and pih3-video-mlp combine");
+        }
+        expect_rejected("pih3-video-mlp=maybe", "pih3-video-mlp");
+
+        require(!f1_default.text_attn_boost.active(), "text-attn-boost defaults to off");
+        {
+          const model::Options tab = parse({"text-attn-boost=0-20:1.25:1.0:0.85"});
+          require(tab.text_attn_boost.active() && tab.text_attn_boost.k_scale == 1.25f &&
+                      tab.text_attn_boost.v_scale == 1.0f && tab.text_attn_boost.sigma_min == 0.85,
+                  "text-attn-boost parses blocks, k_scale, v_scale and sigma_min");
+          int covered = 0;
+          for (int b = 0; b < 50; ++b) covered += tab.text_attn_boost.covers(b) ? 1 : 0;
+          require(covered == 21 && tab.text_attn_boost.covers(0) && tab.text_attn_boost.covers(20) &&
+                      !tab.text_attn_boost.covers(21),
+                  "text-attn-boost 0-20 covers exactly blocks 0..20");
+          require(tab.text_attn_boost.at_sigma(1.0f) && tab.text_attn_boost.at_sigma(0.85f) &&
+                      !tab.text_attn_boost.at_sigma(0.84f),
+                  "text-attn-boost applies on steps with sigma >= sigma_min");
+          const model::Options defaults = parse({"text-attn-boost=0-20:1.15"});
+          require(defaults.text_attn_boost.v_scale == 1.0f && defaults.text_attn_boost.sigma_min == 0.85,
+                  "text-attn-boost v_scale and sigma_min default to 1.0 and 0.85");
+          const model::Options list = parse({"text-attn-boost=2,5-6,49:1.5"});
+          require(list.text_attn_boost.covers(2) && list.text_attn_boost.covers(5) && list.text_attn_boost.covers(6) &&
+                      list.text_attn_boost.covers(49) && !list.text_attn_boost.covers(3),
+                  "text-attn-boost accepts comma lists and ranges");
+          require(!parse({"text-attn-boost=off"}, tab).text_attn_boost.active(), "text-attn-boost=off disables it");
+          require(!parse({"text-attn-boost=0-20:1.0:1.0"}).text_attn_boost.active(), "unit scales are inert");
+        }
+        for (const char* bad : {"text-attn-boost=0-20", "text-attn-boost=0-50:1.2", "text-attn-boost=5-2:1.2",
+                                "text-attn-boost=0-20:0.1", "text-attn-boost=0-20:3.5", "text-attn-boost=0-20:1.2:4",
+                                "text-attn-boost=0-20:1.2:1.0:1.5", "text-attn-boost=0-20:1.2:1.0:-0.1",
+                                "text-attn-boost=:1.2", "text-attn-boost=a:1.2", "text-attn-boost=0-20:x",
+                                "text-attn-boost=0-20:1:1:0.8:9"})
+          expect_rejected(bad, "text-attn-boost");
+
+        require(!f1_default.is_dwd_rows_video, "dwd-adapter-rows defaults to all");
+        require(parse({"dwd-adapter-rows=video"}).is_dwd_rows_video, "dwd-adapter-rows=video selects video rows");
+        require(!parse({"dwd-adapter-rows=all"}, parse({"dwd-adapter-rows=video"})).is_dwd_rows_video,
+                "dwd-adapter-rows=all restores the default");
+        require(parse({"dwd-adapter-rows=VIDEO"}).is_dwd_rows_video, "dwd-adapter-rows is case-insensitive");
+        {
+          const model::Options r = parse({"dwd-adapter-rows=video:12-24"});
+          require(r.is_dwd_rows_video && r.dwd_rows_first == 12 && r.dwd_rows_last == 24, "dwd-adapter-rows=video:12-24 parses the range");
+          const model::Options one = parse({"dwd-adapter-rows=video:7"});
+          require(one.dwd_rows_first == 7 && one.dwd_rows_last == 7, "dwd-adapter-rows=video:7 is a single block");
+          const model::Options v = parse({"dwd-adapter-rows=video"});
+          require(v.dwd_rows_first == 0 && v.dwd_rows_last == 49, "dwd-adapter-rows=video is blocks 0-49");
+          require(!parse({"dwd-adapter-rows=all"}, r).is_dwd_rows_video && parse({"dwd-adapter-rows=all"}, r).dwd_rows_first == 0,
+                  "dwd-adapter-rows=all resets the range");
+          for (const char* bad : {"dwd-adapter-rows=video:", "dwd-adapter-rows=video:24-12", "dwd-adapter-rows=video:0-50", "dwd-adapter-rows=video:a-b"})
+            expect_rejected(bad, "dwd-adapter-rows");
+        }
+        for (const char* bad : {"dwd-adapter-rows=audio", "dwd-adapter-rows=on", "dwd-adapter-rows="})
+          expect_rejected(bad, "dwd-adapter-rows");
+
+        {
+          const model::DwdRowsProbe def = model::parse_dwd_rows_probe(nullptr, nullptr, nullptr);
+          require(def.first_block == 0 && def.last_block == 49 && def.text_base && !def.head_f1, "vrows probe defaults");
+          const model::DwdRowsProbe p = model::parse_dwd_rows_probe("0-24", "adapter", "f1");
+          require(p.covers(24) && !p.covers(25) && !p.text_base && p.head_f1, "vrows probe parses a-b/adapter/f1");
+          require(model::parse_dwd_rows_probe("7", "", "").covers(7), "vrows probe single block");
+          const auto rejects = [&](const char* b, const char* t, const char* h) {
+            try { model::parse_dwd_rows_probe(b, t, h); } catch (const std::runtime_error&) { return true; }
+            return false;
+          };
+          require(rejects("5-2", nullptr, nullptr) && rejects("0-50", nullptr, nullptr) && rejects("a-b", nullptr, nullptr) &&
+                      rejects(nullptr, "video", nullptr) && rejects(nullptr, nullptr, "all"),
+                  "vrows probe rejects bad values");
+        }
+
+        require(f1_default.dwd_rgb_fold.is_identity(), "dwd-rgb-fold defaults to identity");
+        {
+          const model::Options fold = parse({"dwd-rgb-fold=0.96,0.0,0.96"});
+          require(fold.dwd_rgb_fold.contrast == 0.96f && fold.dwd_rgb_fold.lift == 0.0f && fold.dwd_rgb_fold.sat == 0.96f &&
+                      !fold.dwd_rgb_fold.is_identity(),
+                  "dwd-rgb-fold=0.96,0.0,0.96 parses");
+          const model::Options spaced = parse({"dwd-rgb-fold= 1.1 , -0.02 , 0.9 "});
+          require(spaced.dwd_rgb_fold.contrast == 1.1f && spaced.dwd_rgb_fold.lift == -0.02f && spaced.dwd_rgb_fold.sat == 0.9f,
+                  "dwd-rgb-fold tolerates spaces and a negative lift");
+          for (const char* word : {"off", "none", "OFF"})
+            require(parse({std::string("dwd-rgb-fold=") + word}, fold).dwd_rgb_fold.is_identity(),
+                    std::string("dwd-rgb-fold=") + word + " restores identity");
+          require(parse({"dwd-rgb-fold=1,0,1"}, fold).dwd_rgb_fold.is_identity(), "dwd-rgb-fold=1,0,1 is identity");
+          const model::Options edge = parse({"dwd-rgb-fold=0.2,-0.5,0"});
+          require(edge.dwd_rgb_fold.contrast == 0.2f && edge.dwd_rgb_fold.lift == -0.5f && edge.dwd_rgb_fold.sat == 0.f,
+                  "dwd-rgb-fold accepts the range edges");
+        }
+        for (const char* bad_fold : {"0.96", "0.96,0.0", "1,0,1,1", "0.19,0,1", "2.01,0,1", "1,-0.51,1", "1,0.51,1", "1,0,-0.1",
+                                "1,0,2.01", "a,b,c", "nan,0,1", "1,,1"})
+          expect_rejected((std::string("dwd-rgb-fold=") + bad_fold).c_str(), "dwd-rgb-fold");
+
+        {
+          model::Weights w;
+          w.f1_audio.video_mlp_enabled = true;
+          require(model::video_mlp_active(w, true, 0.70f) && model::video_mlp_active(w, true, 0.2f) &&
+                      !model::video_mlp_active(w, true, 0.71f) && !model::video_mlp_active(w, false, 0.2f),
+                  "video_mlp_active gates on request flag and sigma <= 0.70");
+          w.f1_audio.video_mlp_enabled = false;
+          require(!model::video_mlp_active(w, true, 0.2f), "video_mlp_active needs the loaded weights");
+        }
+
+        {
+          const auto reference = [](double r, double g, double b, double c, double lift, double sat) {
+            const double lw[3] = {0.2126, 0.7152, 0.0722};
+            const double in[3] = {r, g, b};
+            double out[3];
+            for (int i = 0; i < 3; ++i) {
+              double m_row_dot_d = 0.0;
+              for (int j = 0; j < 3; ++j) m_row_dot_d += (sat * (i == j) + (1.0 - sat) * lw[j]) * (in[j] - 0.5);
+              out[i] = c * m_row_dot_d + 0.5 + lift;
+            }
+            return std::array<double, 3>{out[0], out[1], out[2]};
+          };
+          const double cases[][6] = {{0.8, 0.3, 0.1, 0.96, 0.0, 0.96}, {0.05, 0.95, 0.5, 1.3, 0.04, 1.4},
+                                     {0.2, 0.4, 0.9, 0.5, -0.1, 0.0},  {0.7, 0.2, 0.6, 2.0, 0.5, 2.0}};
+          for (const auto& k : cases) {
+            float r = float(k[0]), g = float(k[1]), b = float(k[2]);
+            model::fold_rgb(r, g, b, float(k[3]), float(k[4]), float(k[5]));
+            const auto want = reference(float(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5]));
+            require(std::abs(r - want[0]) < 1e-5 && std::abs(g - want[1]) < 1e-5 && std::abs(b - want[2]) < 1e-5,
+                    "fold_rgb matches the pdd_pure_engine affine fold");
+          }
+          float r = 0.8f, g = 0.3f, b = 0.1f;
+          model::fold_rgb(r, g, b, 1.f, 0.f, 1.f);
+          require(std::abs(r - 0.8f) < 1e-6f && std::abs(g - 0.3f) < 1e-6f && std::abs(b - 0.1f) < 1e-6f,
+                  "fold_rgb with identity parameters is a no-op");
+          r = 0.8f, g = 0.3f, b = 0.1f;
+          model::fold_rgb(r, g, b, 1.f, 0.f, 0.f);
+          require(std::abs(r - g) < 1e-6f && std::abs(g - b) < 1e-6f &&
+                      std::abs(r - (0.5f + 0.2126f * 0.3f + 0.7152f * -0.2f + 0.0722f * -0.4f)) < 1e-6f,
+                  "sat=0 collapses to Rec.709 luma");
+        }
         expect_rejected("cfg=-0.5", "cfg");
         expect_rejected("cfg=nan", "cfg");
         expect_rejected("sampler=bogus", "sampler");

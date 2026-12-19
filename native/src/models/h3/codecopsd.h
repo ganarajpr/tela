@@ -24,6 +24,7 @@ struct CodecOpsdSettings {
   std::filesystem::path ref_mask;
   std::filesystem::path lora;
   float lora_strength = 1.f;
+  bool lora_audio_rows = false;
 };
 
 struct Gaze {
