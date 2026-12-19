@@ -1006,10 +1006,12 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
     const bool must_be_string =
         norm == "prompt" || norm == "prompt-neg" || norm == "model" || norm == "out" || norm == "pix-fmt" ||
         norm == "video-codec" || norm == "video-preset" ||
-        norm == "last-frame-out" || norm == "audio-pcm-out" || norm == "latent-out" || norm == "spectral" ||
+        norm == "last-frame-out" || norm == "audio-pcm-out" || norm == "latent-out" ||
         (def && (def->kind == engine::OptionKind::media_input || def->kind == engine::OptionKind::model_asset ||
                  def->kind == engine::OptionKind::host_path));
     if (must_be_string && !val.is_string()) throw BadRequest("'" + raw_key + "' must be a string", raw_key);
+    if (norm == "spectral" && !val.is_string() && !val.is_boolean())
+      throw BadRequest("'" + raw_key + "' must be a string or boolean", raw_key);
     apply_spec_field(spec, raw_key, must_be_string ? val.get<std::string>() : json_scalar_to_string(raw_key, val),
                      policy, family, resolver);
   }
@@ -1122,9 +1124,17 @@ void validate_local_media_inputs(const RenderSpec& spec, const engine::Family* f
     if (!has_eq) continue;
     const engine::OptionDef* def = find_known_option(k, family);
     if (!def || def->kind != engine::OptionKind::media_input) continue;
+    if (!def->repeatable) {
+      std::erase_if(active_media, [&](const auto& p) { return p.first == k; });
+    }
     if (is_context_role(def->role) && is_context_keyword(v)) continue;
-    const fs::path p = is_context_role(def->role) ? extract_media_option_path(parse::split_path_frames(v).path, k)
-                                                  : extract_media_option_path(v, k);
+    active_media.emplace_back(k, std::string(v));
+  }
+  for (const auto& [k, v] : active_media) {
+    const engine::OptionDef* def = find_known_option(k, family);
+    const fs::path p = def && is_context_role(def->role)
+                           ? extract_media_option_path(parse::split_path_frames(v).path, k)
+                           : extract_media_option_path(v, k);
     if (!p.empty() && !fs::exists(p)) {
       std::string label = k;
       std::replace(label.begin(), label.end(), '-', ' ');
