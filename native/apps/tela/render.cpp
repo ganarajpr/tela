@@ -41,7 +41,7 @@ struct RenderCli {
   bool has_prompt = false;
   bool has_name = false;
   bool dry_run = false;
-  MetadataMode metadata = MetadataMode::embed;
+  MetadataMode metadata = MetadataMode::none;  // prod: as the 0.5.18 line (no spec JSON in output files); --metadata embed to opt in
   float preview_scale = 1.0f;
   int shots_context = 0;
   bool has_shots_context = false;
