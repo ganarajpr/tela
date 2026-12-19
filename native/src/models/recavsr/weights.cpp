@@ -200,9 +200,9 @@ void repack_convs(const Plan& plan, const Safetensors& file, const Arena& arena,
   }
 }
 
-// conv2's oldest 3 time-frames (27 of 36 taps) run as one int8 product; the newest frame stays bf16, since with all 36
-// the 8-bit SiLU activations of the newest frame cost 0.6 dB on the last latent block.
-constexpr int conv2_int8_taps = 18;  // oldest 2 time-frames int8: latents 46.6/43.5/42.8 dB (27 taps left 0.1 dB of margin on block 3)
+// conv2's oldest time-frames run as one int8 product and the newest stay bf16: with all 36 taps the 8-bit SiLU activations
+// of the newest frame cost 0.6 dB on the last latent block, 27 taps passed by only 0.1 dB, 18 taps (2 frames) keep margin.
+constexpr int conv2_int8_taps = 18;
 
 // int8 conv weights quantized from the repacked bf16 taps.
 void quantize_conv(Conv& conv, int taps, Arena& arena, std::size_t& offset, Arena& values, cudaStream_t stream) {
