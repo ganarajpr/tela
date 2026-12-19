@@ -3,6 +3,9 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime_api.h>
 
+#include <cstddef>
+#include <cstdint>
+
 namespace tela::recavsr::kernels {
 
 // The DiT's input side (LQ causal convolutions, patch embedding) and output head, as layout and epilogue kernels;
@@ -36,6 +39,23 @@ enum class Layout : unsigned char {
   stride2_phases,  // the next stride-2 conv's input: 4 phase grids, each [(rows/2 + 2) * (cols/2 + 1), C]
   tokens,          // plain [rows * cols, C]
 };
+
+// Layout: [taps, Cout, Cin] bf16 -> fp32 [Cout, count * Cin] for taps first..first+count-1, column j * Cin + c: the int8
+// quantizer's input.
+void taps_rows(const __nv_bfloat16* taps, int first, int count, int out_channels, int in_channels, float* dst,
+               cudaStream_t stream);
+
+// int8 ConvRot rows: 256-groups rotated, one absmax scale per row, any length that is a multiple of 256. The first
+// gathers `count` (<= 36) taps of `channels` ([rows, channels] each) into each row, a convolution's im2col; the second is
+// the same quantizer for fp32 weight rows.
+void quantize_taps(const __nv_bfloat16* const* taps, int count, int channels, int rows, std::int8_t* codes, float* scale,
+                   cudaStream_t stream);
+void quantize_rows(const float* w, int rows, int cols, std::int8_t* codes, float* scale, cudaStream_t stream);
+
+// conv_finish over a bf16 product (an int8 GEMM output) instead of the fp32 accumulator.
+void conv_finish_bf16(const __nv_bfloat16* product, int rows, int cols, int pitch, int channels,
+                      const __nv_bfloat16* bias, const __nv_bfloat16* norm, float eps, Layout layout,
+                      __nv_bfloat16* out, cudaStream_t stream);
 
 // Layout: a conv's fp32 accumulator on its padded output grid ([rows * pitch, C]) -> bf16(acc + bias), RMS over channels,
 // * weight, bf16, SiLU, bf16: the reference's conv -> ChannelRMSNorm3d -> SiLU.

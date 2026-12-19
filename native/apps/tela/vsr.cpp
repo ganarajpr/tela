@@ -32,7 +32,7 @@ namespace {
 namespace fs = std::filesystem;
 using bf16 = __nv_bfloat16;
 
-// The finish stage fits (top-left crop) to UHD, as the ComfyUI RTX node does: 3840x2208 -> 3840x2160.
+// The finish stage fits (centre crop) to UHD, as the ComfyUI RTX node does: 3840x2208 -> 3840x2160.
 constexpr int k_uhd_w = 3840, k_uhd_h = 2160;
 
 struct VsrCli {
@@ -157,7 +157,7 @@ int run(const std::vector<std::string>& args) {
       throw std::runtime_error("vsr: --fps48/--hdr need the RTX finish stage (a Windows build with TELA_RTX_FINISH)");
 #else
       ::recavsr::finish::FinishConfig config;
-      config.crop_align = ::recavsr::finish::CropAlign::top_left;
+      config.crop_align = ::recavsr::finish::CropAlign::center;  // as the ComfyUI RTX node: 3840x2208 -> rows 24..2183
       config.out_width = std::min(g.out_w, k_uhd_w), config.out_height = std::min(g.out_h, k_uhd_h);
       config.source_fps = int(std::lround(g.fps));
       config.fps_multiplier = cli.fps48 ? 2 : 1;

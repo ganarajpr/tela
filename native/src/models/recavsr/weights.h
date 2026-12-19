@@ -40,6 +40,9 @@ struct Conv {
   const __nv_bfloat16* bias = nullptr;
   const __nv_bfloat16* norm = nullptr;  // ChannelRMSNorm3d weight
   int out = 0, in = 0;
+  // int8 mode: all 36 taps as one [out, 36 * in] weight (rotated rows, one scale per row), so one product and one rounding.
+  linear::Weight q{};
+  bool quantized = false;
 };
 
 // The DiT's input side and head: latent patch embedding, the LQ projection, the recycled-latent projection, and the
@@ -57,6 +60,7 @@ struct Weights {
   Stem stem{};
   std::vector<Block> blocks;
   Arena arena;
+  Arena conv_arena;
 
   // Block linears load as `format` (bf16, or int8 quantized here from the bf16 checkpoint).
   static Weights load(const Safetensors& file, std::span<const int> layers, linear::Format format,
