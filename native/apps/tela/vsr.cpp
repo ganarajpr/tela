@@ -132,13 +132,12 @@ int run(const std::vector<std::string>& args) {
   std::future<void> pending;
   int written = 0;
 
-  const auto ready = [&](const recavsr::Geometry& g) {
+  const auto ready = [&](const recavsr::Geometry& g, cudaStream_t stream) {
     geometry = g;
-    gpu::Stream setup(true);
     decoder_weights.emplace(recavsr::flash::Weights::load(
-        decoder_file, read_normalization(models / "recavsr" / "vae_config.json"), setup.get()));
+        decoder_file, read_normalization(models / "recavsr" / "vae_config.json"), stream));
     decoder.emplace(*decoder_weights, g.height / recavsr::vae_stride, g.width / recavsr::vae_stride,
-                    recavsr::prefix_latents, setup.get());
+                    recavsr::prefix_latents, stream);
     const std::size_t frame_bytes = std::size_t(g.out_h) * g.out_w * 3;
     host_bytes = frame_bytes * recavsr::prefix_rgb;
     if (cli.fps48 || cli.hdr) {
@@ -151,6 +150,7 @@ int run(const std::vector<std::string>& args) {
       config.source_fps = int(std::lround(g.fps));
       config.fps_multiplier = cli.fps48 ? 2 : 1;
       config.hdr = cli.hdr;
+      config.workdir = fs::path(cli.output).replace_extension(".work");
       finish = std::make_unique<::recavsr::finish::Finish>(config);
 #endif
     } else {
@@ -203,7 +203,11 @@ int run(const std::vector<std::string>& args) {
   if (pending.valid()) pending.get();
   if (sdr) sdr->close();
 #ifdef H3_RTX_FINISH
-  if (finish) finish->close(cli.output, cli.input);
+  if (finish) {
+    finish->close(cli.output, cli.input);
+    std::error_code ec;
+    fs::remove_all(fs::path(cli.output).replace_extension(".work"), ec);
+  }
 #endif
   for (auto* h : host)
     if (h) os::free_host(h, host_bytes);

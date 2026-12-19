@@ -40,7 +40,7 @@ struct Geometry {
 };
 
 // Streams the clip through the ReCaVSR DiT block by block; `ready` runs once with the geometry before the first block.
-void upscale(const UpscaleSpec& spec, const std::function<void(const Geometry&)>& ready,
+void upscale(const UpscaleSpec& spec, const std::function<void(const Geometry&, cudaStream_t)>& ready,
              const std::function<void(const Chunk&, cudaStream_t)>& on_block);
 
 }

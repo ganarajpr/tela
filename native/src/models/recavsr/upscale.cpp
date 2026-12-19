@@ -38,7 +38,7 @@ std::vector<__nv_bfloat16> read_prompt(const std::filesystem::path& file) {
 
 }
 
-void upscale(const UpscaleSpec& spec, const std::function<void(const Geometry&)>& ready,
+void upscale(const UpscaleSpec& spec, const std::function<void(const Geometry&, cudaStream_t)>& ready,
              const std::function<void(const Chunk&, cudaStream_t)>& on_block) {
   if (spec.scale < 1 || spec.scale > 4) throw std::invalid_argument("recavsr: --scale must be 1..4");
   const engine::Clip clip = engine::read_clip(spec.input, spec.max_frames, spec.fps);
@@ -71,7 +71,7 @@ void upscale(const UpscaleSpec& spec, const std::function<void(const Geometry&)>
     step(measure, session, lq, noise, latents);
     scratch.resize(measure.total_bytes());
   }
-  ready(g);
+  ready(g, stream.get());
 
   std::uint64_t noise_offset = 0;
   for (int start = 0; start < clip.count;) {
