@@ -43,6 +43,7 @@ struct Conv {
   // int8 mode: all 36 taps as one [out, 36 * in] weight (rotated rows, one scale per row), so one product and one rounding.
   linear::Weight q{};
   bool quantized = false;
+  int q_taps = 0;
 };
 
 // The DiT's input side and head: latent patch embedding, the LQ projection, the recycled-latent projection, and the
