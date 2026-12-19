@@ -142,10 +142,11 @@ struct WindowSource {
   }
   __device__ const bf16* keys(int plane) const { return planes.key[plane]; }
   __device__ const bf16* values(int plane) const { return planes.value[plane]; }
-  __device__ bool visible(const TileGeometry& g, int query, int2 key) const {
+  // Query -> the key rows [x, y) and columns [z, w) its window covers.
+  __device__ int4 bounds(const TileGeometry& g, int query) const {
     const int y = min(g.y0 + query / k_tile_side, window.height - 1), x = min(g.x0 + query % k_tile_side, window.width - 1);
     const int top = top_of(y), left = left_of(x);
-    return key.x >= top && key.x < top + window.rows && key.y >= left && key.y < left + window.cols;
+    return make_int4(top, top + window.rows, left, left + window.cols);
   }
 };
 
@@ -172,7 +173,7 @@ struct DenseSource {
   }
   __device__ const bf16* keys(int) const { return key; }
   __device__ const bf16* values(int) const { return value; }
-  __device__ bool visible(const TileGeometry&, int, int2 key) const { return key.x >= 0; }
+  __device__ int4 bounds(const TileGeometry&, int) const { return make_int4(0, 0x7fffffff, 0, 0x7fffffff); }
 };
 
 // Issue the cp.async loads of chunk j's K or V rows (zero-filled padding); the K pass also records key positions.
@@ -227,6 +228,7 @@ tile_kernel(const bf16* __restrict__ q, Source src, int heads, bf16* __restrict_
   float o[16][4] = {};
   float m[2] = {k_neg_inf, k_neg_inf}, l[2] = {0.f, 0.f};
   const int q_lo = 16 * warp + gid, q_hi = q_lo + 8;
+  const int4 reach[2] = {src.bounds(g, q_lo), src.bounds(g, q_hi)};
 
   for (int j = 0; j < chunks; ++j) {
     float s[8][4] = {};
@@ -246,7 +248,8 @@ tile_kernel(const bf16* __restrict__ q, Source src, int heads, bf16* __restrict_
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
         const int2 key = positions[nt * 8 + 2 * t4 + (e & 1)];
-        const bool ok = src.visible(g, e < 2 ? q_lo : q_hi, key);
+        const int4 w = reach[e >> 1];
+        const bool ok = key.x >= w.x && key.x < w.y && key.y >= w.z && key.y < w.w;
         s[nt][e] = ok ? s[nt][e] * k_score_scale : k_neg_inf;
         top[e >> 1] = fmaxf(top[e >> 1], s[nt][e]);
       }
@@ -260,6 +263,8 @@ tile_kernel(const bf16* __restrict__ q, Source src, int heads, bf16* __restrict_
       top[h] = fmaxf(top[h], __shfl_xor_sync(0xffffffffu, top[h], 1));
       top[h] = fmaxf(top[h], __shfl_xor_sync(0xffffffffu, top[h], 2));
     }
+    cp_wait<1>();
+    __syncthreads();
     float base[2], correction[2], sum[2] = {0.f, 0.f};
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
@@ -301,7 +306,7 @@ tile_kernel(const bf16* __restrict__ q, Source src, int heads, bf16* __restrict_
     __syncthreads();
     if (j + 1 < chunks) load_chunk(src, g, j + 1, head, heads, false, sv, positions);
     cp_commit();
-    cp_wait<0>();
+    cp_wait<1>();
     __syncthreads();
   }
 
