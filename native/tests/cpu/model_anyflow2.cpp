@@ -31,6 +31,9 @@ using check::require;
 struct TensorRec { std::string name; std::vector<std::int64_t> shape; float val = 0.01f; };
 using MetaVec = std::vector<std::pair<std::string, std::string>>;
 
+#ifdef near
+#undef near
+#endif
 bool near(float a, float b) { return std::fabs(a - b) < 1e-6f; }
 template <class Fn> bool fails(Fn&& fn, std::string_view needle = "") {
   const std::string err = check::error_of(fn);

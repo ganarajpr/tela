@@ -34,6 +34,9 @@ using lora_oracle::Rng;
 using lora_oracle::StBuilder;
 namespace fs = std::filesystem;
 
+#ifdef near
+#undef near
+#endif
 bool near(double a, double b, double tol = 1e-3) { return std::fabs(a - b) <= tol; }
 
 bool fails_with(auto&& fn, std::string_view needle) {
