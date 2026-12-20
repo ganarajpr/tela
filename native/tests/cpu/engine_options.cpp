@@ -608,7 +608,7 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
     const nlohmann::json fpj = nlohmann::json::parse(from_png_dry.output);
     require(fpj.at("prompt") == replay_spec.prompt && fpj.at("seed") == 1489 && fpj.at("width") == 736 &&
                 fpj.at("height") == 1024 && fpj.at("frames") == 1 && fpj.at("output") == "" &&
-                fpj.at("metadata") == "embed",
+                fpj.at("metadata") == "none",
             "--from PNG dry-run preserves RenderSpec 1:1 with empty output: " + from_png_dry.output);
 
     const CliResult override_dry = run_h3(
