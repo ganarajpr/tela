@@ -85,12 +85,13 @@ void validate(std::span<const Segment> segments, std::span<const double> positio
 }
 
 namespace {
-// TELA_SPARK_CONTEXT=1 (experimental, default off): motion-context video tokens (Kind::cond) join the Spark sparse set instead of running
-// dense attention. A 22-frame context adds ~25.8k cond tokens to a 15 s 720p clip; dense, they cost +17.6 s of DiT per chained clip (2026-12-20).
+// Motion-context video tokens (Kind::cond) join the Spark sparse set. A 22-frame context adds ~25.8k cond tokens to a
+// 15 s 720p clip; dense they cost +17.6 s of DiT per chained clip on the 5090, sparse 47 s vs 62 s with joins as good
+// (2026-12-20). Default on; TELA_SPARK_CONTEXT=0 (or off) restores dense context attention.
 bool spark_context_enabled() {
   static const bool on = [] {
     const char* v = std::getenv("TELA_SPARK_CONTEXT");
-    return v && (std::string(v) == "1" || std::string(v) == "on");
+    return !(v && (std::string(v) == "0" || std::string(v) == "off"));
   }();
   return on;
 }
