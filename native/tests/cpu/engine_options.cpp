@@ -571,8 +571,8 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
     const fs::path empty_models = meta_dir / "models";
     fs::create_directories(empty_models);
     const CliResult def_dry = run_h3(h3_bin, {"render", "--prompt", "hi", "--models", empty_models.string(), "--dry-run"});
-    require(def_dry.code == 0 && nlohmann::json::parse(def_dry.output).at("metadata") == "embed",
-            "default --metadata is embed in dry-run: " + def_dry.output);
+    require(def_dry.code == 0 && nlohmann::json::parse(def_dry.output).at("metadata") == "none",
+            "default --metadata is none on the prod line (dry-run): " + def_dry.output);
     const CliResult none_dry =
         run_h3(h3_bin, {"render", "--prompt", "hi", "--metadata", "none", "--models", empty_models.string(), "--dry-run"});
     require(none_dry.code == 0 && nlohmann::json::parse(none_dry.output).at("metadata") == "none",
