@@ -1103,6 +1103,13 @@ void run_shots(const RenderCli& cli) {
   pre_fields.width = cli.spec.width;
   pre_fields.height = cli.spec.height;
   fs::path saved_path;
+  std::vector<float> prev_bridge_audio;
+  std::vector<std::uint8_t> stitched_rgb;
+  std::vector<float> stitched_audio;
+  int stitched_frames = 0, stitched_audio_rate = 0;
+  double stitched_fps = shot_fps;
+  const bool use_vh_bridge_opt = options_use_vh_bridge(cli.spec.options);
+  const bool use_ram_stitch_opt = options_use_ram_stitch(cli.spec.options);
 
   (void)execute_shots(
       cli.spec, cli.refs, shots, shot_fps, {}, cli.spec.video_encode, {}, nullptr, {},
