@@ -284,8 +284,14 @@ struct DwdRowsWeights {
   std::array<linear::Weight, F1AudioWeights::k_block_count> out{};
   const __nv_bfloat16* head_norm = nullptr;
   std::vector<lora::Factors> factors;
+  // folded: the adapter is folded into the block weights (video rows run branch-free, keeping the fused int8
+  // kernels); base rows carry the adapter negated as base_branch. Unfolded: video rows carry it as video_branch.
+  bool folded = false;
   std::array<std::array<std::span<const lora::Factors>, 3>, block_count> video_branch{};
+  std::array<std::array<std::span<const lora::Factors>, 3>, block_count> base_branch{};
 };
+// TELA_DWD_ROWS_FOLD=0 (or off) keeps the adapter as a video-row branch (the 0.5.26 behaviour). Default: folded.
+bool dwd_rows_fold_enabled();
 
 struct Weights {
   std::array<Block, block_count> blocks;

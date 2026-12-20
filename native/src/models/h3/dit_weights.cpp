@@ -1000,24 +1000,31 @@ void load_dwd_rows(Model& model, const detail::Load& base, const std::filesystem
     gpu::sync_setup(base.stream);
     scratch.reset();
   }
+  // Did the main load fold this adapter in (effective_loras rows_fold)? Then base rows subtract it instead.
+  dr.folded = !baked && lora::has_entries(base.stack, lora::Apply::fold, linears[std::size_t(0) * 4 + 1].key);
   dr.factors.reserve(factor_pairs);
   std::array<std::array<std::pair<std::size_t, std::size_t>, 3>, block_count> slices{};
   for (int blk = 0; blk < block_count; ++blk)
     for (int j = 0; j < 3; ++j) {
       slices[blk][j] = {dr.factors.size(), read[blk][j].size()};
-      dr.factors.insert(dr.factors.end(), read[blk][j].begin(), read[blk][j].end());
+      for (lora::Factors f : read[blk][j]) {
+        if (dr.folded) f.scale = -f.scale;  // scale carries strength * alpha/rank; the branch kernels read scale
+        dr.factors.push_back(f);
+      }
     }
   for (int blk = 0; blk < block_count; ++blk)
     for (int j = 0; j < 3; ++j) {
       const auto [begin, count] = slices[blk][j];
-      dr.video_branch[blk][j] = count == 0 ? std::span<const lora::Factors>{}
-                                           : std::span<const lora::Factors>{dr.factors.data() + begin, count};
+      const std::span<const lora::Factors> s = count == 0 ? std::span<const lora::Factors>{}
+                                                          : std::span<const lora::Factors>{dr.factors.data() + begin, count};
+      (dr.folded ? dr.base_branch : dr.video_branch)[blk][j] = s;
     }
   dr.enabled = true;
   if (probe.blocks_set || !probe.text_base || probe.head_f1)
     log("dwd_rows_probe", std::format("env override: blocks={} text={} head={}",
                                       probe.blocks_set ? std::format("{}-{}", probe.first_block, probe.last_block) : "per option",
                                       probe.text_base ? "base" : "adapter", probe.head_f1 ? "f1" : "base"));
+  if (dr.folded) log("dwd_rows", "adapter folded into the DiT weights; base rows (text/audio) subtract it as a negative branch");
   log("dwd_rows", std::format("video rows only{}: base adaln for all {} blocks, base out_proj for blocks {}..{}, {} adapter LoRA factor pairs as a video-row branch from {} ({:.1f} MiB)",
                               baked ? " (rows bake, base pieces read from the checkpoint)" : "",
                               block_count, F1AudioWeights::k_first_block, block_count - 1, factor_pairs,

@@ -887,6 +887,22 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
       scoped(mc, [&] {
         if (fuse_gate) video_mlp.add_to(mc, ada, gate, nn::MlpHooks{.tap_fc1_slot = 2});
       });
+      if (w.dwd_rows.folded) {
+        std::vector<lora::Factors> bo_store, b1_store, b2_store;
+        scoped(oc, [&] {
+          nn::Linear base_out = make_linear(sized_weight(blk.out, hidden, k_inner), format, lin_path,
+                                            with_extra_factors(bo_store, blk.branch[1], w.dwd_rows.base_branch[i][0]));
+          base_out.chunk_rows = out.qkv_chunk;
+          if (fuse_gate) base_out.add_to(oc, attn_full, gate);
+        });
+        const nn::Mlp base_mlp = make_mlp(sized_weight(blk.fc1, 2 * ffn, hidden), sized_weight(blk.fc2, hidden, ffn), format,
+                                          lin_path, with_extra_factors(b1_store, blk.branch[2], w.dwd_rows.base_branch[i][1]),
+                                          with_extra_factors(b2_store, blk.branch[3], w.dwd_rows.base_branch[i][2]),
+                                          out.swiglu_chunk, out.swiglu_quant);
+        scoped(mc, [&] {
+          if (fuse_gate) base_mlp.add_to(mc, ada, gate, nn::MlpHooks{.tap_fc1_slot = 2});
+        });
+      }
     }
     if (w.split_b46.enabled && SplitB46Weights::covers(i)) {
       const int k = i - SplitB46Weights::k_first_block;
@@ -1057,6 +1073,14 @@ const DwdRowsProbe& dwd_rows_probe() {
     return parse_dwd_rows_probe(blocks.c_str(), text.c_str(), head.c_str());
   }();
   return probe;
+}
+
+bool dwd_rows_fold_enabled() {
+  static const bool on = [] {
+    const std::string v = os::env_var("TELA_DWD_ROWS_FOLD");
+    return !(v == "0" || v == "off");
+  }();
+  return on;
 }
 
 DwdRowsProbe dwd_rows_probe_for(int first_block, int last_block) {
@@ -1351,10 +1375,12 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
       std::vector<lora::Factors> video_store;
       nn::Linear video_out = make_linear(block.out, blk_fmt, blk_path,
                                          with_extra_factors(video_store, block.branch[1], dr.video_branch[at.block][0]));
+      std::vector<lora::Factors> base_store;
       nn::Linear base_out = (in_f1_blocks && dr.out_bf16)
                                 ? make_linear(dr.out[dk], linear::Format::bf16, precision.linear, block.branch[1])
-                                : make_linear(in_f1_blocks ? dr.out[dk] : block.out, precision.weights,
-                                              precision.linear, block.branch[1]);
+                                : in_f1_blocks ? make_linear(dr.out[dk], precision.weights, precision.linear, block.branch[1])
+                                               : make_linear(block.out, precision.weights, precision.linear,
+                                                             with_extra_factors(base_store, block.branch[1], dr.base_branch[at.block][0]));
       video_out.chunk_rows = b.qkv_chunk;
       base_out.chunk_rows = b.qkv_chunk;
       for (const RowRun& run : runs) {
@@ -1386,7 +1412,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                                          sb.fc1_branch[sk], sb.fc2_branch[sk], b.swiglu_chunk, b.swiglu_quant)
                               : make_mlp(block.fc1, block.fc2, blk_fmt, blk_path, block.branch[2],
                                          block.branch[3], b.swiglu_chunk, b.swiglu_quant);
-    std::vector<lora::Factors> video_fc1_store, video_fc2_store;
+    std::vector<lora::Factors> video_fc1_store, video_fc2_store, base_fc1_store, base_fc2_store;
     nn::Mlp rows_video_mlp{}, rows_base_mlp{};
     if (rows_split) {
       rows_video_mlp = make_mlp(block.fc1, block.fc2, blk_fmt, blk_path,
@@ -1395,7 +1421,9 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                                 b.swiglu_chunk, b.swiglu_quant);
       rows_base_mlp = in_f1_blocks ? f1_base_mlp(model, at.block, b.swiglu_chunk)
                                    : make_mlp(block.fc1, block.fc2, blk_fmt, blk_path,
-                                              block.branch[2], block.branch[3], b.swiglu_chunk, b.swiglu_quant);
+                                              with_extra_factors(base_fc1_store, block.branch[2], dr.base_branch[at.block][1]),
+                                              with_extra_factors(base_fc2_store, block.branch[3], dr.base_branch[at.block][2]),
+                                              b.swiglu_chunk, b.swiglu_quant);
     }
     const nn::MlpHooks mlp_hooks{.tap_fc1_slot = 2,
                                  .post_fc1_pre_act = (ref_active && ref_blk.fc1.out_rows > 0) ? &post_ref_fc1 : nullptr,
