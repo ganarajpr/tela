@@ -2,6 +2,7 @@
 #include "core/parse.h"
 #include "engine/media.h"
 #include "models/h3/stages.h"
+#include "models/h3/dit_spectral.h"
 #include "models/h3/layout.h"
 #include "models/h3/options.h"
 #include "models/h3/pack.h"
@@ -125,16 +126,14 @@ void test_pack_layout() {
   require(r.cond_audio.front() == 0.75f && r.cond_audio[ctx_rows * model::audio_in] == -0.5f,
           "cond_audio rows: context first, then the standalone reference");
 
-  const layout::Layout coarse = layout::resize_video(r.layout, 2, 2);
-  bool kept = true;
-  for (std::size_t i = 0; i < 6; ++i) kept = kept && coarse.segments[i].kind == r.layout.segments[i].kind &&
-                                                     coarse.segments[i].end == r.layout.segments[i].end;
-  const int video_begin = r.layout.segments[6].begin;
-  for (int row = 0; row < video_begin; ++row)
-    for (int a = 0; a < 3; ++a)
-      kept = kept && coarse.positions[std::size_t(coarse.engine_row[row]) * 3 + a] ==
-                         r.layout.positions[std::size_t(r.layout.engine_row[row]) * 3 + a];
-  require(kept && coarse.segments[6].kind == Kind::video, "Spectral resize leaves cond and cond_audio untouched");
+  const layout::Layout coarse = model::coarse::resize_layout(r.layout, 2, 2);
+  bool kept = coarse.segments.size() == r.layout.segments.size();
+  for (std::size_t i = 0; kept && i < coarse.segments.size(); ++i) kept = coarse.segments[i].kind == r.layout.segments[i].kind;
+  const auto rows_of = [](const layout::Segment& s) { return s.end - s.begin; };
+  require(kept && rows_of(coarse.segments[0]) == rows_of(r.layout.segments[0]) &&
+              rows_of(coarse.segments[2]) == rows_of(r.layout.segments[2]) &&
+              coarse.segments[1].h == 1 && coarse.segments[1].w == 1 && coarse.segments[6].kind == Kind::video,
+          "Spectral resize shrinks the target-grid cond with the video and leaves cond_audio untouched");
 
   engine::PackSettings drop = settings;
   drop.keyframe_until = 0.5f;
