@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <iterator>
 #include <numeric>
 #include <stdexcept>
@@ -83,7 +84,20 @@ void validate(std::span<const Segment> segments, std::span<const double> positio
 
 }
 
+namespace {
+// TELA_SPARK_CONTEXT=1 (experimental, default off): motion-context video tokens (Kind::cond) join the Spark sparse set instead of running
+// dense attention. A 22-frame context adds ~25.8k cond tokens to a 15 s 720p clip; dense, they cost +17.6 s of DiT per chained clip (2026-12-20).
+bool spark_context_enabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("TELA_SPARK_CONTEXT");
+    return v && (std::string(v) == "1" || std::string(v) == "on");
+  }();
+  return on;
+}
+}
+
 Layout regroup(std::span<const Segment> segments, std::span<const double> positions, std::span<const std::uint8_t> tags) {
+  const bool spark_context = spark_context_enabled();
   validate(segments, positions, tags);
   Layout layout;
   layout.rows = segments.back().end;
@@ -123,7 +137,7 @@ Layout regroup(std::span<const Segment> segments, std::span<const double> positi
   bool has_cond = false;
   for (const Segment& s : layout.segments) {
     layout.plan.segments.push_back(
-        {s.begin, s.end, s.kind == Kind::video || (s.kind == Kind::ref_img && s.t > 1)});
+        {s.begin, s.end, s.kind == Kind::video || (s.kind == Kind::ref_img && s.t > 1) || (spark_context && s.kind == Kind::cond)});
     if (s.kind == Kind::cond || s.kind == Kind::cond_audio) has_cond = true;
   }
   int plan_tail = layout.reusable_begin;
