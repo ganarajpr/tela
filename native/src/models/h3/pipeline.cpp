@@ -1741,7 +1741,7 @@ void quantize_model(const engine::Options& common, const fs::path& out_path, cud
   const fs::path overlay = model::resolve_adapter_overlay(opts);
   if (opts.is_dwd_rows_video && opts.quantize_format != linear::Format::nvfp4)
     throw std::runtime_error("tela quantize --dwd-adapter-rows video is only supported with --format nvfp4");
-  const std::vector<lora::File> eff_loras = effective_loras(opts, model::has_dit_adapter_tensors(opts.dwd_adapter));
+  const std::vector<lora::File> eff_loras = effective_loras(opts, model::has_dit_adapter_tensors(opts.dwd_adapter), false);
   const Safetensors ckpt_probe(opts.checkpoint);
   model::validate_head_compat(ckpt_probe, opts.checkpoint, eff_loras, opts.dwd_adapter, overlay);
   for (const lora::File& lf : eff_loras)
@@ -1881,10 +1881,10 @@ const char* quant_label(const gpu::Precision& p) noexcept {
   return "INT8";
 }
 
-std::vector<lora::File> effective_loras(const Options& options, bool dwd_has_dit) {
+std::vector<lora::File> effective_loras(const Options& options, bool dwd_has_dit, bool rows_fold) {
   std::vector<lora::File> files = options.loras;
   const DwdLoadPlan plan = plan_dwd_load(dwd_has_dit, false, options.is_dwd_baked);
-  if (plan.fold_adapter && !options.is_dwd_rows_video && std::none_of(files.begin(), files.end(), [&](const lora::File& f) {
+  if (plan.fold_adapter && (!options.is_dwd_rows_video || (rows_fold && model::dwd_rows_fold_enabled())) && std::none_of(files.begin(), files.end(), [&](const lora::File& f) {
         return models::h3::same_file_path(f.path, options.dwd_adapter);
       }))
     files.push_back({.path = options.dwd_adapter, .strength = 1.f, .apply = lora::Apply::fold});
