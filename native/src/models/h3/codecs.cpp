@@ -16,6 +16,7 @@
 #include "models/h3/image_vae.h"
 #include "models/h3/prompt_format.h"
 #include "models/h3/video_vae.h"
+#include "models/h3/fast_video_vae.h"
 
 #include <algorithm>
 #include <atomic>
@@ -200,6 +201,12 @@ const char* vae_dec_label(vae::DecodePrecision prec) {
   return "int8";
 }
 
+bool is_fast_video_vae(const std::filesystem::path& checkpoint) {
+  std::error_code ec;
+  if (checkpoint.empty() || !std::filesystem::is_regular_file(checkpoint, ec) || ec) return false;
+  return model::fastvae::FastVideoDecoder::is_fast_checkpoint(Safetensors(checkpoint));
+}
+
 constexpr int k_audio_chunk_steps = 400;
 
 std::vector<float> encode_audio_chunks(audio_vae::HostModel& aud, const audio_vae::Wave& wave, int first_sample,
@@ -336,8 +343,9 @@ struct Codecs::Impl {
   std::unique_ptr<vae::Decoder> init_video_dec(std::unique_ptr<vae::Decoder> dec, vae::DecodePrecision prec,
                                                std::size_t budget) const {
     dec->set_vram_budget(budget);
-    log("video_vae", std::format("loaded ViT3DDecoder file={} prec={}",
-                                 paths.video_vae_decode.filename().string(), vae_dec_label(prec)));
+    if (!is_fast_video_vae(paths.video_vae_decode))
+      log("video_vae", std::format("loaded ViT3DDecoder file={} prec={}",
+                                   paths.video_vae_decode.filename().string(), vae_dec_label(prec)));
     return dec;
   }
 
@@ -1474,6 +1482,8 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
                  ? cached_need
                  : vae::ImageDecoder::scratch_bytes(impl_->paths.image_vae, h, w,
                                                     impl_->vram_budget.load(std::memory_order_acquire));
+    } else if (is_fast_video_vae(impl_->paths.video_vae_decode)) {
+      need = model::fastvae::FastVideoDecoder::scratch_bytes(impl_->paths.video_vae_decode, t, h, w);
     } else {
       need = vae::Decoder::scratch_bytes(t, h, w, impl_->paths.vae_decode_precision,
                                          impl_->vram_budget.load(std::memory_order_acquire));
@@ -1525,7 +1535,9 @@ Decoded Codecs::decode(const model::Result& result, const model::Request& reques
     vae::Decoder& dec_vid = impl_->ensure_video_dec();
     const std::string fname = impl_->paths.video_vae_decode.filename().string();
     const char* prec = vae_dec_label(impl_->paths.vae_decode_precision);
-    out.vae_label = std::format("{} (ViT3DDecoder {})", fname, prec);
+    out.vae_label = is_fast_video_vae(impl_->paths.video_vae_decode)
+                        ? std::format("{} (FastVideoDecoder)", fname)
+                        : std::format("{} (ViT3DDecoder {})", fname, prec);
     log("decode", "video_vae: " + out.vae_label);
     ensure_arena(arena, dec_vid.scratch_bytes(request.video_t, request.video_h, request.video_w));
     out.frame_count = vae::Decoder::output_frames(request.video_t);

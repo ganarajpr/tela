@@ -306,6 +306,13 @@ target_include_directories(tela_engine_util SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_engine_util PRIVATE TELA_STATIC TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 tela_apply_warnings(tela_engine_util)
 
+# Shifted-window attention kernels shared by SolH3DWDHead (dit) and FastVideoDecoder (video VAE).
+add_library(tela_h3_window_attn STATIC
+  src/models/h3/kernels/dwd_kernels.cu
+)
+target_link_libraries(tela_h3_window_attn PUBLIC tela_common)
+tela_apply_warnings(tela_h3_window_attn)
+
 add_library(tela_h3_dit STATIC
   src/models/h3/adaln_prune.cpp
   src/models/h3/controlnet.cpp
@@ -329,15 +336,17 @@ add_library(tela_h3_dit STATIC
   src/models/h3/refmod.cpp
   src/models/h3/kernels/dit_embed.cu
   src/models/h3/kernels/liteca_gate.cu
-  src/models/h3/kernels/dwd_kernels.cu
 )
-target_link_libraries(tela_h3_dit PUBLIC tela_common)
+target_link_libraries(tela_h3_dit PUBLIC tela_common tela_h3_window_attn)
 target_include_directories(tela_h3_dit SYSTEM PRIVATE third_party)
 tela_apply_warnings(tela_h3_dit)
 
 add_library(tela_h3_video_vae STATIC
   src/models/h3/video_vae.cpp
   src/models/h3/video_vae_encode.cpp
+  src/models/h3/fast_video_vae.cpp
+  src/models/h3/fast_video_vae_heads.cpp
+  src/models/h3/fast_video_vae_weights.cpp
   src/models/h3/image_vae.cpp
   src/models/h3/tae.cpp
   src/models/h3/kernels/video_vae_attn.cu
@@ -346,8 +355,9 @@ add_library(tela_h3_video_vae STATIC
   src/models/h3/kernels/video_vae_w4a4.cu
   src/models/h3/kernels/image_vae_kernels.cu
   src/models/h3/kernels/tae.cu
+  src/models/h3/kernels/fast_video_vae_kernels.cu
 )
-target_link_libraries(tela_h3_video_vae PUBLIC tela_common)
+target_link_libraries(tela_h3_video_vae PUBLIC tela_common tela_h3_window_attn)
 tela_apply_warnings(tela_h3_video_vae)
 
 add_library(tela_h3_audio_vae STATIC
@@ -797,6 +807,7 @@ if(TELA_TESTS)
   tela_add_test(cpu text_encoder_tokens tests/cpu/text_encoder_tokens.cpp tela_h3_pipeline tela_qwen3vl)
   tela_add_test(cpu text_encoder_w4a8 tests/cpu/text_encoder_w4a8.cpp tela_qwen3vl tela_engine)
   tela_add_test(cpu vae_fit tests/cpu/vae_fit.cpp tela_h3_video_vae)
+  tela_add_test(cpu fast_video_vae tests/cpu/fast_video_vae.cpp tela_h3_video_vae)
   tela_add_test(cpu vae_image tests/cpu/vae_image.cpp tela_h3_video_vae tela_cli_support)
   tela_add_test(cpu h3_preview_tae tests/cpu/h3_preview_tae.cpp tela_h3_video_vae tela_h3_pipeline tela_engine tela_cli_support)
   tela_add_test(cpu vram_pick tests/cpu/vram_pick.cpp tela_vram)
@@ -1027,6 +1038,7 @@ if(TELA_TESTS)
   tela_add_test(l1 text_encoder_w4a8_parity tests/l1/text_encoder_w4a8_parity.cpp tela_h3_pipeline tela_qwen3vl)
   tela_add_test(l1 text_encoder_weights tests/l1/text_encoder_weights.cpp tela_qwen3vl)
   tela_add_test(l1 vae_decode tests/l1/vae_decode.cpp tela_h3_video_vae)
+  tela_add_test(l1 fast_video_vae_bench tests/l1/fast_video_vae_bench.cpp tela_h3_video_vae)
   tela_add_test(l1 vae_encode tests/l1/vae_encode.cpp tela_h3_video_vae)
   tela_add_test(l1 vae_image_decode tests/l1/vae_image_decode.cpp tela_h3_video_vae tela_engine)
   tela_add_test(l1 branch_heap_lifecycle tests/l1/branch_heap_lifecycle.cu tela_h3_dit tela_engine)
