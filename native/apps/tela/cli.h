@@ -48,6 +48,7 @@ inline std::string usage_text() {
       "       dit=bf16|int8|w4a4|w4a8|nvfp4|nvfp4a8  (default: int8; w4a8 for INT4 ckpts; nvfp4 for NVFP4 ckpts)\n"
       "       attn=fp4|fp8|int8  attn-dense=f16|fp4|fp8|int8  attn-sparse=fp4|fp8|int8\n"
       "       vae-video-enc=int8|fp16  vae-video-dec=int8|int8:bf16|int4|fp16  text=auto|int8|int4|w4a8|w4a16|nvfp4|nvfp4a8|bf16  (default: auto)\n"
+      "       --video-vae-decode <file> picks the video decoder (ViT3D or CrispVAE safetensors); --video-vae stays the encoder\n"
       "dial:  repeatable --dial <name|path>[:strength[:hold]] applies steering vectors (bare names search dials/ then loras/dials/;\n"
       "       :hold orthogonalizes other dials; --dial none clears; JSON accepts \"dial\" or \"dials\" array)\n"
       "ref:   --ref <path>[:<size>|:match|:max][:w<range>] (:match, the default for image refs, fits the generated\n"
