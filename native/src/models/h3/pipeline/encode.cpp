@@ -847,9 +847,11 @@ void load_context(const model::Options& opts, RenderState& s) {
     // The clip on disk carries the output tone fold; undo it so the fold does not compound over the chain.
     const model::DwdRgbFold& fold = opts.dwd_rgb_fold;
     std::vector<std::uint8_t>& px = s.context_clip.frames;
+    // Undoing the whole saturation cut gains about 4 % colour per join; 70 % of it keeps a seven-clip chain level.
+    const float inv_sat = std::pow(fold.sat, -0.7f);
     for (std::size_t i = std::size_t(s.context_clip.count - frames) * frame_bytes; i + 2 < px.size(); i += 3) {
       float r = px[i] / 255.f - fold.lift, g = px[i + 1] / 255.f - fold.lift, b = px[i + 2] / 255.f - fold.lift;
-      model::fold_rgb(r, g, b, 1.f / fold.contrast, 0.f, 1.f / fold.sat);
+      model::fold_rgb(r, g, b, 1.f / fold.contrast, 0.f, inv_sat);
       px[i] = std::uint8_t(std::clamp(r, 0.f, 1.f) * 255.f + 0.5f);
       px[i + 1] = std::uint8_t(std::clamp(g, 0.f, 1.f) * 255.f + 0.5f);
       px[i + 2] = std::uint8_t(std::clamp(b, 0.f, 1.f) * 255.f + 0.5f);
