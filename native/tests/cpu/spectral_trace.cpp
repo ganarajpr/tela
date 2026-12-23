@@ -552,7 +552,7 @@ void test_dct_shrink_invariants() {
 }
 
 tela::layout::Layout build_test_layout(bool include_cond, bool include_sheet, bool include_guide,
-                                       bool sparse_guide, int video_t, int lat_h, int lat_w) {
+                                       bool sparse_guide, int video_t, int lat_h, int lat_w, int cond_t = 1) {
   using tela::layout::Kind;
   using tela::layout::Segment;
   const int ph = lat_h / model::patch, pw = lat_w / model::patch;
@@ -578,7 +578,7 @@ tela::layout::Layout build_test_layout(bool include_cond, bool include_sheet, bo
     cursor += n;
   };
   push_text(8);
-  if (include_cond) push_grid(Kind::cond, 1, 100.0, false);
+  if (include_cond) push_grid(Kind::cond, cond_t, 100.0, false);
   if (include_sheet) push_grid(Kind::ref_img, 1, 10.0, false);
   if (include_guide) push_grid(Kind::ref_img, video_t, 20.0, sparse_guide);
   segments.push_back({cursor, cursor + 4, Kind::audio, 0, 0, 0, false});
@@ -678,6 +678,29 @@ void test_spectral_speed_refs() {
                 "mismatch", "mismatched cond_video size is rejected");
 }
 
+void test_spectral_chain_context() {
+  using tela::layout::Kind;
+  // text, 7 context frames, one sheet, audio, video: only the context shrinks when refs stay full-size.
+  const auto lay = build_test_layout(true, true, false, false, 4, 46, 80, 7);
+  const double scale = ref_scale_for_stage(30, 52, 46, 80);
+  const auto out = resize_layout(lay, 30, 52, false, scale, true);
+  int rows = 0;
+  for (std::size_t i = 0; i < out.segments.size(); ++i) {
+    const auto& s = out.segments[i];
+    if (s.kind == Kind::cond) check::require(s.t == 7 && s.h == 15 && s.w == 26, "context takes the coarse video's patch grid");
+    if (s.kind == Kind::ref_img) check::require(s.h == 23 && s.w == 40, "a sheet stays full-size when only the context shrinks");
+    if (s.kind == Kind::cond || s.kind == Kind::ref_img) rows += s.end - s.begin;
+  }
+  const std::vector<float> cond(std::size_t(8 * 23 * 40) * model::video_in, 1.5f);
+  const std::vector<float> small = shrink_cond_video(lay, cond, scale, false, true);
+  check::require(small.size() == std::size_t(rows) * model::video_in, "context rows match the resized layout");
+  for (float v : small) require_near(v, 1.5, 1e-5, "a flat context keeps its level");
+
+  const auto keyframe = build_test_layout(true, false, false, false, 4, 46, 80);
+  const auto kept = resize_layout(keyframe, 30, 52, false, scale, true);
+  check::require(kept.segments[1].h == 23 && kept.segments[1].w == 40, "a single first frame is never shrunk");
+}
+
 void test_spark_cold_workspace_layout() {
   using namespace tela::attn;
   const std::tuple<int, int, int> shapes[] = {
@@ -737,6 +760,7 @@ int main() {
     test_fixed_plan();
     test_dct_shrink_invariants();
     test_spectral_speed_refs();
+    test_spectral_chain_context();
     test_spark_cold_workspace_layout();
   });
 }

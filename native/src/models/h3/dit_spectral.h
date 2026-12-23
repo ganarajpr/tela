@@ -46,8 +46,12 @@ std::pair<int, int> ref_stage_size(int full_h, int full_w, double scale) noexcep
 std::vector<float> dct_shrink_matrix(int out_dim, int in_dim);
 void shrink_planes_dct(const float* src, float* dst, int slices, int in_h, int in_w, int out_h, int out_w);
 layout::Layout resize_layout(const layout::Layout& full, int new_h_lat, int new_w_lat, bool shrink_refs,
-                             double ref_scale);
-std::vector<float> shrink_cond_video(const layout::Layout& full, std::span<const float> cond_video, double ref_scale);
+                             double ref_scale, bool shrink_context = false);
+std::vector<float> shrink_cond_video(const layout::Layout& full, std::span<const float> cond_video, double ref_scale,
+                                     bool shrink_refs = true, bool shrink_context = false);
+// v5 chain: at a coarse step the carried-over frames must be the size of the video, else the new frames come out zoomed in (a 1-5 % jump
+// where the overlap ends, measured 2026-12-23). TELA_SPECTRAL_SHRINK_CONTEXT=0 turns it off.
+bool should_shrink_context(const Request& request);
 
 struct Branch {
   const Request* request = nullptr;
@@ -90,6 +94,7 @@ class Trace {
     float video_sigma = 0.f;
     std::vector<float> video_sigmas;
     bool shrink_refs = false;
+    bool shrink_context = false;
     bool refs_shrunk = false;
     std::vector<float> coarse_cond_video;
   };

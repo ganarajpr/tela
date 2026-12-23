@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <format>
 #include <numbers>
 #include <stdexcept>
@@ -222,6 +223,20 @@ plan::Settings stage_attention(const Request& request, const plan::Settings& pla
   return out;
 }
 
+namespace {
+bool is_motion_context(const layout::Segment& s) noexcept { return s.kind == layout::Kind::cond && s.t > 1; }
+bool shrinks(const layout::Segment& s, bool refs, bool context) noexcept {
+  return (refs && s.kind == layout::Kind::ref_img && !s.is_sparse) || (context && is_motion_context(s));
+}
+}
+
+bool should_shrink_context(const Request& request) {
+  if (request.chain_bridge == ChainBridgeMode::off) return false;
+  const char* v = std::getenv("TELA_SPECTRAL_SHRINK_CONTEXT");
+  if (v != nullptr && v[0] == '0') return false;
+  return std::any_of(request.layout.segments.begin(), request.layout.segments.end(), is_motion_context);
+}
+
 bool should_shrink_refs(const layout::Layout& full) noexcept {
   int dense_ref_rows = 0;
   for (const layout::Segment& s : full.segments) {
@@ -282,8 +297,8 @@ void shrink_planes_dct(const float* src, float* dst, int slices, int in_h, int i
 }
 
 layout::Layout resize_layout(const layout::Layout& full, int new_h_lat, int new_w_lat, bool shrink_refs,
-                             double ref_scale) {
-  if (!shrink_refs || ref_scale >= 1.0) return layout::resize_video(full, new_h_lat, new_w_lat);
+                             double ref_scale, bool shrink_context) {
+  if ((!shrink_refs && !shrink_context) || ref_scale >= 1.0) return layout::resize_video(full, new_h_lat, new_w_lat);
   if (new_h_lat <= 0 || new_w_lat <= 0 || new_h_lat % patch || new_w_lat % patch)
     throw std::runtime_error("layout: a resized video latent of " + std::to_string(new_h_lat) + "x" +
                              std::to_string(new_w_lat) + " does not split into 2x2 patches");
@@ -317,7 +332,7 @@ layout::Layout resize_layout(const layout::Layout& full, int new_h_lat, int new_
       append_grid(s, new_h_lat, new_w_lat);
       continue;
     }
-    if (s.kind == layout::Kind::ref_img && !s.is_sparse) {
+    if (shrinks(s, shrink_refs, shrink_context)) {
       const int src_h_lat = s.h * patch, src_w_lat = s.w * patch;
       const auto [dst_h_lat, dst_w_lat] = ref_stage_size(src_h_lat, src_w_lat, ref_scale);
       if (dst_h_lat < src_h_lat || dst_w_lat < src_w_lat) {
@@ -334,7 +349,8 @@ layout::Layout resize_layout(const layout::Layout& full, int new_h_lat, int new_
   return layout::regroup(segments, positions, full.tags);
 }
 
-std::vector<float> shrink_cond_video(const layout::Layout& full, std::span<const float> cond_video, double ref_scale) {
+std::vector<float> shrink_cond_video(const layout::Layout& full, std::span<const float> cond_video, double ref_scale,
+                                     bool shrink_refs, bool shrink_context) {
   std::size_t expected_rows = 0;
   for (const layout::Segment& s : full.segments)
     if (s.kind == layout::Kind::cond || s.kind == layout::Kind::ref_img) expected_rows += std::size_t(s.end - s.begin);
@@ -351,7 +367,7 @@ std::vector<float> shrink_cond_video(const layout::Layout& full, std::span<const
     const std::size_t n = std::size_t(s.end - s.begin);
     const float* seg_src = cond_video.data() + src_row * video_in;
     src_row += n;
-    if (s.kind == layout::Kind::ref_img && !s.is_sparse) {
+    if (shrinks(s, shrink_refs, shrink_context)) {
       const int src_h_lat = s.h * patch, src_w_lat = s.w * patch;
       const auto [dst_h_lat, dst_w_lat] = ref_stage_size(src_h_lat, src_w_lat, ref_scale);
       if (dst_h_lat < src_h_lat || dst_w_lat < src_w_lat) {
@@ -374,6 +390,7 @@ Trace::Trace(Model& model, const Request& request, const plan::Settings& attenti
   run.video_sigma = request.sigmas.front();
   run.video_sigmas = request.sigmas;
   run.shrink_refs = request.spectral.shrink_refs && should_shrink_refs(request.layout);
+  run.shrink_context = should_shrink_context(request);
   std::tie(run.h, run.w) = initial_size(run.schedule);
   if (run.h == run.schedule.full_h && run.w == run.schedule.full_w) return;
 
@@ -387,20 +404,20 @@ Trace::Trace(Model& model, const Request& request, const plan::Settings& attenti
 
 void Trace::bind_size(cudaStream_t stream) {
   const bool at_full = run_->h == run_->schedule.full_h && run_->w == run_->schedule.full_w;
-  const bool shrink_now = run_->shrink_refs && !at_full;
+  const bool shrink_now = (run_->shrink_refs || run_->shrink_context) && !at_full;
   const double ref_scale =
       shrink_now ? ref_scale_for_stage(run_->h, run_->w, run_->schedule.full_h, run_->schedule.full_w) : 1.0;
   for (Lane& lane : lanes_) {
-    lane.layout = shrink_now ? resize_layout(*lane.branch.full, run_->h, run_->w, true, ref_scale)
+    lane.layout = shrink_now ? resize_layout(*lane.branch.full, run_->h, run_->w, run_->shrink_refs, ref_scale, run_->shrink_context)
                              : layout::resize_video(*lane.branch.full, run_->h, run_->w);
     detail::rebind_layout(*model_, attention_, lane.layout, lane.branch.rope, *lane.branch.resources,
                           lane.branch.plan_state, stream);
   }
   if (shrink_now) {
-    run_->coarse_cond_video = shrink_cond_video(request_->layout, request_->cond_video, ref_scale);
+    run_->coarse_cond_video = shrink_cond_video(request_->layout, request_->cond_video, ref_scale, run_->shrink_refs, run_->shrink_context);
     detail::upload(model_->buffers.cond_video, run_->coarse_cond_video, stream);
     run_->refs_shrunk = true;
-    log("spectral", std::format("speed ref_scale={:.3f} cond_rows={}->{}", ref_scale,
+    log("spectral", std::format("shrink refs={} context={} scale={:.3f} cond_rows={}->{}", run_->shrink_refs, run_->shrink_context, ref_scale,
                                 request_->cond_video.size() / video_in, run_->coarse_cond_video.size() / video_in));
   } else if (run_->refs_shrunk) {
     detail::upload(model_->buffers.cond_video, request_->cond_video, stream);
