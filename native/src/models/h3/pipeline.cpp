@@ -593,12 +593,21 @@ void write_chain_tail_file(const fs::path& file, const model::ChainTail& ct, con
   if (ct.empty()) return;
   if (file.has_parent_path()) fs::create_directories(file.parent_path());
   std::vector<std::pair<std::string, TensorView>> tensors;
+  std::vector<float> step_hw;
   if (!ct.x_steps.empty() && ct.steps > 0 && ct.tail_t > 0) {
     tensors.push_back({"x_steps",
                        {.dtype = Dtype::f32,
                         .shape = {ct.steps, model::latent_channels, ct.tail_t, ct.h, ct.w},
                         .data = reinterpret_cast<const std::byte*>(ct.x_steps.data()),
                         .bytes = ct.x_steps.size() * sizeof(float)}});
+    if (ct.x_step_hw.size() == std::size_t(ct.steps)) {
+      for (const auto& hw : ct.x_step_hw) step_hw.push_back(float(hw[0])), step_hw.push_back(float(hw[1]));
+      tensors.push_back({"x_step_hw",
+                         {.dtype = Dtype::f32,
+                          .shape = {ct.steps, 2},
+                          .data = reinterpret_cast<const std::byte*>(step_hw.data()),
+                          .bytes = step_hw.size() * sizeof(float)}});
+    }
   }
   if (!ct.x0_prev.empty() && ct.tail_t > 0) {
     tensors.push_back({"x0_prev",
@@ -696,6 +705,18 @@ model::ChainTail read_chain_tail_file(const fs::path& file) {
     ct.w = int(tv.shape[4]);
     ct.x_steps.resize(tv.bytes / sizeof(float));
     std::memcpy(ct.x_steps.data(), tv.data, tv.bytes);
+    if (st.has("x_step_hw")) {
+      const TensorView& hv = st.at("x_step_hw");
+      if (hv.dtype != Dtype::f32 || hv.shape.size() != 2 || hv.shape[0] != ct.steps || hv.shape[1] != 2 || ct.steps > 32)
+        throw engine::ValidationError("chain-tail: invalid x_step_hw tensor in " + file.string(), "chain-tail");
+      std::vector<float> hw(std::size_t(ct.steps) * 2);
+      std::memcpy(hw.data(), hv.data, hv.bytes);
+      for (int s = 0; s < ct.steps; ++s) {
+        const int sh = int(hw[std::size_t(s) * 2]), sw = int(hw[std::size_t(s) * 2 + 1]);
+        ct.x_step_hw.push_back({sh, sw});
+        if (sh == ct.h && sw == ct.w) ct.x_step_mask |= (std::uint32_t(1) << s);
+      }
+    }
   }
   if (st.has("x0_prev")) {
     const TensorView& tv = st.at("x0_prev");

@@ -75,6 +75,9 @@ struct ChainTail {
   int h = 0, w = 0;
   std::uint32_t x_step_mask = 0;
   std::vector<float> x_steps;   // [steps, latent_channels, tail_t, h, w]
+  // Latent {h, w} each step's x was captured at; {0, 0} = not captured. A Spectral Tracing coarse step is packed at the front of its
+  // x_steps slot as [latent_channels, tail_t, step_h, step_w] and stays out of x_step_mask (that mask means full-size steps). Empty in old files.
+  std::vector<std::array<int, 2>> x_step_hw;
   std::vector<float> x0_prev;   // [latent_channels, tail_t, h, w] (step steps-2 denoised)
   std::vector<float> x0_final;  // [latent_channels, tail_t, h, w] (step steps-1 denoised)
   int vh_t = 0;

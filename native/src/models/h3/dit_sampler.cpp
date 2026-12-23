@@ -1728,6 +1728,7 @@ struct ChainTrajState {
   int inject_steps = 0;
   int inject_t = 0;
   std::uint32_t inject_step_mask = 0;
+  std::vector<std::array<int, 2>> inject_coarse_hw;  // per step, {0, 0} = no coarse replay
 
   Arena cap_arena;
   float* cap_x_dev = nullptr;
@@ -1736,6 +1737,7 @@ struct ChainTrajState {
   int cap_t = 0;
   bool x0_captured = false;
   std::uint32_t x_captured_mask = 0;
+  std::vector<std::array<int, 2>> x_captured_hw;
 
   void init(const Request& request, cudaStream_t stream) {
     const int steps = int(request.sigmas.size()) - 1;
@@ -1763,9 +1765,26 @@ struct ChainTrajState {
             prev.x_step_mask != 0
                 ? prev.x_step_mask
                 : ((prev.steps == 32) ? ~std::uint32_t(0) : ((std::uint32_t(1) << prev.steps) - 1u));
+        inject_coarse_hw.assign(std::size_t(steps), {0, 0});
+        if (prev.x_step_hw.size() == std::size_t(steps)) {
+          for (int s = 0; s < steps; ++s) {
+            const auto [sh, sw] = prev.x_step_hw[std::size_t(s)];
+            const bool full = sh == prev.h && sw == prev.w;
+            if (sh > 0 && sw > 0 && !full && sh <= prev.h && sw <= prev.w) inject_coarse_hw[std::size_t(s)] = {sh, sw};
+          }
+        }
         const std::size_t slice_floats = std::size_t(steps) * latent_channels * inj_t * plane;
         std::vector<float> host_inj(slice_floats);
         for (int s = 0; s < steps; ++s) {
+          if (const auto [sh, sw] = inject_coarse_hw[std::size_t(s)]; sh > 0) {
+            const std::size_t cp = std::size_t(sh) * sw;
+            const float* src0 = prev.x_steps.data() + std::size_t(s) * latent_channels * prev.tail_t * plane;
+            float* dst0 = host_inj.data() + std::size_t(s) * latent_channels * inj_t * plane;
+            for (int c = 0; c < latent_channels; ++c)
+              std::memcpy(dst0 + std::size_t(c) * inj_t * cp, src0 + (std::size_t(c) * prev.tail_t + (prev.tail_t - raw_ctx_t)) * cp,
+                          std::size_t(inj_t) * cp * sizeof(float));
+            continue;
+          }
           for (int c = 0; c < latent_channels; ++c) {
             // Take frames [prev.tail_t - raw_ctx_t .. prev.tail_t - raw_ctx_t + inj_t) to align with Kind::cond[0..inj_t)!
             const float* src = prev.x_steps.data() +
@@ -1795,28 +1814,37 @@ struct ChainTrajState {
       cap_arena.resize(total_bytes);
       cap_x_dev = reinterpret_cast<float*>(cap_arena.at(0));
       cap_x0_dev = cap_x_dev + std::size_t(steps) * step_floats;
+      x_captured_hw.assign(std::size_t(steps), {0, 0});
     }
   }
 
   void before_step(const Request& request, int step, int cur_h, int cur_w, float* x_dev, cudaStream_t stream) {
-    if (cur_h != request.video_h || cur_w != request.video_w) return;
-    const std::size_t plane = std::size_t(request.video_h) * request.video_w;
-    if (inject_dev != nullptr && step >= 0 && step < inject_steps &&
-        ((inject_step_mask & (std::uint32_t(1) << step)) != 0)) {
+    // A Spectral Tracing step below full size keeps x packed at cur_h x cur_w: same copies, smaller plane.
+    const bool full = cur_h == request.video_h && cur_w == request.video_w;
+    const std::size_t full_plane = std::size_t(request.video_h) * request.video_w;
+    const std::size_t plane = std::size_t(cur_h) * cur_w;
+    const bool has_step = inject_dev != nullptr && step >= 0 && step < inject_steps;
+    const bool replay = has_step && (full ? (inject_step_mask & (std::uint32_t(1) << step)) != 0
+                                          : inject_coarse_hw[std::size_t(step)] == std::array<int, 2>{cur_h, cur_w});
+    if (has_step && !full)
+      log("chain_bridge", std::format("traj_replay step={} coarse {}x{} {}", step, cur_w * 16, cur_h * 16,
+                                      replay ? "replayed" : "skipped (the previous clip has no tail at this size)"));
+    if (replay) {
       const std::size_t src_pitch = std::size_t(inject_t) * plane * sizeof(float);
       const std::size_t dst_pitch = std::size_t(request.video_t) * plane * sizeof(float);
-      const float* src = inject_dev + std::size_t(step) * latent_channels * inject_t * plane;
+      const float* src = inject_dev + std::size_t(step) * latent_channels * inject_t * full_plane;
       CUDA_CHECK(cudaMemcpy2DAsync(x_dev, dst_pitch, src, src_pitch, src_pitch, latent_channels,
                                    cudaMemcpyDeviceToDevice, stream));
     }
     if (cap_x_dev != nullptr && step >= 0 && step < cap_steps) {
       const std::size_t dst_pitch = std::size_t(cap_t) * plane * sizeof(float);
       const std::size_t src_pitch = std::size_t(request.video_t) * plane * sizeof(float);
-      float* dst = cap_x_dev + std::size_t(step) * latent_channels * cap_t * plane;
+      float* dst = cap_x_dev + std::size_t(step) * latent_channels * cap_t * full_plane;
       const float* src = x_dev + std::size_t(request.video_t - cap_t) * plane;
       CUDA_CHECK(cudaMemcpy2DAsync(dst, dst_pitch, src, src_pitch, dst_pitch, latent_channels,
                                    cudaMemcpyDeviceToDevice, stream));
-      x_captured_mask |= (std::uint32_t(1) << step);
+      if (full) x_captured_mask |= (std::uint32_t(1) << step);
+      x_captured_hw[std::size_t(step)] = {cur_h, cur_w};
     }
   }
 
@@ -1840,6 +1868,7 @@ struct ChainTrajState {
     out.h = request.video_h;
     out.w = request.video_w;
     out.x_step_mask = x_captured_mask;
+    out.x_step_hw = x_captured_hw;
     out.x_steps.resize(std::size_t(cap_steps) * step_floats);
     CUDA_CHECK(cudaMemcpyAsync(out.x_steps.data(), cap_x_dev, out.x_steps.size() * sizeof(float),
                                cudaMemcpyDeviceToHost, stream));
