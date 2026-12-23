@@ -633,21 +633,8 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
       options.chain_anchor_mode = ChainAnchorMode::full;
       options.chain_anchor_mean = 1.f;
       options.chain_anchor_std = s;
-    } else if (low == "contrast" || low.starts_with("contrast:")) {
-      // Shot-0 contrast (per-channel std) only: the full anchor without its colour (mean) pull.
-      const float s = low == "contrast" ? 0.90f : number<float>(key, value, std::string_view(low).substr(9));
-      if (!(s >= 0.f && s <= 1.f)) fail(key, value, "contrast strength must be in [0, 1]");
-      options.chain_anchor_mode = ChainAnchorMode::full;
-      options.chain_anchor_mean = 0.f;
-      options.chain_anchor_std = s;
-    } else if (low == "level" || low.starts_with("level:")) {
-      const float s = low == "level" ? 1.f : number<float>(key, value, std::string_view(low).substr(6));
-      if (!(s >= 0.f && s <= 1.f)) fail(key, value, "level strength must be in [0, 1]");
-      options.chain_anchor_mode = ChainAnchorMode::level;
-      options.chain_anchor_mean = 0.f;
-      options.chain_anchor_std = s;
     } else {
-      fail(key, value, "wanted off, join[:<0..1>], hf[:<0..1>], mean, full[:<0..1>], contrast[:<0..1>], or level[:<0..1>]");
+      fail(key, value, "wanted off, join[:<0..1>], hf[:<0..1>], mean, or full[:<0..1>]");
     }
   } else if (key == "chain-id-ref") {
     const std::string low = ascii_lower(trim(value));

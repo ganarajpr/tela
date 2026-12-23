@@ -59,7 +59,7 @@ namespace hessian { class Capture; struct LayerSpec; }
 
 enum class ChainBridgeMode : std::uint8_t { off, traj, vh, full };
 enum class ChainCondMode : std::uint8_t { x0_prev, x0_final, vae, blend, mix };
-enum class ChainAnchorMode : std::uint8_t { off, mean, full, hf, join, level };
+enum class ChainAnchorMode : std::uint8_t { off, mean, full, hf, join };
 
 struct ChainAnchor {
   int steps = 0;

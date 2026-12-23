@@ -13,7 +13,6 @@
 #include "models/h3/prompt_format.h"
 #include "models/h3/refmod.h"
 
-#include <cstdlib>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -802,23 +801,6 @@ void load_context_x0(const model::Options& opts, RenderState& s) {
   load_context_audio(opts, s, frames);
 }
 
-// Scales what a 5x5 box blur removes from each latent plane.
-void soften_latent(std::vector<float>& lat, int h, int w, float keep) {
-  const std::size_t plane = std::size_t(h) * w;
-  std::vector<float> src(plane);
-  for (std::size_t at = 0; at + plane <= lat.size(); at += plane) {
-    std::copy_n(lat.begin() + std::ptrdiff_t(at), plane, src.begin());
-    for (int y = 0; y < h; ++y)
-      for (int x = 0; x < w; ++x) {
-        float low = 0.f;
-        for (int dy = -2; dy <= 2; ++dy)
-          for (int dx = -2; dx <= 2; ++dx) low += src[std::size_t(std::clamp(y + dy, 0, h - 1)) * w + std::clamp(x + dx, 0, w - 1)];
-        low /= 25.f;
-        lat[at + std::size_t(y) * w + x] = low + keep * (src[std::size_t(y) * w + x] - low);
-      }
-  }
-}
-
 void load_context(const model::Options& opts, RenderState& s) {
   if (!opts.context_x0.empty()) {
     load_context_x0(opts, s);
@@ -839,7 +821,6 @@ void load_context(const model::Options& opts, RenderState& s) {
     if (!src_lat.empty() && prev.tail_t >= need_t && prev.h > 0 && prev.w > 0) {
       s.keyframes.context_video_latent =
           engine::latent_tail(src_lat, model::latent_channels, prev.tail_t, prev.h, prev.w, need_t);
-      if (const char* v = std::getenv("TELA_CHAIN_COND_HF"); v != nullptr) soften_latent(s.keyframes.context_video_latent, prev.h, prev.w, float(std::atof(v)));
       tela_video& cv = s.keyframes.context_video;
       cv.frames = frames, cv.width = prev.w * k_latent_pixels, cv.height = prev.h * k_latent_pixels;
       cv.fps = 24.f;
