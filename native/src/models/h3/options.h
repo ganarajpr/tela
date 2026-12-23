@@ -109,6 +109,7 @@ struct Options : engine::Options {
   ChainBridgeMode chain_bridge = ChainBridgeMode::off;
   ChainCondMode chain_cond = ChainCondMode::x0_prev;
   float chain_cond_blend = 0.30f;
+  float chain_cond_mix = 0.5f;
   ChainAnchorMode chain_anchor_mode = ChainAnchorMode::join;
   float chain_anchor_mean = 0.0f;
   float chain_anchor_std = 0.85f;

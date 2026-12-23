@@ -585,8 +585,13 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
       if (!(b >= 0.f && b <= 1.f)) fail(key, value, "blend weight must be in [0, 1]");
       options.chain_cond = ChainCondMode::blend;
       options.chain_cond_blend = b;
+    } else if (low == "mix" || low.starts_with("mix:")) {
+      const float m = low == "mix" ? 0.5f : number<float>(key, value, std::string_view(low).substr(4));
+      if (!(m >= 0.f && m <= 1.f)) fail(key, value, "mix weight must be in [0, 1]");
+      options.chain_cond = ChainCondMode::mix;
+      options.chain_cond_mix = m;
     } else {
-      fail(key, value, "wanted x0_prev, x0_final, vae, or blend[:<0..1>]");
+      fail(key, value, "wanted x0_prev, x0_final, vae, blend[:<0..1>], or mix[:<0..1>]");
     }
   } else if (key == "chain-anchor") {
     const std::string low = ascii_lower(trim(value));
@@ -628,8 +633,21 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
       options.chain_anchor_mode = ChainAnchorMode::full;
       options.chain_anchor_mean = 1.f;
       options.chain_anchor_std = s;
+    } else if (low == "contrast" || low.starts_with("contrast:")) {
+      // Shot-0 contrast (per-channel std) only: the full anchor without its colour (mean) pull.
+      const float s = low == "contrast" ? 0.90f : number<float>(key, value, std::string_view(low).substr(9));
+      if (!(s >= 0.f && s <= 1.f)) fail(key, value, "contrast strength must be in [0, 1]");
+      options.chain_anchor_mode = ChainAnchorMode::full;
+      options.chain_anchor_mean = 0.f;
+      options.chain_anchor_std = s;
+    } else if (low == "level" || low.starts_with("level:")) {
+      const float s = low == "level" ? 1.f : number<float>(key, value, std::string_view(low).substr(6));
+      if (!(s >= 0.f && s <= 1.f)) fail(key, value, "level strength must be in [0, 1]");
+      options.chain_anchor_mode = ChainAnchorMode::level;
+      options.chain_anchor_mean = 0.f;
+      options.chain_anchor_std = s;
     } else {
-      fail(key, value, "wanted off, join[:<0..1>], hf[:<0..1>], mean, or full[:<0..1>]");
+      fail(key, value, "wanted off, join[:<0..1>], hf[:<0..1>], mean, full[:<0..1>], contrast[:<0..1>], or level[:<0..1>]");
     }
   } else if (key == "chain-id-ref") {
     const std::string low = ascii_lower(trim(value));

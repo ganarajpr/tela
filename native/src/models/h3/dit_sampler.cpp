@@ -1580,6 +1580,50 @@ void apply_chain_anchor(const Request& request, float* denoised, int h, int w, i
     return;
   }
 
+  if (do_apply && request.chain_anchor_mode == ChainAnchorMode::level) {
+    // The frames right after the overlap show the same scene as the overlap, so their contrast ratio is this clip's own
+    // amplification. Dividing it out at every full-size step but the last stops it compounding over a chain.
+    const int ctx = std::clamp(request.chain_ctx_t, 0, std::max(0, t - 1));
+    const double ws = std::clamp(double(request.chain_anchor_std_strength), 0.0, 1.0);
+    constexpr int k_head_window = 10, k_ramp_len = 5;
+    const int head_end = std::min(t, ctx + k_head_window);
+    if (ctx < P || head_end - ctx < P) return;
+    const auto stats = [&](int c, int p, int from, int to) {
+      double sum = 0.0, sq = 0.0;
+      std::size_t cnt = 0;
+      for (int f = from; f < to; ++f) {
+        if (f % P != p) continue;
+        const float* ptr = host.data() + (std::size_t(c) * t + f) * plane;
+        for (std::size_t i = 0; i < plane; ++i) sum += ptr[i], sq += double(ptr[i]) * ptr[i];
+        cnt += plane;
+      }
+      const double mu = sum / double(cnt);
+      return std::pair(mu, std::sqrt(std::max(0.0, sq / double(cnt) - mu * mu)));
+    };
+    double max_dscale = 0.0, mean_scale = 0.0;
+    for (int c = 0; c < latent_channels; ++c) {
+      for (int p = 0; p < P; ++p) {
+        const double sd_ctx = stats(c, p, 0, ctx).second, sd_head = stats(c, p, ctx, head_end).second;
+        const double ratio = (sd_ctx > 1e-4 && sd_head > 1e-4) ? std::clamp(sd_ctx / sd_head, 0.80, 1.25) : 1.0;
+        const double scale = (1.0 - ws) + ws * ratio;
+        max_dscale = std::max(max_dscale, std::abs(scale - 1.0));
+        mean_scale += scale / double(latent_channels * P);
+        for (int f = ctx; f < t; ++f) {
+          if (f % P != p) continue;
+          float* ptr = host.data() + (std::size_t(c) * t + f) * plane;
+          double sum = 0.0;
+          for (std::size_t i = 0; i < plane; ++i) sum += ptr[i];
+          const double mu = sum / double(plane), rf = std::min(1.0, double(f - ctx + 1) / k_ramp_len), sc = 1.0 + rf * (scale - 1.0);
+          for (std::size_t i = 0; i < plane; ++i) ptr[i] = float(mu + sc * (double(ptr[i]) - mu));
+        }
+      }
+    }
+    gpu::upload_blocking(denoised, host.data(), total * sizeof(float));
+    log("chain_anchor", std::format("mode=level step={} skip_t={} ws={:.2f} mean_scale={:.4f} max_dscale={:.4f}", step, ctx, ws,
+                                    mean_scale, max_dscale));
+    return;
+  }
+
   if (do_apply && request.chain_anchor_mode == ChainAnchorMode::hf) {
     const int apply_from = std::clamp(request.chain_ctx_t, 0, std::max(0, t - 1));
     const double ws = std::clamp(double(request.chain_anchor_std_strength), 0.0, 1.0);
@@ -1680,6 +1724,24 @@ void apply_chain_anchor(const Request& request, float* denoised, int h, int w, i
     log("chain_anchor", std::format("step={} skip_t={} wm={:.2f} ws={:.2f} max_dmu={:.4f} max_dscale={:.4f}",
                                     step, apply_from, wm, ws, max_dmu, max_dscale));
   }
+}
+
+// Probe: scales the fine detail (what a 5x5 box removes) of the new frames of a chained clip at the last-but-one step.
+void scale_new_detail(const Request& request, float* denoised, int h, int w, int step, int steps, cudaStream_t stream) {
+  static const float keep = [] { const char* v = std::getenv("TELA_CHAIN_NEW_HF"); return v ? float(std::atof(v)) : 1.f; }();
+  if (keep == 1.f || request.chain_ctx_t <= 0 || step != steps - 2 || h != request.video_h || w != request.video_w) return;
+  const int t = request.video_t;
+  const std::size_t plane = std::size_t(h) * w, total = std::size_t(latent_channels) * t * plane;
+  std::vector<float> host(total), tmp, low, hf;
+  gpu::download_blocking(host.data(), denoised, total * sizeof(float), stream);
+  for (int c = 0; c < latent_channels; ++c)
+    for (int f = request.chain_ctx_t; f < t; ++f) {
+      float* ptr = host.data() + (std::size_t(c) * t + f) * plane;
+      const float g = 1.f + std::min(1.f, float(f - request.chain_ctx_t + 1) / 5.f) * (keep - 1.f);
+      split_low_hf_5x5(ptr, h, w, tmp, low, hf);
+      for (std::size_t i = 0; i < plane; ++i) ptr[i] = low[i] + g * hf[i];
+    }
+  gpu::upload_blocking(denoised, host.data(), total * sizeof(float));
 }
 
 constexpr int k_x0_tail_max_t = 17;
@@ -1823,7 +1885,8 @@ struct ChainTrajState {
     const bool full = cur_h == request.video_h && cur_w == request.video_w;
     const std::size_t full_plane = std::size_t(request.video_h) * request.video_w;
     const std::size_t plane = std::size_t(cur_h) * cur_w;
-    const bool has_step = inject_dev != nullptr && step >= 0 && step < inject_steps;
+    static const std::uint32_t replay_steps = [] { const char* v = std::getenv("TELA_CHAIN_REPLAY_STEPS"); return v ? std::uint32_t(std::atoi(v)) : ~0u; }();
+    const bool has_step = inject_dev != nullptr && step >= 0 && step < inject_steps && (replay_steps >> step & 1u) != 0;
     const bool replay = has_step && (full ? (inject_step_mask & (std::uint32_t(1) << step)) != 0
                                           : inject_coarse_hw[std::size_t(step)] == std::array<int, 2>{cur_h, cur_w});
     if (has_step && !full)
@@ -2054,6 +2117,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     mask_output(request, b.latents, ev.step, b.denoised, stream);
     apply_tone_anchor(request, b.denoised, cur_eh, cur_ew, ev.step, steps, stream);
     apply_chain_anchor(request, b.denoised, cur_eh, cur_ew, ev.step, steps, result, stream);
+    scale_new_detail(request, b.denoised, cur_eh, cur_ew, ev.step, steps, stream);
     if (request.capture_teacher) capture_teacher_step(request, b, ev, result, stream);
     if (x0_tail.dev != nullptr && ev.step == steps - 2) x0_tail.capture(request, b.denoised, cur_eh, cur_ew, stream);
     if (chain_traj.cap_x0_dev != nullptr && ev.step == steps - 2)

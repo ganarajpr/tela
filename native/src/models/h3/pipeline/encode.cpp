@@ -13,6 +13,7 @@
 #include "models/h3/prompt_format.h"
 #include "models/h3/refmod.h"
 
+#include <cstdlib>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -481,7 +482,7 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
   }
 
   const bool want_calib = opts.chain_bridge != model::ChainBridgeMode::off && !s.geometry.context_from_latent &&
-                          (opts.is_chain_calib || opts.chain_cond == model::ChainCondMode::blend) &&
+                          (opts.is_chain_calib || opts.chain_cond == model::ChainCondMode::blend || opts.chain_cond == model::ChainCondMode::mix) &&
                           chain_ctx_t > 0 && s.prev_chain_tail != nullptr && !s.prev_chain_tail->x0_prev.empty();
   if (s.canvas.active || !s.refmod_blocks.empty() || !s.guide_clip_keyframes.empty() || want_calib) {
     augmented = encoded;
@@ -525,7 +526,11 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
             const double scale = (sd_vae > 1e-4) ? std::clamp(sd_ref / sd_vae, 0.75, 1.25) : 1.0;
             max_dmean = std::max(max_dmean, std::abs(mu_ref - mu_vae));
             max_dscale = std::max(max_dscale, std::abs(scale - 1.0));
-            if (!do_blend) {
+            if (opts.chain_cond == model::ChainCondMode::mix) {
+              // Context levels part-way between the re-encoded picture and x0_prev: the first softens each join, the second sharpens it.
+              const double w = opts.chain_cond_mix, mu = mu_vae + w * (mu_ref - mu_vae), g = 1.0 + w * (scale - 1.0);
+              for (std::size_t i = 0; i < ch_elems; ++i) vae_p[i] = float(mu + g * (double(vae_p[i]) - mu_vae));
+            } else if (!do_blend) {
               for (std::size_t i = 0; i < ch_elems; ++i)
                 vae_p[i] = float(mu_ref + scale * (double(vae_p[i]) - mu_vae));
             } else {
@@ -549,8 +554,8 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
             }
           }
           log("chain_bridge", std::format("{} context latent ctx_t={} lam={:.2f} max_dmean={:.4f} max_dscale={:.4f}",
-                                          do_blend ? "blended x0+vae" : "calibrated vae", chain_ctx_t,
-                                          do_blend ? lam : 1.0, max_dmean, max_dscale));
+                                          do_blend ? "blended x0+vae" : opts.chain_cond == model::ChainCondMode::mix ? "mixed vae" : "calibrated vae", chain_ctx_t,
+                                          do_blend ? lam : opts.chain_cond == model::ChainCondMode::mix ? double(opts.chain_cond_mix) : 1.0, max_dmean, max_dscale));
           break;
         }
       }
@@ -797,6 +802,23 @@ void load_context_x0(const model::Options& opts, RenderState& s) {
   load_context_audio(opts, s, frames);
 }
 
+// Scales what a 5x5 box blur removes from each latent plane.
+void soften_latent(std::vector<float>& lat, int h, int w, float keep) {
+  const std::size_t plane = std::size_t(h) * w;
+  std::vector<float> src(plane);
+  for (std::size_t at = 0; at + plane <= lat.size(); at += plane) {
+    std::copy_n(lat.begin() + std::ptrdiff_t(at), plane, src.begin());
+    for (int y = 0; y < h; ++y)
+      for (int x = 0; x < w; ++x) {
+        float low = 0.f;
+        for (int dy = -2; dy <= 2; ++dy)
+          for (int dx = -2; dx <= 2; ++dx) low += src[std::size_t(std::clamp(y + dy, 0, h - 1)) * w + std::clamp(x + dx, 0, w - 1)];
+        low /= 25.f;
+        lat[at + std::size_t(y) * w + x] = low + keep * (src[std::size_t(y) * w + x] - low);
+      }
+  }
+}
+
 void load_context(const model::Options& opts, RenderState& s) {
   if (!opts.context_x0.empty()) {
     load_context_x0(opts, s);
@@ -817,6 +839,7 @@ void load_context(const model::Options& opts, RenderState& s) {
     if (!src_lat.empty() && prev.tail_t >= need_t && prev.h > 0 && prev.w > 0) {
       s.keyframes.context_video_latent =
           engine::latent_tail(src_lat, model::latent_channels, prev.tail_t, prev.h, prev.w, need_t);
+      if (const char* v = std::getenv("TELA_CHAIN_COND_HF"); v != nullptr) soften_latent(s.keyframes.context_video_latent, prev.h, prev.w, float(std::atof(v)));
       tela_video& cv = s.keyframes.context_video;
       cv.frames = frames, cv.width = prev.w * k_latent_pixels, cv.height = prev.h * k_latent_pixels;
       cv.fps = 24.f;
@@ -838,6 +861,19 @@ void load_context(const model::Options& opts, RenderState& s) {
                                   "context-video");
   const int frames = opts.context_video_frames;
   const std::size_t frame_bytes = std::size_t(s.context_clip.width) * s.context_clip.height * 3;
+  if (opts.chain_bridge != model::ChainBridgeMode::off && opts.chain_cond == model::ChainCondMode::mix &&
+      !opts.dwd_rgb_fold.is_identity() && opts.dwd_rgb_fold.sat > 0.f) {
+    // The clip on disk carries the output tone fold; undo it so the fold does not compound over the chain.
+    const model::DwdRgbFold& fold = opts.dwd_rgb_fold;
+    std::vector<std::uint8_t>& px = s.context_clip.frames;
+    for (std::size_t i = std::size_t(s.context_clip.count - frames) * frame_bytes; i + 2 < px.size(); i += 3) {
+      float r = px[i] / 255.f - fold.lift, g = px[i + 1] / 255.f - fold.lift, b = px[i + 2] / 255.f - fold.lift;
+      model::fold_rgb(r, g, b, 1.f / fold.contrast, 0.f, 1.f / fold.sat);
+      px[i] = std::uint8_t(std::clamp(r, 0.f, 1.f) * 255.f + 0.5f);
+      px[i + 1] = std::uint8_t(std::clamp(g, 0.f, 1.f) * 255.f + 0.5f);
+      px[i + 2] = std::uint8_t(std::clamp(b, 0.f, 1.f) * 255.f + 0.5f);
+    }
+  }
   tela_video& cv = s.keyframes.context_video;
   cv.rgb = s.context_clip.frames.data() + std::size_t(s.context_clip.count - frames) * frame_bytes;
   cv.frames = frames, cv.width = s.context_clip.width, cv.height = s.context_clip.height;
