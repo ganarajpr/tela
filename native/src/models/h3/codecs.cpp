@@ -579,8 +579,8 @@ struct Codecs::Impl {
       return !p.empty() && fs::exists(p, ec) && !ec;
     };
     StagedCodecs s;
-    if (!has_text) s.text = open_text(budget, peer, true);
     if (paths.is_image_model) {
+      if (!has_text) s.text = open_text(budget, peer, true);
       if (exists(paths.image_vae)) {
         if (!has_idec)
           s.image_dec = init_image_dec(vae::ImageDecoder::load(paths.image_vae, 0, nullptr, paths.spill_dir));
@@ -589,9 +589,24 @@ struct Codecs::Impl {
       }
       return s;
     }
-    if (!has_venc && exists(paths.video_vae)) s.video_enc = load_video_enc(budget);
-    if (!has_vdec && exists(paths.video_vae_decode)) s.video_dec = load_video_dec(budget);
-    if (!has_audio && exists(paths.audio_vae)) s.audio = load_audio();
+    // Independent host loads: the VAEs load beside the text encoder (the longest). A future joins when it goes out of scope, so a throw
+    // from any of them leaves no thread behind.
+    auto beside = [&](auto&& load) {
+      return std::async(std::launch::async, [this, load] {
+        gpu::DeviceGuard dg(paths.device);
+        return load();
+      });
+    };
+    std::future<std::unique_ptr<vae::Encoder>> video_enc_f;
+    std::future<std::unique_ptr<vae::Decoder>> video_dec_f;
+    std::future<std::unique_ptr<audio_vae::HostModel>> audio_f;
+    if (!has_venc && exists(paths.video_vae)) video_enc_f = beside([this, budget] { return load_video_enc(budget); });
+    if (!has_vdec && exists(paths.video_vae_decode)) video_dec_f = beside([this, budget] { return load_video_dec(budget); });
+    if (!has_audio && exists(paths.audio_vae)) audio_f = beside([this] { return load_audio(); });
+    if (!has_text) s.text = open_text(budget, peer, true);
+    if (video_enc_f.valid()) s.video_enc = video_enc_f.get();
+    if (video_dec_f.valid()) s.video_dec = video_dec_f.get();
+    if (audio_f.valid()) s.audio = audio_f.get();
     return s;
   }
 

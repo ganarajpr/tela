@@ -2409,7 +2409,7 @@ void test_status_cancel_and_legacy_sidecars() {
   require(sj.contains("capabilities") && sj["capabilities"]["pih3_f1_audio"] == true &&
               sj["capabilities"]["pih3_video_mlp"] == true && sj["capabilities"]["dwd_rgb_fold"] == true &&
               sj["capabilities"]["motion_context"] == true && sj["capabilities"]["pih3_split_b46"] == true &&
-              sj["capabilities"]["x0_context"] == true && sj["capabilities"]["crisp_vae"] == true && sj["capabilities"]["nvfp4_dwd"] == true && sj["capabilities"]["tone_anchor"] == true && sj["capabilities"]["audio_lora"] == true && sj["capabilities"]["text_attn_boost"] == true && sj["capabilities"]["dwd_adapter_rows"] == true && sj["capabilities"]["dwd_adapter_rows_range"] == true && sj["capabilities"]["nvfp4_dwd_rows"] == true && sj["capabilities"]["chain_bridge"] == true,
+              sj["capabilities"]["x0_context"] == true && sj["capabilities"]["crisp_vae"] == true && sj["capabilities"]["audio_lora_swap"] == true && sj["capabilities"]["nvfp4_dwd"] == true && sj["capabilities"]["tone_anchor"] == true && sj["capabilities"]["audio_lora"] == true && sj["capabilities"]["text_attn_boost"] == true && sj["capabilities"]["dwd_adapter_rows"] == true && sj["capabilities"]["dwd_adapter_rows_range"] == true && sj["capabilities"]["nvfp4_dwd_rows"] == true && sj["capabilities"]["chain_bridge"] == true,
           "GET /status advertises pih3_f1_audio, pih3_video_mlp, dwd_rgb_fold, motion_context, pih3_split_b46, x0_context and nvfp4_dwd capabilities: " + status->body);
   const auto status_post = cli_http.Post("/status", auth, "", "application/json");
   require(status_post && status_post->status == 405 && status_post->get_header_value("Allow") == "GET",

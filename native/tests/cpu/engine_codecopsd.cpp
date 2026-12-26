@@ -46,6 +46,16 @@ void test_options() {
     require(o.codec_opsd.lora.empty(), "lora=none");
   }
   {
+    // A serve request appends its options to the startup ones: lora=none must clear a startup :audio LoRA completely.
+    const std::vector<std::string_view> on = {"lora=anyflow.safetensors:1.0:audio"};
+    const model::Options with = model::parse(on);
+    require(with.codec_opsd.lora_audio_rows && !with.codec_opsd.lora.empty(), "lora=...:audio");
+    const std::vector<std::string_view> off = {"lora=anyflow.safetensors:1.0:audio", "lora=none", "lora=pika.safetensors:1.0:fold"};
+    const model::Options o = model::parse(off);
+    require(o.codec_opsd.lora.empty() && !o.codec_opsd.lora_audio_rows, "lora=none clears the :audio LoRA");
+    require(o.loras.size() == 1, "lora=none keeps the LoRA given after it");
+  }
+  {
     const std::vector<std::string_view> args = {"ref-tokens=codec:threshold"};
     const model::Options o = model::parse(args);
     require(o.codec_opsd.is_enabled && !o.codec_opsd.video_drop.has_value(), "ref-tokens=codec:threshold");

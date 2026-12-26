@@ -1864,6 +1864,18 @@ Vision vision_at(const std::byte* v0, const std::byte* v1, const std::byte* v2, 
   return vision_at(ptrs, cfg);
 }
 
+bool has_packed_nvfp4_cache(const fs::path& checkpoint, bool load_vision) noexcept {
+  try {
+    for (const bool has_pre_scale : {true, false}) {
+      const PackedCacheSpec spec = comfy_nvfp4_cache_spec(checkpoint, load_vision, has_pre_scale);
+      std::error_code ec;
+      if (!spec.path.empty() && fs::is_regular_file(spec.path, ec)) return true;
+    }
+  } catch (...) {
+  }
+  return false;
+}
+
 Host load(const Safetensors& checkpoint, const Config& cfg, bool load_vision, bool allow_pin,
           std::size_t peer_host_need_bytes) {
   AllocatedHost alloc = load_host_layers(

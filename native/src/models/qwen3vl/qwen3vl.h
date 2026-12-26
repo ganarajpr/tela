@@ -338,6 +338,8 @@ struct Close {
 WeightPrecision default_precision();
 std::size_t checkpoint_store_bytes(const std::filesystem::path& path);
 std::size_t estimate_host_bytes(const std::filesystem::path& path, WeightPrecision precision);
+// True when open() would read a comfy NVFP4 checkpoint from its packed cache file instead of the checkpoint itself.
+bool has_packed_nvfp4_cache(const std::filesystem::path& checkpoint, bool load_vision) noexcept;
 std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, const std::filesystem::path& tokenizer,
                                      const OpenOptions& opts = {});
 const Config& config(const Encoder& encoder) noexcept;

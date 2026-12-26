@@ -864,7 +864,7 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
     }
     if (norm == "lora") {
       const std::string low = ascii_lower(value);
-      if (low == "none" || low == "off") options.codec_opsd.lora.clear();
+      if (low == "none" || low == "off") apply_ref_lora(options, norm, low);   // clears the :audio row kind too, not only the path
     } else if (norm == "cuda-graph" && options.cuda_graph) {
       options.attention.cuda_graph = *options.cuda_graph;
     } else if (norm == "checkpoint" && !prev_ckpt.empty() && options.checkpoint != prev_ckpt && !state.has_knots) {

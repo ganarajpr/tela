@@ -299,12 +299,15 @@ void test_p1_1_comfy_nvfp4_streaming_cache() {
   require(te::detail::is_comfy_nvfp4_checkpoint(st), "P1-1: synthetic checkpoint must detect as Comfy NVFP4");
   require(cfg.has_vision() && cfg.vision_blocks == 3, "P1-1: synthetic checkpoint must expose vision tower");
 
+  require(!te::has_packed_nvfp4_cache(ckpt_path, false), "P1-1: no packed cache before the first load");
   os::set_host_ram_budget_bytes(1);
   te::Host txt1 = te::load_nvfp4(st, cfg, te::WeightPrecision::nvfp4, false, false, spill_dir);
   require(!txt1.store && txt1.data() == nullptr && txt1.mapped_files.size() == 1,
           "P1-1: Run 1 under 3 GiB must stream Comfy NVFP4 directly to PackedLayerCache and mmap it");
   require(count_files(spill_dir) == 0, "P1-1: Run 1 must write 0 ephemeral spill files");
   require(count_files(cache_dir / "text-nvfp4-comfy") == 1, "P1-1: Run 1 must create 1 Comfy NVFP4 cache file");
+  require(te::has_packed_nvfp4_cache(ckpt_path, false) && !te::has_packed_nvfp4_cache(ckpt_path, true),
+          "P1-1: the packed cache is found for the load that wrote it only");
 
   te::Host txt2 = te::load_nvfp4(st, cfg, te::WeightPrecision::nvfp4, false, false, spill_dir);
   require(!txt2.store && txt2.data() == nullptr && txt2.mapped_files.size() == 1,

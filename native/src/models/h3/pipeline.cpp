@@ -1202,6 +1202,7 @@ class H3Pipeline final : public engine::Pipeline {
     if (text_encoder.empty()) return;
     std::error_code ec;
     if (!fs::is_regular_file(text_encoder, ec) || ec) return;
+    if (text_encoder::has_packed_nvfp4_cache(text_encoder, true)) return;   // the load reads the packed file, not this one
     try {
       Safetensors st(text_encoder);
       const std::size_t total = st.total_bytes();
